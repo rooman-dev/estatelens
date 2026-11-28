@@ -206,6 +206,57 @@ class SaveTests(unittest.TestCase):
         self.assertTrue(np.array_equal(out[80:], img[80:]))
 
 
+class PipelineStepTests(unittest.TestCase):
+    def _written(self, folder, img):
+        path = Path(folder) / "house_fused.jpg"
+        cv2.imwrite(str(path), cv2.cvtColor(img, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
+        return path
+
+    def test_replaced_keeps_untouched_copy_as_nosky(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = scene()
+            out = self._written(d, img)
+            before = out.read_bytes()
+            result = A.sky_step(img, out, exterior=None, prob=sky_prob())
+            self.assertTrue(result.applied)
+            nosky = A.nosky_path(out)
+            self.assertEqual(nosky.name, "house_fused_nosky.jpg")
+            self.assertEqual(nosky.read_bytes(), before)            # untouched version kept byte for byte
+            sky_now = cv2.cvtColor(cv2.imread(str(out)), cv2.COLOR_BGR2RGB)
+            self.assertGreater(int(sky_now[10, 10, 2]), int(sky_now[10, 10, 0]) + 50)  # top is blue now
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()),
+                             ["house_fused.jpg", "house_fused_nosky.jpg"])
+
+    def test_skipped_leaves_output_and_removes_stale_nosky(self):
+        with tempfile.TemporaryDirectory() as d:
+            img = scene()
+            out = self._written(d, img)
+            before = out.read_bytes()
+            A.nosky_path(out).write_bytes(b"left over from an earlier run")
+            result = A.sky_step(img, out, exterior=False)
+            self.assertFalse(result.applied)
+            self.assertEqual(out.read_bytes(), before)
+            self.assertFalse(A.nosky_path(out).exists())
+
+    def test_rerun_after_replacement_does_not_stack_skies(self):
+        """Second run on a fresh write (e.g. a slider change) must keep the new untouched copy."""
+        with tempfile.TemporaryDirectory() as d:
+            img = scene()
+            out = self._written(d, img)
+            A.sky_step(img, out, exterior=None, prob=sky_prob())
+            out2 = self._written(d, img)                            # pipeline rewrites the output
+            fresh = out2.read_bytes()
+            A.sky_step(img, out2, exterior=None, prob=sky_prob())
+            self.assertEqual(A.nosky_path(out2).read_bytes(), fresh)
+
+    def test_short_reasons(self):
+        self.assertEqual(A.short_reason("SceneSense is confident this is an interior"), "interior")
+        self.assertEqual(A.short_reason("too little sky (0.0%)"), "no sky")
+        self.assertEqual(A.short_reason("sky does not reach the top edge (13%)"), "sky not at top")
+        self.assertEqual(A.short_reason("mask is unsure (49% of the sky area)"), "unsure mask")
+        self.assertEqual(A.short_reason("masked 'sky' is not brighter than the scene"), "dark 'sky'")
+
+
 class ModelTests(unittest.TestCase):
     """Uses the committed checkpoints; CPU, about a second each."""
 

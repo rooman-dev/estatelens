@@ -19,7 +19,11 @@ Usage:
     python -m core.scheduler [input_dir output_dir] [--db data/estatelens.db]
                              [--half-size] [--no-align] [--clahe-clip 2.0] [--saturation 1.25]
                              [--tile-size 2048] [--overlap 256]
-                             [--retry-failed] [--history] [--compare-tiling]
+                             [--no-sky] [--retry-failed] [--history] [--compare-tiling]
+
+Sky replacement: by default each job ends with AeroSwap's pipeline step (the
+same function the desktop app uses). Real sky becomes a clear blue sky and the
+untouched output is kept as *_nosky.jpg; the decision is stored in jobs.sky_result.
 """
 
 import argparse
@@ -60,10 +64,11 @@ CREATE TABLE IF NOT EXISTS jobs (
     status         TEXT NOT NULL CHECK (status IN ('pending', 'running', 'complete', 'failed')),
     output_path    TEXT NOT NULL,          -- planned at creation; the file exists only once 'complete'
     created_at     TEXT NOT NULL,
-    settings       TEXT NOT NULL,          -- JSON: half_size, align, clahe_clip, saturation, tile_size, overlap
+    settings       TEXT NOT NULL,          -- JSON: half_size, align, clahe_clip, saturation, tile_size, overlap, replace_sky
     error          TEXT,
     wall_seconds   REAL,
-    peak_memory_mb REAL
+    peak_memory_mb REAL,
+    sky_result     TEXT                    -- 'replaced', or why AeroSwap left the sky; NULL if not run
 );
 CREATE TABLE IF NOT EXISTS runs (
     run_id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -104,6 +109,8 @@ def connect(db_path):
     columns = {r["name"] for r in conn.execute("PRAGMA table_info(memory_benchmarks)")}
     if "peak_commit_mb" not in columns:
         conn.execute("ALTER TABLE memory_benchmarks ADD COLUMN peak_commit_mb REAL")
+    if "sky_result" not in {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}:
+        conn.execute("ALTER TABLE jobs ADD COLUMN sky_result TEXT")
     return conn
 
 
@@ -297,11 +304,14 @@ def mertens(images, tile_size, overlap, guide_factor=GUIDE_FACTOR):
     return accum, len(ys) * len(xs)
 
 
-def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, saturation, tile_size, overlap):
+def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, saturation, tile_size, overlap,
+                       replace_sky=False):
     """prototype.fuse_bracket with tiled Mertens; every other step is the same and runs on the whole image.
 
     Alignment, perspective and CLAHE are global operations, so they must never run
-    per tile. Returns (perspective note, (width, height), number of tiles).
+    per tile. With replace_sky, AeroSwap's pipeline step runs last (same function as
+    the desktop app). Off by default so memory benchmarks measure fusion alone.
+    Returns (perspective note, (width, height), number of tiles, sky result or None).
     Stopgap: keep in step with prototype.fuse_bracket until lumamerge replaces both.
     """
     images = [load_image(f["path"], half_size) for f in bracket]
@@ -321,7 +331,12 @@ def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, satur
     if not cv2.imwrite(str(out_path), cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
                        [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]):
         raise OSError(f"could not write {out_path}")
-    return note, (width, height), tiles
+    sky = None
+    if replace_sky:
+        from processing import aeroswap  # imported here: torch is slow to load and benchmarks don't need it
+        result = aeroswap.sky_step(out, out_path, quality=JPEG_QUALITY)
+        sky = "replaced" if result.applied else result.reason
+    return note, (width, height), tiles, sky
 
 
 def run_job(conn, job):
@@ -344,9 +359,14 @@ def run_job(conn, job):
         output_path.parent.mkdir(parents=True, exist_ok=True)
         with memory:
             # Jobs queued before tiling existed have no tile settings: fuse them whole, as queued.
-            _, _, tiles = fuse_bracket_tiled(bracket, output_path, settings["half_size"], settings["align"],
-                                             settings["clahe_clip"], settings["saturation"],
-                                             settings.get("tile_size", 0), settings.get("overlap", OVERLAP))
+            # Jobs queued before sky replacement existed have no replace_sky setting: run them as queued.
+            _, _, tiles, sky = fuse_bracket_tiled(bracket, output_path, settings["half_size"], settings["align"],
+                                                  settings["clahe_clip"], settings["saturation"],
+                                                  settings.get("tile_size", 0), settings.get("overlap", OVERLAP),
+                                                  replace_sky=settings.get("replace_sky", False))
+            if not settings.get("replace_sky", False):
+                from processing.aeroswap import remove_stale_nosky
+                remove_stale_nosky(output_path)
     except Exception as e:
         wall = time.perf_counter() - start
         peak = memory.peak_mb if hasattr(memory, "peak") else None
@@ -355,9 +375,11 @@ def run_job(conn, job):
         return
 
     wall = time.perf_counter() - start
-    set_status(conn, job_id, "complete", error=None, wall_seconds=wall, peak_memory_mb=memory.peak_mb)
+    set_status(conn, job_id, "complete", error=None, wall_seconds=wall, peak_memory_mb=memory.peak_mb,
+               sky_result=sky)
     print(f"[job {job_id}] complete -> {output_path.name} "
-          f"({wall:.1f}s, peak {memory.peak_mb:.0f} MB, {tiles} tile(s))")
+          f"({wall:.1f}s, peak {memory.peak_mb:.0f} MB, {tiles} tile(s)"
+          f"{'' if sky is None else ', sky ' + sky})")
 
 
 def process_pending(conn):
@@ -375,7 +397,7 @@ def benchmark_child(files, out_path, settings, tile_size, results):
         baseline = psutil.Process().memory_info().rss / 2**20
         start = time.perf_counter()
         with PeakMemory() as memory:
-            _, (width, height), tiles = fuse_bracket_tiled(
+            _, (width, height), tiles, _sky = fuse_bracket_tiled(
                 bracket, out_path, settings["half_size"], settings["align"],
                 settings["clahe_clip"], settings["saturation"], tile_size, settings["overlap"])
         results.put({"tiles": tiles, "width": width, "height": height, "baseline_memory_mb": baseline,
@@ -439,9 +461,11 @@ def compare_tiling(conn, input_dir, output_dir, settings):
 
 def print_history(conn):
     print("jobs:")
-    for r in conn.execute("SELECT job_id, status, wall_seconds, peak_memory_mb, error FROM jobs ORDER BY job_id"):
+    for r in conn.execute("SELECT job_id, status, wall_seconds, peak_memory_mb, error, sky_result "
+                          "FROM jobs ORDER BY job_id"):
         stats = f"{r['wall_seconds']:.1f}s, {r['peak_memory_mb']:.0f} MB" if r["wall_seconds"] is not None else ""
-        print(f"  {r['job_id']:>4}  {r['status']:<9} {stats}  {r['error'] or ''}".rstrip())
+        sky = f"sky: {r['sky_result']}" if r["sky_result"] else ""
+        print(f"  {r['job_id']:>4}  {r['status']:<9} {stats}  {sky}  {r['error'] or ''}".rstrip())
     print("runs:")
     for r in conn.execute("SELECT timestamp, job_id, old_status, new_status FROM runs ORDER BY run_id"):
         print(f"  {r['timestamp']}  job {r['job_id']:>4}  {r['old_status'] or '(new)':<9} -> {r['new_status']}")
@@ -469,6 +493,9 @@ def main():
     parser.add_argument("--tile-size", type=int, default=TILE_SIZE,
                         help=f"tile edge in pixels, 0 to fuse whole (default {TILE_SIZE})")
     parser.add_argument("--overlap", type=int, default=OVERLAP, help=f"tile overlap in pixels (default {OVERLAP})")
+    parser.add_argument("--no-sky", action="store_true",
+                        help="don't replace skies (by default AeroSwap replaces real sky with a clear blue "
+                             "sky and keeps the untouched output as *_nosky.jpg)")
     parser.add_argument("--retry-failed", action="store_true", help="requeue failed jobs")
     parser.add_argument("--history", action="store_true", help="print jobs and status transitions, then exit")
     parser.add_argument("--compare-tiling", action="store_true",
@@ -495,7 +522,7 @@ def main():
 
     settings = {"half_size": args.half_size, "align": not args.no_align,
                 "clahe_clip": args.clahe_clip, "saturation": args.saturation,
-                "tile_size": args.tile_size, "overlap": args.overlap}
+                "tile_size": args.tile_size, "overlap": args.overlap, "replace_sky": not args.no_sky}
     if args.compare_tiling:
         compare_tiling(conn, args.input_dir, args.output_dir, settings)
         return
