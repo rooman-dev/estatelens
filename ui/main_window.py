@@ -402,7 +402,7 @@ class FuseWorker(QObject):
             try:
                 # Never start a fusion that won't fit in free memory: fall back to half size.
                 half_size, memory_note = choose_half_size(bracket, self.settings.half_size)
-                image, _note = fuse_to_image(bracket, half_size, self.settings.align,
+                image, perspective_note = fuse_to_image(bracket, half_size, self.settings.align,
                                              self.settings.straighten)
                 self.fused_size_mode.emit(i, half_size)
                 # The array is handed over to the GUI thread's cache and never modified
@@ -421,6 +421,7 @@ class FuseWorker(QObject):
                     pass  # unclassified: EchoLearn just skips this bracket
                 note, _final = finish_output(enhanced, out_path, middle_path,
                                              self.replace_sky, self.web_export)
+                note = f" · {straighten_note(perspective_note)}" + note if self.settings.straighten else note
                 if memory_note:
                     note = f" · {memory_note}" + note
                 fused += 1
@@ -461,6 +462,27 @@ class PostWorker(QObject):
             self.done.emit(self.index, None, 0.0, str(e))
         finally:
             self.finished.emit()
+
+
+STRAIGHTEN_REASONS = (            # TrueVertical's reasons, in a few plain words for the list row
+    ("already vertical", "already straight"),
+    ("too large", "not straightened: lines unreliable"),
+    ("less vertical", "not straightened: would make it worse"),
+    ("could not be checked", "not straightened: couldn't verify"),
+    ("too few", "not straightened: too few lines"),
+)
+
+
+def straighten_note(note):
+    """'perspective 6.7 deg' / 'no perspective (reason)' from fuse_to_image -> short row text."""
+    if not note:
+        return "not straightened"
+    if note.startswith("perspective"):
+        return f"straightened {note.split()[1]}°"
+    for key, text in STRAIGHTEN_REASONS:
+        if key in note:
+            return text
+    return "not straightened"
 
 
 def finish_output(enhanced, out_path, source_path, replace_sky, web_export):
@@ -565,8 +587,12 @@ class MainWindow(QMainWindow):
                                   "that would not fit in free memory are still made at half size, "
                                   "and their row says so.")
         self.align = QCheckBox("Align frames")
+        self.align.setToolTip("Line up the exposures before merging, in case the camera moved slightly "
+                              "between shots. Leave on unless shooting from a fixed tripod.")
         self.align.setChecked(True)
         self.straighten = QCheckBox("Straighten verticals")
+        self.straighten.setToolTip("Make walls and door frames vertical (TrueVertical). Skipped when the "
+                                   "lines are unreliable or the result can't be verified; each row says which.")
         self.straighten.setChecked(True)
         self.replace_skies = QCheckBox("Replace skies")
         self.replace_skies.setChecked(True)
@@ -577,7 +603,10 @@ class MainWindow(QMainWindow):
         self.web_export.setToolTip("Also save a web-ready copy in a 'web' folder: at most 2048 px, "
                                    "camera details copied, GPS location removed.")
         self.contrast = make_slider(CONTRAST_RANGE, CLAHE_CLIP)
+        self.contrast.setToolTip("Local contrast. Applies to the selected bracket when released, "
+                                 "and to every bracket on the next Process.")
         self.saturation = make_slider(SATURATION_RANGE, SATURATION)
+        self.saturation.setToolTip("Colour strength. Applies like Contrast.")
         self.contrast_value = QLabel()
         self.saturation_value = QLabel()
         for label in (self.contrast_value, self.saturation_value):
@@ -605,12 +634,18 @@ class MainWindow(QMainWindow):
         self.preview_status.setObjectName("PreviewCaptionLabel")
         self.preview_status.setWordWrap(True)
         self.sky_button = QPushButton("Preview sky")
+        self.sky_button.setToolTip("Show what AeroSwap detects as sky in the selected photo and the "
+                                   "replacement, or why the sky is left alone.")
         self.sky_button.setEnabled(False)
         self.choose_sky_button = QPushButton("Choose sky…")
+        self.choose_sky_button.setToolTip("Use your own sky photo instead of the clear blue sky.")
         self.choose_sky_button.setEnabled(False)
         self.save_sky_button = QPushButton("Save sky version…")
+        self.save_sky_button.setToolTip("Save the previewed sky version as a new full-size file. "
+                                        "Existing photos are never overwritten.")
         self.save_sky_button.setEnabled(False)
         self.photo_button = QPushButton("Show photo")
+        self.photo_button.setToolTip("Go back to the normal before/after view.")
         self.photo_button.setEnabled(False)
         for caption in (self.before_caption, self.after_caption):
             caption.setAlignment(Qt.AlignCenter)
