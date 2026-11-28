@@ -93,5 +93,53 @@ class DeclineTests(SingleThreaded):
         self.assertTrue(np.array_equal(out, image))
 
 
+class SafetyTests(SingleThreaded):
+    """Rules added after real photos were damaged by 16.6-27 deg 'corrections'."""
+
+    def test_tilt_between_new_and_old_limit_is_now_declined(self):
+        image = tilt(pillars(), 20)   # the old 30 deg limit would have applied this
+        out, diag = tv.correct_perspective_with_diagnostics(image)
+        self.assertFalse(diag["applied"])
+        self.assertTrue(diag["reason"].startswith("correction too large"), diag["reason"])
+        self.assertTrue(np.array_equal(out, image))
+
+    def _with_measurements(self, before, after):
+        """Force the before/after line measurements, keeping the real estimate otherwise."""
+        from unittest.mock import patch
+        image = tilt(pillars(), 5)      # a tilt the estimator does want to correct
+        real_estimate = tv.estimate_correction
+
+        def estimate(img, focal_px=None):
+            return {**real_estimate(img, focal_px), "before": before}
+
+        with patch.object(tv, "estimate_correction", side_effect=estimate), \
+                patch.object(tv, "measure_verticality", return_value=after):
+            return image, *tv.correct_perspective_with_diagnostics(image)
+
+    def test_reused_before_measurement_equals_a_fresh_one(self):
+        """The 'before' value comes from the estimate's lines; it must equal re-detecting them."""
+        for pitch in (0, 5, -6):
+            image = tilt(pillars(), pitch)
+            self.assertEqual(tv.estimate_correction(image)["before"], tv.measure_verticality(image))
+
+    def test_correction_that_makes_lines_less_vertical_is_undone(self):
+        image, out, diag = self._with_measurements((1.0, 2.0, 20), (3.0, 4.0, 20))
+        self.assertFalse(diag["applied"])
+        self.assertIn("less vertical", diag["reason"])
+        self.assertTrue(np.array_equal(out, image))
+        self.assertEqual(diag["residual_deg"], 1.0)   # reports the original's measurement
+
+    def test_correction_that_cannot_be_checked_is_undone(self):
+        image, out, diag = self._with_measurements((1.0, 2.0, 20), (None, None, 2))
+        self.assertFalse(diag["applied"])
+        self.assertIn("could not be checked", diag["reason"])
+        self.assertTrue(np.array_equal(out, image))
+
+    def test_improving_correction_is_kept(self):
+        image, out, diag = self._with_measurements((2.0, 3.0, 20), (0.1, 0.2, 20))
+        self.assertTrue(diag["applied"], diag["reason"])
+        self.assertNotEqual(out.shape, image.shape)    # warped and cropped
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -28,7 +28,13 @@ GAP_PX = 5.0                  # ... as long as they connect to it with gaps no l
 REFINE_ITERS = 4
 RANSAC_ITERS = 500
 MIN_INLIERS = 4
-MAX_CORRECTION_DEG = 30.0     # larger corrections are almost always wrong detections
+# Larger corrections are almost always wrong detections (leaning trees, sheds, stairs).
+# Was 30. On 16 real brackets (28 Nov 2026) the largest good correction was 10.6 deg,
+# and every correction of 16.6 deg or more visibly damaged the photo. Real-estate
+# photographers keep the camera roughly level. Chosen on those 16 photos: confirm on new shoots.
+MAX_CORRECTION_DEG = 15.0
+# After warping, the re-measured lines must not be less vertical than before (beyond this).
+NO_WORSE_TOLERANCE_DEG = 0.1
 MIN_CORRECTION_DEG = 0.1      # below this, skip the warp to avoid resampling blur
 MIN_CROP_FRAC = 0.6           # refuse corrections that keep less of the image than this
 CROP_MARGIN_PX = 2            # keep bicubic interpolation away from the empty border
@@ -192,6 +198,11 @@ def measure_verticality(image):
     if len(segs) < MIN_INLIERS:
         return None, None, len(segs)
     _, inliers = find_vertical_vp(_normalise(segs, w, h)[0])
+    return _verticality(segs, inliers)
+
+
+def _verticality(segs, inliers):
+    """measure_verticality's result from lines already detected and fitted (no re-detection)."""
     if inliers.sum() < MIN_INLIERS:
         return None, None, int(inliers.sum())
     angles, weights = _angle_from_vertical(segs[inliers]), _lengths(segs[inliers])
@@ -256,7 +267,7 @@ def estimate_correction(image, focal_px=None):
     """Work out the correction without applying it. See module docstring for the method."""
     h, w = image.shape[:2]
     focal_px = float(focal_px or DEFAULT_FOCAL_FRAC * max(h, w))
-    diag = {"applied": False, "reason": None, "focal_px": focal_px, "candidate_lines": 0,
+    diag = {"applied": False, "reason": None, "focal_px": focal_px, "candidate_lines": 0, "before": None,
             "inlier_lines": 0, "correction_deg": None, "homography": None, "output_size": None,
             "crop_area_frac": None, "fit_residual_deg": None}
 
@@ -264,11 +275,14 @@ def estimate_correction(image, focal_px=None):
     diag["candidate_lines"] = len(segs)
     if len(segs) < MIN_INLIERS:
         diag["reason"] = f"too few near-vertical lines ({len(segs)})"
+        diag["before"] = (None, None, len(segs))
         return diag
 
     segs_norm, cx, cy, norm = _normalise(segs, w, h)
     vp, inliers = find_vertical_vp(segs_norm)
     diag["inlier_lines"] = int(inliers.sum())
+    # Same lines and same deterministic fit as measure_verticality(image): reuse, don't re-detect.
+    diag["before"] = _verticality(segs, inliers)
     if vp is None or inliers.sum() < MIN_INLIERS:
         diag["reason"] = f"too few lines agree on a vanishing point ({int(inliers.sum())})"
         return diag
@@ -326,13 +340,27 @@ def correct_perspective_with_diagnostics(image, focal_px=None):
     Returns (image, diagnostics). If the correction is not trustworthy, the input is
     returned unchanged and diagnostics["reason"] says why. residual_deg is measured by
     re-detecting lines on the returned image (the proposal benchmark: <= 0.5 deg).
+
+    Safety check after warping ("never make it worse, only apply what can be checked"):
+    the lines are re-measured on the corrected image. If they are less vertical than
+    before, or no lines can be found to confirm the result, the original is returned.
     """
     diag = estimate_correction(image, focal_px)
-    out = image
+    before = diag["before"]     # measured on the lines the estimate already found
+    diag["before_deg"], diag["before_p90_deg"] = before[0], before[1]
+    out, after = image, before
     if diag["applied"]:
-        out = cv2.warpPerspective(image, diag["homography"], diag["output_size"],
-                                  flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-    diag["residual_deg"], diag["residual_p90_deg"], diag["residual_lines"] = measure_verticality(out)
+        warped = cv2.warpPerspective(image, diag["homography"], diag["output_size"],
+                                     flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+        measured = measure_verticality(warped)
+        if measured[0] is None:
+            diag.update(applied=False, reason="correction could not be checked: no lines found afterwards")
+        elif before[0] is not None and measured[0] > before[0] + NO_WORSE_TOLERANCE_DEG:
+            diag.update(applied=False, reason=f"correction made lines less vertical "
+                                              f"({before[0]:.2f} -> {measured[0]:.2f} deg); kept original")
+        else:
+            out, after = warped, measured
+    diag["residual_deg"], diag["residual_p90_deg"], diag["residual_lines"] = after
     return out, diag
 
 
