@@ -19,8 +19,8 @@ Steps, one function each so every step can be tested and tuned on its own:
 The input image is never modified, and nothing is written to disk here: the
 caller saves the result as a separate file (see processing.sky_replace).
 
-The model is chosen by checkpoint path: a TorchScript file (.ts, e.g. v1) or a
-training checkpoint / state_dict (.pt, e.g. v2's best.pt from Colab).
+The model is chosen by checkpoint path: a TorchScript file (.ts, v1) or a
+training checkpoint / state_dict (.pt, v2). The default is v2.
 
 Every threshold below is an untuned first guess, to be tuned on labelled
 property photos.
@@ -32,8 +32,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-DEFAULT_CHECKPOINT = (Path(__file__).resolve().parents[1]
-                      / "models" / "checkpoints" / "aeroswap_skyfinder_v1.ts")
+CHECKPOINTS = Path(__file__).resolve().parents[1] / "models" / "checkpoints"
+V1_CHECKPOINT = CHECKPOINTS / "aeroswap_skyfinder_v1.ts"   # SkyFinder only (TorchScript)
+V2_CHECKPOINT = CHECKPOINTS / "aeroswap_ade_v2.pt"         # v1 fine-tuned on ADE20K (plain weights)
+# v2 is the default: on 404 ADE20K validation images its sky IoU is 0.927 vs v1's 0.627.
+# See models/checkpoints/README.md.
+DEFAULT_CHECKPOINT = V2_CHECKPOINT
 
 # Safety checks (fractions of the image unless stated).
 MIN_SKY_FRACTION = 0.03        # less sky than this is not worth replacing

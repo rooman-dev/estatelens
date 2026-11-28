@@ -162,7 +162,14 @@ class ReplaceSkyTests(unittest.TestCase):
 
 
 class ModelTests(unittest.TestCase):
-    """Uses the committed v1 checkpoint; CPU, about a second."""
+    """Uses the committed checkpoints; CPU, about a second each."""
+
+    def test_default_model_is_v2_and_differs_from_v1(self):
+        self.assertEqual(A.DEFAULT_CHECKPOINT, A.V2_CHECKPOINT)
+        v1 = A.load_model(A.V1_CHECKPOINT).state_dict()
+        v2 = A.load_model(A.V2_CHECKPOINT).state_dict()
+        self.assertEqual(list(v1), list(v2))  # same network, different weights
+        self.assertFalse(all(np.array_equal(v1[k].numpy(), v2[k].numpy()) for k in v1))
 
     def test_probability_map_matches_image_size_and_range(self):
         img = scene(240, 320, 100)
@@ -177,10 +184,10 @@ class ModelTests(unittest.TestCase):
         import torch
 
         img = scene(240, 320, 100)
-        ts_prob = A.sky_probability(img, A.load_model(A.DEFAULT_CHECKPOINT))
+        ts_prob = A.sky_probability(img, A.load_model(A.V1_CHECKPOINT))
         with tempfile.TemporaryDirectory() as d:
             pt = Path(d) / "best.pt"
-            torch.save({"model": A.load_model(A.DEFAULT_CHECKPOINT).state_dict()}, pt)
+            torch.save({"model": A.load_model(A.V1_CHECKPOINT).state_dict()}, pt)
             pt_prob = A.sky_probability(img, A.load_model(pt))
         self.assertTrue(np.array_equal(ts_prob, pt_prob))
 
