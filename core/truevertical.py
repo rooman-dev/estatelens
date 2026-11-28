@@ -53,7 +53,31 @@ def _to_gray8(image):
     return gray
 
 
-def _refine_segment(seg, edge_pts):
+def _near_line_candidates(edges, origin, u):
+    """Edge pixels that could be within SNAP_PX of the line, in the same row-major order as np.nonzero.
+
+    For a line with direction u, a pixel at perpendicular distance d lies |d| / |u_y|
+    pixels from the line horizontally, on its own row. So instead of measuring every
+    edge pixel in the image, read a narrow horizontal window on each row: same pixels
+    (the exact SNAP_PX test is still applied afterwards), a few % of the work.
+    Returns None for lines too far from vertical to use this (caller scans everything).
+    """
+    if abs(u[1]) < 0.5:                       # more than 60 deg from vertical: not our case
+        return None
+    h, w = edges.shape
+    half = math.ceil(SNAP_PX / abs(u[1])) + 1  # +1 covers rounding of the window centre
+    rows = np.arange(h)
+    centre = np.rint(origin[0] + (rows - origin[1]) * u[0] / u[1]).astype(np.int64)
+    cols = centre[:, None] + np.arange(-half, half + 1)[None, :]
+    inside = (cols >= 0) & (cols < w)
+    rr = np.broadcast_to(rows[:, None], cols.shape)
+    hit = np.zeros(cols.shape, bool)
+    hit[inside] = edges[rr[inside], cols[inside]] > 0
+    ys, xs = rr[hit], cols[hit]
+    return np.column_stack([xs, ys]).astype(np.float64)
+
+
+def _refine_segment(seg, edge_pts, edges=None):
     """Sub-pixel angle: fit a line through all the connected edge pixels along a Hough segment.
 
     Hough endpoints are whole pixels, and a slightly slanted edge is a pixel
@@ -61,6 +85,9 @@ def _refine_segment(seg, edge_pts):
     angles are useless below ~0.75 deg. Here each segment grows along its line
     through connected edge pixels (gaps <= GAP_PX) until it spans the whole
     staircase, and a line fitted through those pixels recovers the true angle.
+
+    With the `edges` image, only a narrow band around the line is examined
+    (_near_line_candidates); the selected pixels are the same as a full scan.
     """
     x1, y1, x2, y2 = seg
     origin = np.array([x1, y1])
@@ -68,11 +95,14 @@ def _refine_segment(seg, edge_pts):
     t_lo, t_hi = 0.0, math.hypot(x2 - x1, y2 - y1)
     fitted = False
     for _ in range(REFINE_ITERS):
-        rel = edge_pts - origin
+        candidates = None if edges is None else _near_line_candidates(edges, origin, u)
+        if candidates is None:
+            candidates = edge_pts
+        rel = candidates - origin
         across = rel @ np.array([-u[1], u[0]])
         band = np.abs(across) <= SNAP_PX
-        pts, t = edge_pts[band], (rel @ u)[band]
-        order = np.argsort(t)
+        pts, t = candidates[band], (rel @ u)[band]
+        order = np.argsort(t)   # default kind on purpose: tie order feeds fitLine, and changing it moved results
         pts, t = pts[order], t[order]
         run = np.concatenate([[0], np.cumsum(np.diff(t) > GAP_PX)])
         keep = np.isin(run, run[(t >= t_lo) & (t <= t_hi)])  # runs overlapping the current extent
@@ -105,7 +135,7 @@ def detect_vertical_segments(image):
     segs = segs[_angle_from_vertical(segs) <= NEAR_VERTICAL_DEG]
     ys, xs = np.nonzero(edges)
     edge_pts = np.column_stack([xs, ys]).astype(np.float64)
-    segs = np.array([_refine_segment(s, edge_pts) for s in segs]).reshape(-1, 4)
+    segs = np.array([_refine_segment(s, edge_pts, edges) for s in segs]).reshape(-1, 4)
     return segs / scale
 
 

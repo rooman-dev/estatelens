@@ -141,5 +141,45 @@ class SafetyTests(SingleThreaded):
         self.assertNotEqual(out.shape, image.shape)    # warped and cropped
 
 
+class SpeedUpEquivalenceTests(unittest.TestCase):
+    """The row-window search must select exactly the pixels a full scan selects.
+
+    Exactness matters: changing only the order of tied pixels fed to the line fit
+    changed the decision on 15 of 16 real photos.
+    """
+
+    def _edges(self):
+        gray = tv._to_gray8(tilt(pillars(1200, 900), 6))
+        return cv2.Canny(cv2.GaussianBlur(gray, (3, 3), 0), 40, 120)
+
+    def test_window_candidates_equal_full_scan_after_the_distance_test(self):
+        edges = self._edges()
+        ys, xs = np.nonzero(edges)
+        everything = np.column_stack([xs, ys]).astype(np.float64)
+        rng = np.random.default_rng(0)
+        for _ in range(50):
+            origin = np.array([rng.uniform(0, 1200), rng.uniform(0, 900)])
+            angle = np.radians(rng.uniform(-25, 25))          # near-vertical, as the detector keeps
+            u = np.array([np.sin(angle), np.cos(angle)])
+            normal = np.array([-u[1], u[0]])
+            full = everything[np.abs((everything - origin) @ normal) <= tv.SNAP_PX]
+            cand = tv._near_line_candidates(edges, origin, u)
+            fast = cand[np.abs((cand - origin) @ normal) <= tv.SNAP_PX]
+            self.assertTrue(np.array_equal(full, fast))       # same pixels, same order
+
+    def test_far_from_vertical_lines_fall_back_to_full_scan(self):
+        self.assertIsNone(tv._near_line_candidates(self._edges(), np.array([10.0, 10.0]), np.array([1.0, 0.0])))
+
+    def test_refined_segments_identical_with_and_without_window(self):
+        edges = self._edges()
+        ys, xs = np.nonzero(edges)
+        pts = np.column_stack([xs, ys]).astype(np.float64)
+        lines = cv2.HoughLinesP(edges, 1, np.pi / 180, 40, minLineLength=45, maxLineGap=5).reshape(-1, 4)
+        for seg in lines.astype(np.float64)[:30]:
+            if tv._angle_from_vertical(seg[None])[0] <= tv.NEAR_VERTICAL_DEG:
+                self.assertTrue(np.array_equal(tv._refine_segment(seg, pts),
+                                               tv._refine_segment(seg, pts, edges)))
+
+
 if __name__ == "__main__":
     unittest.main()
