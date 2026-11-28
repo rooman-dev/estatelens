@@ -275,6 +275,38 @@ def export_image(image, source_path, output_path, max_long_edge=DEFAULT_MAX_LONG
                         encoder, exif_copied)
 
 
+# ------------------------------------------------------------ pipeline step
+
+WEB_DIR = "web"
+
+
+def web_path(out_path):
+    """Where the web copy of a pipeline output goes: <output folder>/web/<name>_web.jpg."""
+    out_path = Path(out_path)
+    return out_path.parent / WEB_DIR / f"{out_path.stem}_web.jpg"
+
+
+def web_step(rgb, source_path, out_path):
+    """Last pipeline step: export the final RGB image as a web-ready JPEG next to `out_path`.
+
+    `source_path` is the frame whose camera metadata is copied (GPS removed); the
+    pipeline passes the bracket's normal exposure. Returns the ExportResult.
+    """
+    return export_image(rgb, source_path, web_path(out_path))
+
+
+def remove_web(out_path):
+    """When web export is switched off, drop a web copy left by an earlier run."""
+    web_path(out_path).unlink(missing_ok=True)
+
+
+def web_note(result):
+    """A few words for a list row or log line."""
+    if result.exif_copied:
+        return f"web {result.width}x{result.height}, metadata copied, GPS removed"
+    return f"web {result.width}x{result.height}, no metadata (ExifTool not found or failed)"
+
+
 def main():
     ap = argparse.ArgumentParser(description="Web-optimised JPEG export")
     ap.add_argument("input", type=Path, help="image to export (TIFF, PNG, JPEG)")

@@ -55,7 +55,7 @@ from core.prototype import (
     CLAHE_CLIP, JPEG_EXTS, SATURATION, TIFF_EXTS, brightness, describe_exposure,
     enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets,
 )
-from processing import aeroswap
+from processing import aeroswap, datashield
 from processing.scenesense import classify_scene
 from processing.sky_replace import read_rgb
 from ui.style import apply_theme
@@ -357,7 +357,7 @@ class FuseWorker(QObject):
     finished = Signal(int, int, bool)  # fused, failed, cancelled
 
     def __init__(self, brackets, out_dir, settings, clahe_clip, saturation, indices=None,
-                 replace_sky=True):
+                 replace_sky=True, web_export=True):
         super().__init__()
         self.brackets = brackets
         self.out_dir = out_dir
@@ -365,6 +365,7 @@ class FuseWorker(QObject):
         self.clahe_clip = clahe_clip
         self.saturation = saturation
         self.replace_sky = replace_sky
+        self.web_export = web_export
         self.indices = list(range(len(brackets))) if indices is None else list(indices)
         self._cancelled = False
 
@@ -413,9 +414,10 @@ class FuseWorker(QObject):
                     self.scene_ready.emit(i, label)
                 except Exception:
                     pass  # unclassified: EchoLearn just skips this bracket
-                sky_note = apply_sky_step(enhanced, out_path, self.replace_sky)
+                note, _final = finish_output(enhanced, out_path, middle_path,
+                                             self.replace_sky, self.web_export)
                 fused += 1
-                self.bracket_done.emit(i, True, out_path.name + sky_note, middle_path, out_path)
+                self.bracket_done.emit(i, True, out_path.name + note, middle_path, out_path)
         self.finished.emit(fused, failed, self._cancelled)
 
 
@@ -425,27 +427,26 @@ class PostWorker(QObject):
     done = Signal(int, object, float, str)  # index, after QImage, seconds taken, error ("" if none)
     finished = Signal()
 
-    def __init__(self, index, image, clahe_clip, saturation, out_path, replace_sky=True):
+    def __init__(self, index, image, clahe_clip, saturation, out_path, source_path=None,
+                 replace_sky=True, web_export=True):
         super().__init__()
         self.index = index
         self.image = image
         self.clahe_clip = clahe_clip
         self.saturation = saturation
         self.out_path = out_path
+        self.source_path = source_path    # the bracket's normal exposure, for web-export metadata
         self.replace_sky = replace_sky
+        self.web_export = web_export
 
     @Slot()
     def run(self):
         start = time.perf_counter()
         try:
             out = enhance_and_save(self.image, self.out_path, self.clahe_clip, self.saturation)
-            # Rewriting the JPEG drops a replaced sky, so the sky step runs again here.
-            if self.replace_sky:
-                result = aeroswap.sky_step(out, self.out_path)
-                if result.applied:
-                    out = result.image
-            else:
-                aeroswap.remove_stale_nosky(self.out_path)
+            # Rewriting the JPEG drops a replaced sky and outdates the web copy: redo both.
+            _note, out = finish_output(out, self.out_path, self.source_path or self.out_path,
+                                       self.replace_sky, self.web_export)
             # Build the preview from the array we already have instead of re-reading the JPEG.
             after = to_qimage(downscale(out))
             self.done.emit(self.index, after, time.perf_counter() - start, "")
@@ -455,16 +456,34 @@ class PostWorker(QObject):
             self.finished.emit()
 
 
-def apply_sky_step(enhanced, out_path, enabled):
-    """Run AeroSwap's pipeline step on a written output; returns a short note for the list row."""
-    if not enabled:
+def finish_output(enhanced, out_path, source_path, replace_sky, web_export):
+    """The steps after the fused JPEG is written: AeroSwap sky step, then DataShield web export.
+
+    Returns (short note for the list row, final RGB image). A failing step is
+    reported in the note; the fused JPEG already on disk is kept either way.
+    """
+    final, notes = enhanced, []
+    if replace_sky:
+        try:
+            result = aeroswap.sky_step(enhanced, out_path)
+            if result.applied:
+                final = result.image
+                notes.append("sky replaced")
+            else:
+                notes.append(f"sky kept ({aeroswap.short_reason(result.reason)})")
+        except Exception as e:
+            notes.append(f"sky step failed: {e}")
+    else:
         aeroswap.remove_stale_nosky(out_path)
-        return ""
-    try:
-        result = aeroswap.sky_step(enhanced, out_path)
-    except Exception as e:  # the fused JPEG is already written; report and keep it
-        return f" · sky step failed: {e}"
-    return " · sky replaced" if result.applied else f" · sky kept ({aeroswap.short_reason(result.reason)})"
+    if web_export:
+        try:
+            exported = datashield.web_step(final, source_path, out_path)
+            notes.append("web ✓" if exported.exif_copied else "web ✓ (no metadata)")
+        except Exception as e:
+            notes.append(f"web export failed: {e}")
+    else:
+        datashield.remove_web(out_path)
+    return "".join(f" · {n}" for n in notes), final
 
 
 def make_slider(value_range, value):
@@ -539,6 +558,10 @@ class MainWindow(QMainWindow):
         self.replace_skies.setChecked(True)
         self.replace_skies.setToolTip("Where real sky is present, replace it with a clear blue sky. "
                                       "The untouched version is kept as *_nosky.jpg.")
+        self.web_export = QCheckBox("Web export")
+        self.web_export.setChecked(True)
+        self.web_export.setToolTip("Also save a web-ready copy in a 'web' folder: at most 2048 px, "
+                                   "camera details copied, GPS location removed.")
         self.contrast = make_slider(CONTRAST_RANGE, CLAHE_CLIP)
         self.saturation = make_slider(SATURATION_RANGE, SATURATION)
         self.contrast_value = QLabel()
@@ -638,6 +661,7 @@ class MainWindow(QMainWindow):
         options.addWidget(self.align)
         options.addWidget(self.straighten)
         options.addWidget(self.replace_skies)
+        options.addWidget(self.web_export)
         options.addSpacing(16)
         for text, slider, value in (("Contrast", self.contrast, self.contrast_value),
                                     ("Saturation", self.saturation, self.saturation_value)):
@@ -736,7 +760,8 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
                                      *self.post_settings(),
-                                     replace_sky=self.replace_skies.isChecked()))
+                                     replace_sky=self.replace_skies.isChecked(),
+                                     web_export=self.web_export.isChecked()))
 
     def fuse_settings(self):
         return FuseSettings(self.half_size.isChecked(), self.align.isChecked(), self.straighten.isChecked())
@@ -865,12 +890,15 @@ class MainWindow(QMainWindow):
             self.progress.setValue(0)
             self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
                                          *self.post_settings(), indices=[index],
-                                         replace_sky=self.replace_skies.isChecked()))
+                                         replace_sky=self.replace_skies.isChecked(),
+                                         web_export=self.web_export.isChecked()))
             return
         self._fused_cache.move_to_end(index)
         clahe_clip, saturation = self.post_settings()
         worker = PostWorker(index, cached[1], clahe_clip, saturation, self.results[index][1],
-                            replace_sky=self.replace_skies.isChecked())
+                            source_path=self.results[index][0],
+                            replace_sky=self.replace_skies.isChecked(),
+                            web_export=self.web_export.isChecked())
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -1240,6 +1268,7 @@ class MainWindow(QMainWindow):
         self.align.setEnabled(not locked)
         self.straighten.setEnabled(not locked)
         self.replace_skies.setEnabled(not locked)
+        self.web_export.setEnabled(not locked)
         self.contrast.setEnabled(not locked)
         self.saturation.setEnabled(not locked)
         self.process_button.setText("Cancel" if processing else "Process")
