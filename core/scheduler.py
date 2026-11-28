@@ -157,12 +157,12 @@ def retry_failed(conn):
     print(f"requeued {len(rows)} failed job(s)")
 
 
-def enqueue_folder(conn, input_dir, output_dir, settings):
+def enqueue_folder(conn, input_dir, output_dir, settings, frames_per_bracket=3):
     frames = find_frames(input_dir)
     if not frames:
         print(f"no RAW or TIFF files in {input_dir}")
         return
-    brackets, warnings = group_brackets(frames)
+    brackets, warnings = group_brackets(frames, frames_per_bracket)
     for w in warnings:
         print(f"WARNING: {w}")
 
@@ -581,6 +581,9 @@ def main():
     parser.add_argument("--tone-sync", action="store_true",
                         help="after processing, match tone across all completed outputs (interiors and "
                              "exteriors separately); versions before are kept as *_untoned.jpg")
+    parser.add_argument("--frames-per-bracket", type=int, default=3,
+                        help="shots per bracket for files WITHOUT EXIF timestamps (they carry no bracket "
+                             "boundaries); ignored when timestamps exist (default 3)")
     parser.add_argument("--retry-failed", action="store_true", help="requeue failed jobs")
     parser.add_argument("--history", action="store_true", help="print jobs and status transitions, then exit")
     parser.add_argument("--compare-tiling", action="store_true",
@@ -592,6 +595,8 @@ def main():
         parser.error(f"{args.input_dir} is not a folder")
     if args.clahe_clip < 0 or args.saturation < 0:
         parser.error("--clahe-clip and --saturation must not be negative")
+    if args.frames_per_bracket < 2:
+        parser.error("--frames-per-bracket must be at least 2")
     if args.overlap < 1:
         parser.error("--overlap must be at least 1")
     if args.tile_size != 0 and args.tile_size < 2 * args.overlap:
@@ -619,7 +624,7 @@ def main():
     if args.retry_failed:
         retry_failed(conn)
     if args.input_dir is not None:
-        enqueue_folder(conn, args.input_dir, args.output_dir, settings)
+        enqueue_folder(conn, args.input_dir, args.output_dir, settings, args.frames_per_bracket)
     process_pending(conn)
     if args.tone_sync:
         tone_sync_completed(conn, web_export=not args.no_web)

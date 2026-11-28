@@ -117,14 +117,14 @@ def find_frames(folder):
     return frames
 
 
-def chunk(cluster, warnings):
-    """Split a cluster into full brackets; warn about and drop the leftovers."""
-    full = len(cluster) - len(cluster) % BRACKET_SIZE
+def chunk(cluster, warnings, size=BRACKET_SIZE):
+    """Split a cluster into full brackets of `size`; warn about and drop the leftovers."""
+    full = len(cluster) - len(cluster) % size
     leftover = cluster[full:]
     if leftover:
         names = ", ".join(f["path"].name for f in leftover)
-        warnings.append(f"incomplete bracket skipped ({len(leftover)} of {BRACKET_SIZE}): {names}")
-    return [cluster[i:i + BRACKET_SIZE] for i in range(0, full, BRACKET_SIZE)]
+        warnings.append(f"incomplete bracket skipped ({len(leftover)} of {size}): {names}")
+    return [cluster[i:i + size] for i in range(0, full, size)]
 
 
 JPEG_ONLY_WARNING = "⚠ JPEG only: less detail than RAW"
@@ -154,14 +154,29 @@ def _repeats_exposure(frame, cluster):
     return key in {(f.get("exposure"), f.get("f_number"), f.get("iso")) for f in cluster}
 
 
-def group_brackets(frames):
-    """Group by capture time; keep complete three-or-more-exposure sets."""
+NO_EXIF_WARNING = "some files have no EXIF timestamp; grouping by filename order"
+
+
+def has_timestamps(frames):
+    """False if any frame lacks an EXIF timestamp, so bracket boundaries can't be found by time."""
+    return all(f["timestamp"] is not None for f in frames)
+
+
+def group_brackets(frames, frames_per_bracket=BRACKET_SIZE):
+    """Group by capture time; keep complete three-or-more-exposure sets.
+
+    Without timestamps nothing in the files marks where one bracket ends, so frames
+    are taken in filename order in sets of `frames_per_bracket`, which the user
+    supplies (the app asks only for such folders; default 3).
+    """
     warnings = []
     if not frames:
         return [], warnings
-    if any(f["timestamp"] is None for f in frames):
-        warnings.append("some files have no EXIF timestamp; grouping by filename order")
-        return chunk(sorted(frames, key=lambda f: f["path"].name), warnings), warnings
+    if not has_timestamps(frames):
+        if frames_per_bracket < 2:
+            raise ValueError("frames_per_bracket must be at least 2")
+        warnings.append(f"{NO_EXIF_WARNING}, {frames_per_bracket} frames per bracket")
+        return chunk(sorted(frames, key=lambda f: f["path"].name), warnings, frames_per_bracket), warnings
 
     frames = sorted(frames, key=lambda f: (f["timestamp"], f["path"].name))
     clusters = [[frames[0]]]

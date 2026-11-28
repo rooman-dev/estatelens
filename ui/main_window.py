@@ -47,13 +47,13 @@ from PySide6.QtGui import QColor, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QFileDialog, QHBoxLayout, QLabel, QListWidget,
     QListWidgetItem, QMainWindow, QProgressBar, QPushButton, QSizePolicy, QSlider,
-    QSplitter, QVBoxLayout, QWidget,
+    QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
 from core import echolearn
 from core.memory_guard import choose_half_size
 from core.prototype import (
-    CLAHE_CLIP, JPEG_EXTS, JPEG_ONLY_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
+    BRACKET_SIZE, CLAHE_CLIP, JPEG_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
     enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
 )
 from processing import aeroswap, datashield, tonesync
@@ -325,9 +325,10 @@ class ScanWorker(QObject):
 
     finished = Signal(object, object, str)  # brackets, warnings, error message ("" if none)
 
-    def __init__(self, folder):
+    def __init__(self, folder, frames_per_bracket=BRACKET_SIZE):
         super().__init__()
         self.folder = folder
+        self.frames_per_bracket = frames_per_bracket   # used only for files without EXIF timestamps
 
     @Slot()
     def run(self):
@@ -336,7 +337,7 @@ class ScanWorker(QObject):
             if not frames:
                 self.finished.emit([], ["no RAW or TIFF files found"], "")
                 return
-            brackets, warnings = group_brackets(frames)
+            brackets, warnings = group_brackets(frames, self.frames_per_bracket)
             self.finished.emit(brackets, warnings, "")
         except Exception as e:
             self.finished.emit([], [], str(e))
@@ -591,6 +592,17 @@ class MainWindow(QMainWindow):
         for label in (self.input_label, self.output_label):
             label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.input_button = QPushButton("Choose input…")
+        # Shown only for folders whose files have no EXIF timestamps (see on_scan_finished).
+        self.frames_label = QLabel("Frames per bracket (files have no timestamps):")
+        self.frames_per_bracket = QSpinBox()
+        self.frames_per_bracket.setRange(2, 9)
+        self.frames_per_bracket.setValue(BRACKET_SIZE)
+        self.frames_per_bracket.setToolTip("These files carry no capture times, so EstateLens can't tell "
+                                           "where one bracket ends. Set how many shots each bracket has; "
+                                           "the folder is regrouped.")
+        self.frames_per_bracket.valueChanged.connect(self.on_frames_per_bracket_changed)
+        self.frames_label.setVisible(False)
+        self.frames_per_bracket.setVisible(False)
         self.output_button = QPushButton("Choose output…")
         self.output_button.setEnabled(False)
 
@@ -699,6 +711,11 @@ class MainWindow(QMainWindow):
             row.addWidget(label, 1)
             row.addWidget(button)
             body.addLayout(row)
+        frames_row = QHBoxLayout()
+        frames_row.addWidget(self.frames_label)
+        frames_row.addWidget(self.frames_per_bracket)
+        frames_row.addStretch(1)
+        body.addLayout(frames_row)
         panes = QHBoxLayout()
         for caption, pane in ((self.before_caption, self.before_pane),
                               (self.after_caption, self.after_pane)):
@@ -779,8 +796,19 @@ class MainWindow(QMainWindow):
         self.list.clear()
         self.brackets = []
         self.clear_previews()
+        self.scan()
+
+    def scan(self):
+        """(Re)group the input folder; keeps the chosen output folder."""
+        self.list.clear()
+        self.brackets = []
+        self.clear_previews()
         self.status.setText("Scanning…")
-        self.start_worker(ScanWorker(folder))
+        self.start_worker(ScanWorker(self.input_dir, self.frames_per_bracket.value()))
+
+    def on_frames_per_bracket_changed(self, _value):
+        if self.input_dir is not None and not self._busy:
+            self.scan()
 
     def choose_output(self):
         folder = QFileDialog.getExistingDirectory(self, "Choose output folder")
@@ -795,6 +823,10 @@ class MainWindow(QMainWindow):
         self.list.clear()
         if error:
             self.add_item(f"Error: {error}", FAIL_COLOR)
+        # No timestamps: nothing in the files marks bracket boundaries, so ask for the count.
+        no_exif = any(w.startswith(NO_EXIF_WARNING) for w in warnings)
+        self.frames_label.setVisible(no_exif)
+        self.frames_per_bracket.setVisible(no_exif)
         for w in warnings:
             self.add_item(f"⚠ {w}", WARNING_COLOR)
         for i, bracket in enumerate(brackets, 1):
@@ -1357,6 +1389,7 @@ class MainWindow(QMainWindow):
         self._busy = busy
         locked = busy or self._sky_thread is not None
         self.input_button.setEnabled(not locked)
+        self.frames_per_bracket.setEnabled(not locked)
         self.output_button.setEnabled(not locked and self.input_dir is not None)
         self.half_size.setEnabled(not locked)
         self.align.setEnabled(not locked)

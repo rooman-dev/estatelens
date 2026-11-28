@@ -169,8 +169,22 @@ class EdgeCaseTests(unittest.TestCase):
         frames = [{"path": Path(n), "timestamp": None, "exposure": None} for n in "eadbcgf"]
         brackets, warnings = group_brackets(frames)
         self.assertEqual(names(brackets), [["a", "b", "c"], ["d", "e", "f"]])
-        self.assertEqual(warnings, ["some files have no EXIF timestamp; grouping by filename order",
-                                    "incomplete bracket skipped (1 of 3): g"])
+        self.assertEqual(warnings, ["some files have no EXIF timestamp; grouping by filename order, "
+                                    "3 frames per bracket", "incomplete bracket skipped (1 of 3): g"])
+
+    def test_without_timestamps_the_user_sets_frames_per_bracket(self):
+        """Nothing in the files marks bracket boundaries, so 5- and 7-shot brackets need the user's count."""
+        frames = [{"path": Path(f"f{k:02d}.tif"), "timestamp": None, "exposure": None} for k in range(14)]
+        for size, expected in ((5, [5, 5]), (7, [7, 7]), (3, [3, 3, 3, 3])):
+            with self.subTest(size=size):
+                brackets, warnings = group_brackets(frames, frames_per_bracket=size)
+                self.assertEqual([len(b) for b in brackets], expected)
+                self.assertIn(f"{size} frames per bracket", warnings[0])
+
+    def test_frames_per_bracket_is_ignored_when_timestamps_exist(self):
+        # A real 5-shot bracket: five different exposures, timestamps present.
+        frames = [frame(f"a{k}", 0, e) for k, e in enumerate((0.004, 0.008, 0.016, 0.032, 0.064))]
+        self.assertEqual([len(b) for b in group_brackets(frames, frames_per_bracket=3)[0]], [5])
 
 
 if __name__ == "__main__":
