@@ -46,6 +46,7 @@ import psutil
 
 from core.prototype import (CLAHE_CLIP, JPEG_QUALITY, SATURATION, align, brightness, enhance, find_frames,
                             group_brackets, load_image, read_exif)
+from core.memory_guard import choose_half_size
 from core.truevertical import correct_perspective_with_diagnostics
 
 DEFAULT_DB = Path("data/estatelens.db")
@@ -73,7 +74,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     wall_seconds   REAL,
     peak_memory_mb REAL,
     sky_result     TEXT,                   -- 'replaced', or why AeroSwap left the sky; NULL if not run
-    web_result     TEXT                    -- DataShield web export summary; NULL if not run
+    web_result     TEXT,                   -- DataShield web export summary; NULL if not run
+    memory_note    TEXT                    -- set when the memory guard fused at half size instead
 );
 CREATE TABLE IF NOT EXISTS runs (
     run_id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,7 +117,7 @@ def connect(db_path):
     if "peak_commit_mb" not in columns:
         conn.execute("ALTER TABLE memory_benchmarks ADD COLUMN peak_commit_mb REAL")
     job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
-    for column in ("sky_result", "web_result"):
+    for column in ("sky_result", "web_result", "memory_note"):
         if column not in job_columns:
             conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
     return conn
@@ -373,12 +375,16 @@ def run_job(conn, job):
             raise FileNotFoundError(f"missing file(s): {', '.join(missing)}")
         bracket = [frame_from_path(p) for p in files]
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        # Never start a fusion that won't fit in free memory: fall back to half size.
+        half_size, memory_note = choose_half_size(bracket, settings["half_size"])
+        if memory_note:
+            print(f"[job {job_id}] {memory_note}")
         with memory:
             # Jobs queued before tiling existed have no tile settings: fuse them whole, as queued.
             # Jobs queued before sky replacement existed have no replace_sky setting: run them as queued.
             # Likewise for replace_sky and web_export: older jobs run without those steps.
             _, _, tiles, sky, web = fuse_bracket_tiled(
-                bracket, output_path, settings["half_size"], settings["align"],
+                bracket, output_path, half_size, settings["align"],
                 settings["clahe_clip"], settings["saturation"],
                 settings.get("tile_size", 0), settings.get("overlap", OVERLAP),
                 replace_sky=settings.get("replace_sky", False), web_export=settings.get("web_export", False))
@@ -397,7 +403,7 @@ def run_job(conn, job):
 
     wall = time.perf_counter() - start
     set_status(conn, job_id, "complete", error=None, wall_seconds=wall, peak_memory_mb=memory.peak_mb,
-               sky_result=sky, web_result=web)
+               sky_result=sky, web_result=web, memory_note=memory_note)
     print(f"[job {job_id}] complete -> {output_path.name} "
           f"({wall:.1f}s, peak {memory.peak_mb:.0f} MB, {tiles} tile(s)"
           f"{'' if sky is None else ', sky ' + sky}{'' if web is None else ', ' + web})")

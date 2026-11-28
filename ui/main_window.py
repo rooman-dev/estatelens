@@ -51,6 +51,7 @@ from PySide6.QtWidgets import (
 )
 
 from core import echolearn
+from core.memory_guard import choose_half_size
 from core.prototype import (
     CLAHE_CLIP, JPEG_EXTS, SATURATION, TIFF_EXTS, brightness, describe_exposure,
     enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets,
@@ -353,6 +354,7 @@ class FuseWorker(QObject):
     fused_ready = Signal(int, object, object)
     # index, success, output name or error, middle-exposure path, output path
     bracket_done = Signal(int, bool, str, object, object)
+    fused_size_mode = Signal(int, bool)  # index, half size actually used (the memory guard may switch it)
     scene_ready = Signal(int, str)     # index, SceneSense label
     finished = Signal(int, int, bool)  # fused, failed, cancelled
 
@@ -398,8 +400,11 @@ class FuseWorker(QObject):
             out_path = self.out_dir / f"{bracket[0]['path'].stem}_fused.jpg"
             self.bracket_started.emit(i)
             try:
-                image, _note = fuse_to_image(bracket, self.settings.half_size, self.settings.align,
+                # Never start a fusion that won't fit in free memory: fall back to half size.
+                half_size, memory_note = choose_half_size(bracket, self.settings.half_size)
+                image, _note = fuse_to_image(bracket, half_size, self.settings.align,
                                              self.settings.straighten)
+                self.fused_size_mode.emit(i, half_size)
                 # The array is handed over to the GUI thread's cache and never modified
                 # again here: enhance_and_save() leaves its input untouched.
                 self.fused_ready.emit(i, image, self.settings)
@@ -416,6 +421,8 @@ class FuseWorker(QObject):
                     pass  # unclassified: EchoLearn just skips this bracket
                 note, _final = finish_output(enhanced, out_path, middle_path,
                                              self.replace_sky, self.web_export)
+                if memory_note:
+                    note = f" · {memory_note}" + note
                 fused += 1
                 self.bracket_done.emit(i, True, out_path.name + note, middle_path, out_path)
         self.finished.emit(fused, failed, self._cancelled)
@@ -550,6 +557,13 @@ class MainWindow(QMainWindow):
         self.list = QListWidget()
         self.list.setObjectName("BracketList")
         self.half_size = QCheckBox("Half size (faster, less memory)")
+        # On by default: full size needs ~3.6 GB for a 3 x 20 MP bracket, and half size is
+        # still larger than the 2048 px web copy. Unticked, the memory guard still falls back
+        # to half size for any bracket that would not fit in free memory.
+        self.half_size.setChecked(True)
+        self.half_size.setToolTip("Decode at half resolution. Untick for full-size outputs; brackets "
+                                  "that would not fit in free memory are still made at half size, "
+                                  "and their row says so.")
         self.align = QCheckBox("Align frames")
         self.align.setChecked(True)
         self.straighten = QCheckBox("Straighten verticals")
@@ -776,13 +790,19 @@ class MainWindow(QMainWindow):
         item = self.bracket_items[i]
         item.setText(f"{item.text().split('  —')[0]}  — working…")
 
+    @Slot(int, bool)
+    def on_fused_size_mode(self, i, half_size):
+        """The size the output was really made at, for the preview caption (the guard may override
+        the requested size, so this, not the FuseSettings, is the record)."""
+        self._results_half_size[i] = half_size
+
     @Slot(int, object, object)
     def on_fused_ready(self, i, image, settings):
+        # Cached under the REQUESTED settings, so slider changes reuse it instead of re-fusing.
         self._fused_cache[i] = (settings, image)
         self._fused_cache.move_to_end(i)
         while len(self._fused_cache) > FUSED_CACHE_SIZE:
             self._fused_cache.popitem(last=False)
-        self._results_half_size[i] = settings.half_size
 
     @Slot(int, bool, str, object, object)
     def on_bracket_done(self, i, ok, message, before_path, after_path):
@@ -1239,6 +1259,7 @@ class MainWindow(QMainWindow):
         else:
             worker.bracket_started.connect(self.on_bracket_started)
             worker.fused_ready.connect(self.on_fused_ready)
+            worker.fused_size_mode.connect(self.on_fused_size_mode)
             worker.bracket_done.connect(self.on_bracket_done)
             worker.scene_ready.connect(self.on_scene_ready)
             worker.finished.connect(self.on_fuse_finished)
