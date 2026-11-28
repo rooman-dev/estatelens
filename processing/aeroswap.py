@@ -1,0 +1,271 @@
+"""AeroSwap: replace the sky in a fused exterior photo with a clear blue sky.
+
+    replace_sky(rgb, exterior) -> SkyResult
+    scene_verdict(bgr)         -> True / False / None from SceneSense
+
+Only photos that really contain sky are changed. `exterior` is SceneSense's verdict:
+True (exterior) or None (SceneSense unsure) both go on to the sky checks, which
+decide whether real sky is present; False (confident interior) is skipped.
+
+Steps, one function each so every step can be tested and tuned on its own:
+  1. sky_probability  the model's per-pixel sky probability, scaled to full size
+  2. check_safe       skip instead of guessing: interior, little sky, unsure mask, dark "sky"
+  3. refine_alpha     near uncertain edges, drop pixels whose colour is far from the
+                      nearby sky (branches, roof edges); never adds sky
+  4. blue_sky         clear-sky gradient, deep blue at the top, pale at the skyline
+  5. match_lighting   small colour shift of the house toward the new sky
+  6. composite        photo * (1 - alpha) + sky * alpha
+
+The input image is never modified, and nothing is written to disk here: the
+caller saves the result as a separate file (see processing.sky_replace).
+
+The model is chosen by checkpoint path: a TorchScript file (.ts, e.g. v1) or a
+training checkpoint / state_dict (.pt, e.g. v2's best.pt from Colab).
+
+Every threshold below is an untuned first guess, to be tuned on labelled
+property photos.
+"""
+
+from dataclasses import dataclass
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+DEFAULT_CHECKPOINT = (Path(__file__).resolve().parents[1]
+                      / "models" / "checkpoints" / "aeroswap_skyfinder_v1.ts")
+
+# Safety checks (fractions of the image unless stated).
+MIN_SKY_FRACTION = 0.03        # less sky than this is not worth replacing
+MAX_SKY_FRACTION = 0.90        # nearly all "sky" means a bad mask or a sky-only shot
+TOP_BAND_FRACTION = 0.05       # height of the strip along the top edge that is checked
+MIN_TOP_SKY = 0.30             # sky must cover at least this much of that strip
+UNSURE_RANGE = (0.2, 0.8)      # probabilities in here count as "the model is unsure"
+MAX_UNSURE_RATIO = 0.25        # unsure pixels, relative to the sky area
+# Daylight sky is the light source, so it is brighter than the scene under it. A
+# "sky" darker than the rest is a ceiling or a wall: on v1's masks a ceiling scored
+# 0.81 and a brick wall 0.70, while a real sky scored 1.59 (median LAB lightness ratio).
+MIN_SKY_BRIGHTNESS_RATIO = 1.1
+
+# Edge refinement.
+CONFIDENT_SKY = 0.95               # pixels above this define the local sky colour
+REFINE_BAND = (0.02, 0.98)         # only pixels the model is unsure about are refined
+SKY_COLOUR_TOLERANCE = 60.0        # RGB distance from the local sky colour at which alpha reaches 0
+LOCAL_SKY_FRACTION = 0.03          # neighbourhood for the local sky colour, fraction of the long edge
+
+# Replacement sky and lighting.
+SKY_TOP_RGB = (70, 130, 200)       # deep blue at the top of the frame
+SKY_HORIZON_RGB = (185, 215, 240)  # pale blue at the skyline
+LIGHTING_STRENGTH = 0.15           # fraction of the sky's colour change applied to the house
+STRIP_ROWS = 512                   # composite in strips to keep float copies small
+
+_models = {}
+
+
+@dataclass
+class SkyResult:
+    image: np.ndarray | None      # RGB uint8 result, None when skipped
+    applied: bool
+    reason: str | None            # why it was skipped, None when applied
+    sky_fraction: float | None    # share of pixels the model called sky (> 0.5)
+    alpha: np.ndarray | None = None  # refined 0-1 sky weight that was used
+
+
+def _check_rgb(rgb):
+    if rgb.ndim != 3 or rgb.shape[2] != 3 or rgb.dtype != np.uint8:
+        raise ValueError("expected an RGB uint8 image")
+
+
+# ---------------------------------------------------------------- 1. model
+
+def load_model(checkpoint=DEFAULT_CHECKPOINT):
+    """Load once and cache. .pt: a training checkpoint ({"model": state_dict}) or a bare state_dict."""
+    import torch
+
+    path = Path(checkpoint)
+    key = str(path.resolve())
+    if key not in _models:
+        if path.suffix == ".pt":
+            from models.aeroswap import AeroSwapNet
+            state = torch.load(path, map_location="cpu", weights_only=True)
+            model = AeroSwapNet(pretrained=False)
+            model.load_state_dict(state.get("model", state))
+        else:
+            model = torch.jit.load(str(path), map_location="cpu")
+        _models[key] = model.eval()
+    return _models[key]
+
+
+def sky_probability(rgb, model=None):
+    """Float32 map, same size as `rgb`, 0..1 = how likely each pixel is sky."""
+    from models.infer_sky import infer  # same preprocessing as training: RGB/255 at 512x512
+
+    _check_rgb(rgb)
+    if model is None:
+        model = load_model()
+    small = infer(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), model, "cpu")
+    height, width = rgb.shape[:2]
+    return cv2.resize(small.astype(np.float32) / 255.0, (width, height), interpolation=cv2.INTER_LINEAR)
+
+
+# ---------------------------------------------------------------- 2. safety
+
+def scene_verdict(bgr):
+    """SceneSense's answer as True (exterior), False (confident interior) or None (unsure).
+
+    SceneSense reports unsure as (False, 0.2); a confidence >= 0.5 is a clear decision.
+    """
+    from processing.scenesense import is_exterior
+
+    exterior, confidence = is_exterior(bgr, db_path=None)
+    if exterior:
+        return True
+    return False if confidence >= 0.5 else None
+
+
+def check_safe(prob, exterior, rgb=None):
+    """Return a reason to skip, or None if real sky is present and can be replaced.
+
+    exterior: True, or None (SceneSense unsure) -> the sky checks decide; False -> skip.
+    With `rgb`, also require the masked sky to be brighter than the rest of the photo.
+    """
+    if exterior is False:
+        return "SceneSense is confident this is an interior"
+    sky = prob > 0.5
+    fraction = float(sky.mean())
+    if fraction < MIN_SKY_FRACTION:
+        return f"too little sky ({fraction:.1%})"
+    if fraction > MAX_SKY_FRACTION:
+        return f"almost all sky ({fraction:.1%}); the mask or framing looks wrong"
+    band = max(1, round(prob.shape[0] * TOP_BAND_FRACTION))
+    top = float(sky[:band].mean())
+    if top < MIN_TOP_SKY:
+        return f"sky does not reach the top edge ({top:.0%} of the top strip)"
+    lo, hi = UNSURE_RANGE
+    unsure = float(((prob > lo) & (prob < hi)).sum()) / max(int(sky.sum()), 1)
+    if unsure > MAX_UNSURE_RATIO:
+        return f"mask is unsure ({unsure:.0%} of the sky area)"
+    if rgb is not None:
+        lightness = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[:, :, 0]
+        sky_l, rest_l = float(np.median(lightness[sky])), float(np.median(lightness[~sky]))
+        ratio = sky_l / max(rest_l, 1.0)
+        if ratio < MIN_SKY_BRIGHTNESS_RATIO:
+            return f"masked 'sky' is not brighter than the scene ({ratio:.2f}x); likely a ceiling or wall"
+    return None
+
+
+# ---------------------------------------------------------------- 3. edges
+
+def refine_alpha(rgb, prob):
+    """Lower alpha where a pixel near an uncertain edge doesn't look like the nearby sky.
+
+    The model sees a 512 px copy, so a thin branch or a roof edge becomes a blurry
+    in-between value once scaled up. Here the local sky colour is estimated from
+    confidently-sky pixels around each point; inside the uncertain band, a pixel's
+    alpha is capped by how similar its colour is to that sky. Remove-only: alpha
+    never rises above the model's probability, so a white wall next to a white
+    overcast sky cannot become sky through this step.
+
+    A guided filter was tried first and measured: it did not improve upscaled
+    masks (it needs the mask to already hint at the detail; a 2 px branch leaves
+    no trace in a 512 px mask).
+    """
+    prob = prob.astype(np.float32)
+    img = rgb.astype(np.float32)
+    confident = (prob > CONFIDENT_SKY).astype(np.float32)
+    k = max(3, int(LOCAL_SKY_FRACTION * max(prob.shape)) | 1)
+    weight = cv2.blur(confident, (k, k))
+    local_sky = cv2.blur(img * confident[:, :, None], (k, k)) / np.maximum(weight, 1e-6)[:, :, None]
+    similarity = np.clip(1.0 - np.linalg.norm(img - local_sky, axis=2) / SKY_COLOUR_TOLERANCE, 0.0, 1.0)
+    lo, hi = REFINE_BAND
+    band = ((prob > lo) & (prob < hi)).astype(np.uint8)
+    zone = cv2.dilate(band, np.ones((5, 5), np.uint8)).astype(bool) & (weight > 1e-3)
+    alpha = prob.copy()
+    alpha[zone] = np.minimum(prob[zone], similarity[zone])
+    return alpha
+
+
+# ---------------------------------------------------------------- 4. new sky
+
+def horizon_row(alpha):
+    """Lowest row that is still sky (98th percentile, so a few stray pixels don't count)."""
+    rows = np.nonzero(alpha > 0.5)[0]
+    if rows.size == 0:
+        return alpha.shape[0] // 2
+    return int(np.percentile(rows, 98))
+
+
+def blue_sky(height, width, skyline_row):
+    """Clear-sky gradient (RGB uint8): deep blue at the top, pale from the skyline down."""
+    top = np.array(SKY_TOP_RGB, np.float32)
+    horizon = np.array(SKY_HORIZON_RGB, np.float32)
+    t = np.clip(np.arange(height, dtype=np.float32) / max(skyline_row, 1), 0.0, 1.0)[:, None]
+    column = np.rint(top * (1.0 - t) + horizon * t).astype(np.uint8)
+    return np.repeat(column[:, None, :], width, axis=1)
+
+
+# ---------------------------------------------------------------- 5. lighting
+
+def match_lighting(rgb, alpha, sky_rgb, strength=LIGHTING_STRENGTH):
+    """Shift the colour (LAB a/b, not brightness) of non-sky pixels a little toward the new sky.
+
+    The shift is `strength` times the difference between the new sky's and the old
+    sky's average colour, weighted by (1 - alpha) so the house gets all of it and
+    the sky none. strength=0 returns an unchanged copy.
+    """
+    old_sky = alpha > 0.9
+    if strength == 0 or not old_sky.any():
+        return rgb.copy()
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    new_lab = cv2.cvtColor(sky_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+    shift = strength * (new_lab[old_sky][:, 1:].mean(axis=0) - lab[old_sky][:, 1:].mean(axis=0))
+    lab[:, :, 1:] += shift * (1.0 - alpha)[:, :, None]
+    return cv2.cvtColor(np.clip(np.rint(lab), 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
+
+
+# ---------------------------------------------------------------- 6. blend
+
+def composite(rgb, sky_rgb, alpha):
+    """photo * (1 - alpha) + sky * alpha, in strips of rows. alpha 0 keeps the photo exactly."""
+    if sky_rgb.shape != rgb.shape or alpha.shape != rgb.shape[:2]:
+        raise ValueError("photo, sky and alpha must be the same size")
+    out = np.empty_like(rgb)
+    for y in range(0, rgb.shape[0], STRIP_ROWS):
+        a = alpha[y:y + STRIP_ROWS, :, None].astype(np.float32)
+        blend = rgb[y:y + STRIP_ROWS] * (1.0 - a) + sky_rgb[y:y + STRIP_ROWS] * a
+        out[y:y + STRIP_ROWS] = np.rint(blend).astype(np.uint8)
+    return out
+
+
+# ---------------------------------------------------------------- entry point
+
+def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIGHTING_STRENGTH):
+    """Replace the sky, or explain why not.
+
+    rgb:      fused photo, RGB uint8. Never modified.
+    exterior: SceneSense's verdict (see scene_verdict): True or None -> the sky checks
+              decide; False (confident interior) skips before running the model.
+    sky_rgb:  replacement sky photo (cropped to fit); None generates a clear blue sky.
+    prob:     precomputed sky_probability() map, to reuse one model run.
+    """
+    _check_rgb(rgb)
+    if exterior is False:
+        return SkyResult(None, False, check_safe(None, False), None)
+    if prob is None:
+        prob = sky_probability(rgb, model)
+    if prob.shape != rgb.shape[:2]:
+        raise ValueError("probability map must match the image size")
+    fraction = float((prob > 0.5).mean())
+    reason = check_safe(prob, exterior, rgb)
+    if reason:
+        return SkyResult(None, False, reason, fraction)
+
+    alpha = refine_alpha(rgb, prob)
+    height, width = rgb.shape[:2]
+    if sky_rgb is None:
+        sky = blue_sky(height, width, horizon_row(alpha))
+    else:
+        from processing.sky_replace import fill_frame
+        sky = fill_frame(sky_rgb, width, height)
+    base = match_lighting(rgb, alpha, sky, strength)
+    return SkyResult(composite(base, sky, alpha), True, None, fraction, alpha)
