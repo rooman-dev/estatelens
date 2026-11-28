@@ -19,8 +19,14 @@ without re-running post-processing; releasing a slider logs the value against
 the global default. Brackets that aren't classified (not fused yet, or
 classification failed) leave the sliders alone and log nothing.
 
-AeroSwap sky replacement (processing/aeroswap.py) runs on another worker thread.
-Preview sky checks a downscaled copy: if real sky is present it shows the photo
+AeroSwap sky replacement (processing/aeroswap.py) is part of Process when
+"Replace skies" is ticked (the default): after each output is written, a photo
+with real sky gets a clear blue sky and the untouched version is kept as
+*_nosky.jpg; interiors and photos without real sky are left as they are. The
+same step runs again after a slider change, because that rewrites the JPEG.
+
+The manual sky tools start from the untouched version and run on another worker
+thread. Preview sky checks a downscaled copy: if real sky is present it shows the photo
 with a clear blue sky; if not, it shows what was detected and why it was left
 alone. The user may choose their own sky photo instead, and Save sky version
 redoes the replacement at full resolution into a separate file. Neither preview
@@ -350,13 +356,15 @@ class FuseWorker(QObject):
     scene_ready = Signal(int, str)     # index, SceneSense label
     finished = Signal(int, int, bool)  # fused, failed, cancelled
 
-    def __init__(self, brackets, out_dir, settings, clahe_clip, saturation, indices=None):
+    def __init__(self, brackets, out_dir, settings, clahe_clip, saturation, indices=None,
+                 replace_sky=True):
         super().__init__()
         self.brackets = brackets
         self.out_dir = out_dir
         self.settings = settings
         self.clahe_clip = clahe_clip
         self.saturation = saturation
+        self.replace_sky = replace_sky
         self.indices = list(range(len(brackets))) if indices is None else list(indices)
         self._cancelled = False
 
@@ -394,7 +402,7 @@ class FuseWorker(QObject):
                 # The array is handed over to the GUI thread's cache and never modified
                 # again here: enhance_and_save() leaves its input untouched.
                 self.fused_ready.emit(i, image, self.settings)
-                enhance_and_save(image, out_path, self.clahe_clip, self.saturation)
+                enhanced = enhance_and_save(image, out_path, self.clahe_clip, self.saturation)
             except Exception as e:
                 failed += 1
                 self.bracket_done.emit(i, False, str(e), None, None)
@@ -405,8 +413,9 @@ class FuseWorker(QObject):
                     self.scene_ready.emit(i, label)
                 except Exception:
                     pass  # unclassified: EchoLearn just skips this bracket
+                sky_note = apply_sky_step(enhanced, out_path, self.replace_sky)
                 fused += 1
-                self.bracket_done.emit(i, True, out_path.name, middle_path, out_path)
+                self.bracket_done.emit(i, True, out_path.name + sky_note, middle_path, out_path)
         self.finished.emit(fused, failed, self._cancelled)
 
 
@@ -416,19 +425,27 @@ class PostWorker(QObject):
     done = Signal(int, object, float, str)  # index, after QImage, seconds taken, error ("" if none)
     finished = Signal()
 
-    def __init__(self, index, image, clahe_clip, saturation, out_path):
+    def __init__(self, index, image, clahe_clip, saturation, out_path, replace_sky=True):
         super().__init__()
         self.index = index
         self.image = image
         self.clahe_clip = clahe_clip
         self.saturation = saturation
         self.out_path = out_path
+        self.replace_sky = replace_sky
 
     @Slot()
     def run(self):
         start = time.perf_counter()
         try:
             out = enhance_and_save(self.image, self.out_path, self.clahe_clip, self.saturation)
+            # Rewriting the JPEG drops a replaced sky, so the sky step runs again here.
+            if self.replace_sky:
+                result = aeroswap.sky_step(out, self.out_path)
+                if result.applied:
+                    out = result.image
+            else:
+                aeroswap.remove_stale_nosky(self.out_path)
             # Build the preview from the array we already have instead of re-reading the JPEG.
             after = to_qimage(downscale(out))
             self.done.emit(self.index, after, time.perf_counter() - start, "")
@@ -436,6 +453,18 @@ class PostWorker(QObject):
             self.done.emit(self.index, None, 0.0, str(e))
         finally:
             self.finished.emit()
+
+
+def apply_sky_step(enhanced, out_path, enabled):
+    """Run AeroSwap's pipeline step on a written output; returns a short note for the list row."""
+    if not enabled:
+        aeroswap.remove_stale_nosky(out_path)
+        return ""
+    try:
+        result = aeroswap.sky_step(enhanced, out_path)
+    except Exception as e:  # the fused JPEG is already written; report and keep it
+        return f" · sky step failed: {e}"
+    return " · sky replaced" if result.applied else f" · sky kept ({aeroswap.short_reason(result.reason)})"
 
 
 def make_slider(value_range, value):
@@ -506,6 +535,10 @@ class MainWindow(QMainWindow):
         self.align.setChecked(True)
         self.straighten = QCheckBox("Straighten verticals")
         self.straighten.setChecked(True)
+        self.replace_skies = QCheckBox("Replace skies")
+        self.replace_skies.setChecked(True)
+        self.replace_skies.setToolTip("Where real sky is present, replace it with a clear blue sky. "
+                                      "The untouched version is kept as *_nosky.jpg.")
         self.contrast = make_slider(CONTRAST_RANGE, CLAHE_CLIP)
         self.saturation = make_slider(SATURATION_RANGE, SATURATION)
         self.contrast_value = QLabel()
@@ -604,6 +637,7 @@ class MainWindow(QMainWindow):
         options.addWidget(self.half_size)
         options.addWidget(self.align)
         options.addWidget(self.straighten)
+        options.addWidget(self.replace_skies)
         options.addSpacing(16)
         for text, slider, value in (("Contrast", self.contrast, self.contrast_value),
                                     ("Saturation", self.saturation, self.saturation_value)):
@@ -701,7 +735,8 @@ class MainWindow(QMainWindow):
         self.progress.setMaximum(len(self.brackets))
         self.progress.setValue(0)
         self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
-                                     *self.post_settings()))
+                                     *self.post_settings(),
+                                     replace_sky=self.replace_skies.isChecked()))
 
     def fuse_settings(self):
         return FuseSettings(self.half_size.isChecked(), self.align.isChecked(), self.straighten.isChecked())
@@ -829,11 +864,13 @@ class MainWindow(QMainWindow):
             self.progress.setMaximum(1)
             self.progress.setValue(0)
             self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
-                                         *self.post_settings(), indices=[index]))
+                                         *self.post_settings(), indices=[index],
+                                         replace_sky=self.replace_skies.isChecked()))
             return
         self._fused_cache.move_to_end(index)
         clahe_clip, saturation = self.post_settings()
-        worker = PostWorker(index, cached[1], clahe_clip, saturation, self.results[index][1])
+        worker = PostWorker(index, cached[1], clahe_clip, saturation, self.results[index][1],
+                            replace_sky=self.replace_skies.isChecked())
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -879,6 +916,12 @@ class MainWindow(QMainWindow):
 
     # --- sky-mask review -------------------------------------------------------
 
+    def sky_source(self, index):
+        """The photo manual sky tools start from: the untouched _nosky copy if the sky was already replaced."""
+        output = Path(self.results[index][1])
+        nosky = aeroswap.nosky_path(output)
+        return nosky if nosky.exists() else output
+
     def update_sky_buttons(self):
         index = self.selected_index()
         ready = (index in self.results and index in self._preview_cache
@@ -915,7 +958,7 @@ class MainWindow(QMainWindow):
         if index in self._sky_cache:
             self.show_sky_result(index)
             return
-        worker = SkyPreviewWorker(index, self.results[index][1])
+        worker = SkyPreviewWorker(index, self.sky_source(index))
         self.start_sky_task(worker, worker.ready, self.on_sky_ready,
                             f"Checking for sky in bracket {index + 1}… original photo unchanged.")
 
@@ -958,7 +1001,7 @@ class MainWindow(QMainWindow):
         if not filename:
             return
         preview = self._sky_cache[index]
-        worker = SkyCompositeWorker(index, self.results[index][1], Path(filename),
+        worker = SkyCompositeWorker(index, self.sky_source(index), Path(filename),
                                     preview.verdict, preview.probability)
         self.start_sky_task(worker, worker.ready, self.on_sky_composite_ready,
                             "Building sky version preview… original photo unchanged.")
@@ -1006,11 +1049,15 @@ class MainWindow(QMainWindow):
         if not output_path.suffix:
             output_path = output_path.with_suffix(".jpg")
         sky_path = self._sky_composite_cache[index][1]   # None: the clear blue sky
-        protected = {fused_path.resolve()} | ({sky_path.resolve()} if sky_path is not None else set())
+        source = self.sky_source(index)
+        protected = {fused_path.resolve(), source.resolve()}
+        if sky_path is not None:
+            protected.add(sky_path.resolve())
         if output_path.resolve() in protected:
-            self.preview_status.setText("Choose a new filename; input photos cannot be overwritten.")
+            self.preview_status.setText("Choose a new filename; existing outputs and input photos "
+                                        "cannot be overwritten.")
             return
-        worker = SkySaveWorker(index, fused_path, sky_path, self._sky_cache[index].verdict, output_path)
+        worker = SkySaveWorker(index, source, sky_path, self._sky_cache[index].verdict, output_path)
         self.start_sky_task(worker, worker.done, self.on_sky_saved,
                             f"Saving sky version for bracket {index + 1}…")
 
@@ -1192,6 +1239,7 @@ class MainWindow(QMainWindow):
         self.half_size.setEnabled(not locked)
         self.align.setEnabled(not locked)
         self.straighten.setEnabled(not locked)
+        self.replace_skies.setEnabled(not locked)
         self.contrast.setEnabled(not locked)
         self.saturation.setEnabled(not locked)
         self.process_button.setText("Cancel" if processing else "Process")

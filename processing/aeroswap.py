@@ -326,3 +326,66 @@ def save_sky_version(fused_path, output_path, exterior, sky_path=None, prob=None
     finally:
         temporary.unlink(missing_ok=True)
     return result
+
+
+# ---------------------------------------------------------------- pipeline step
+
+_ASK_SCENESENSE = object()
+
+SHORT_REASONS = (                 # list labels for why a sky was not replaced
+    ("interior", "interior"),
+    ("too little sky", "no sky"),
+    ("almost all sky", "mostly sky"),
+    ("top edge", "sky not at top"),
+    ("unsure", "unsure mask"),
+    ("not brighter", "dark 'sky'"),
+)
+
+
+def short_reason(reason):
+    """A few words for a skip reason, for a list row; the full reason stays in SkyResult."""
+    for key, label in SHORT_REASONS:
+        if key in (reason or ""):
+            return label
+    return "skipped"
+
+
+def nosky_path(out_path):
+    """Where the untouched version is kept when the sky is replaced: name_nosky.jpg."""
+    out_path = Path(out_path)
+    return out_path.with_name(out_path.stem + "_nosky" + out_path.suffix)
+
+
+def sky_step(rgb, out_path, exterior=_ASK_SCENESENSE, prob=None, model=None, quality=95):
+    """Last pipeline step, after `rgb` has been written to `out_path`: replace the sky if present.
+
+    Replaced: the untouched file moves to nosky_path(out_path) and out_path gets the
+    sky version, so nothing is lost and a bad replacement is easy to undo.
+    Skipped: out_path is left as written, and a stale _nosky file from an earlier run
+    of the same bracket is deleted so it cannot be mistaken for this run's original.
+    `exterior` defaults to asking SceneSense; tests may pass a verdict and `prob`.
+    Returns the SkyResult.
+    """
+    out_path = Path(out_path)
+    nosky = nosky_path(out_path)
+    if exterior is _ASK_SCENESENSE:
+        exterior = scene_verdict(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+    result = replace_sky(rgb, exterior, prob=prob, model=model)
+    if not result.applied:
+        nosky.unlink(missing_ok=True)
+        return result
+    temporary = out_path.with_name(out_path.stem + ".sky.tmp" + out_path.suffix)
+    try:
+        if not cv2.imwrite(str(temporary), cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR),
+                           [cv2.IMWRITE_JPEG_QUALITY, quality]):
+            raise OSError(f"could not write sky version: {temporary}")
+        os.replace(out_path, nosky)        # keep the untouched output
+        os.replace(temporary, out_path)    # the main output now has the new sky
+    finally:
+        temporary.unlink(missing_ok=True)
+    return result
+
+
+def remove_stale_nosky(out_path):
+    """When sky replacement is switched off, drop a _nosky file left by an earlier run."""
+    nosky_path(out_path).unlink(missing_ok=True)
