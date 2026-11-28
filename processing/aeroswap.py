@@ -51,6 +51,11 @@ MAX_UNSURE_RATIO = 0.25        # unsure pixels, relative to the sky area
 # "sky" darker than the rest is a ceiling or a wall: on v1's masks a ceiling scored
 # 0.81 and a brick wall 0.70, while a real sky scored 1.59 (median LAB lightness ratio).
 MIN_SKY_BRIGHTNESS_RATIO = 1.1
+# A daytime sky is bright in absolute terms too: median lightness (LAB L, 0-100) of the
+# masked sky. Below this the photo is a night or dusk shot, and a bright blue daytime sky
+# would be wrong (seen on a near-black synthetic bracket: 6.6/100 photo given a blue sky).
+# First guess between dusk (~20-45) and overcast daylight (the one real replaced sky: 60).
+MIN_SKY_LIGHTNESS = 40.0
 
 # Edge refinement.
 CONFIDENT_SKY = 0.95               # pixels above this define the local sky colour
@@ -153,9 +158,12 @@ def check_safe(prob, exterior, rgb=None):
     if rgb is not None:
         lightness = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[:, :, 0]
         sky_l, rest_l = float(np.median(lightness[sky])), float(np.median(lightness[~sky]))
+        # Ceiling/wall first: the more specific reason when both apply.
         ratio = sky_l / max(rest_l, 1.0)
         if ratio < MIN_SKY_BRIGHTNESS_RATIO:
             return f"masked 'sky' is not brighter than the scene ({ratio:.2f}x); likely a ceiling or wall"
+        if sky_l / 2.55 < MIN_SKY_LIGHTNESS:
+            return f"sky too dark for a daytime sky ({sky_l / 2.55:.0f}/100); night or dusk photo"
     return None
 
 
@@ -339,6 +347,7 @@ SHORT_REASONS = (                 # list labels for why a sky was not replaced
     ("top edge", "sky not at top"),
     ("unsure", "unsure mask"),
     ("not brighter", "dark 'sky'"),
+    ("too dark", "night or dusk"),
 )
 
 
