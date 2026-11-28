@@ -82,12 +82,12 @@ class GapRuleTests(unittest.TestCase):
         self.assertEqual(names(brackets), [["a1", "a2", "a3"], ["b1", "b2", "b3"]])
         self.assertEqual(warnings, [])
 
-    def test_known_weakness_brackets_ten_seconds_apart_merge_silently(self):
-        """Documents CURRENT behaviour, not desired behaviour: two separate 3-shot
-        brackets shot <= 10 s apart become one 6-frame bracket with no warning."""
+    def test_brackets_ten_seconds_apart_with_repeated_exposures_are_split(self):
+        """Was a known weakness (merged into one 6-frame bracket). Fixed: the second
+        bracket repeats the first one's exposures, which never happens within a bracket."""
         frames = [frame(n, 0) for n in ("a1", "a2", "a3")] + [frame(n, 10) for n in ("b1", "b2", "b3")]
         brackets, warnings = group_brackets(frames)
-        self.assertEqual(names(brackets), [["a1", "a2", "a3", "b1", "b2", "b3"]])
+        self.assertEqual(names(brackets), [["a1", "a2", "a3"], ["b1", "b2", "b3"]])
         self.assertEqual(warnings, [])
 
     def test_frames_29_seconds_apart_stay_in_one_bracket(self):
@@ -109,6 +109,39 @@ class GapRuleTests(unittest.TestCase):
         frames = [frame("a1", 0, 30.0), frame("a2", 55, 1.0), frame("a3", 57, 0.5)]
         brackets, _ = group_brackets(frames)
         self.assertEqual(names(brackets), [["a1", "a2", "a3"]])
+
+
+def auto(name, seconds, exposure, bias):
+    return {"path": Path(name), "timestamp": T0 + timedelta(seconds=seconds), "exposure": exposure,
+            "f_number": 8.0, "iso": 200, "bias": bias}
+
+
+class BackToBackTests(unittest.TestCase):
+    """Brackets shot within seconds of each other (the 10 s rule can't separate them)."""
+
+    def test_auto_brackets_split_on_restarting_compensation_even_after_re_metering(self):
+        # Second room is darker: every shutter differs, but the 0/-2/+2 pattern restarts.
+        frames = [auto("a1", 0, 1 / 60, 0), auto("a2", 0, 1 / 250, -2), auto("a3", 1, 1 / 15, 2),
+                  auto("b1", 3, 1 / 30, 0), auto("b2", 3, 1 / 125, -2), auto("b3", 4, 1 / 8, 2)]
+        self.assertEqual(names(group_brackets(frames)[0]), [["a1", "a2", "a3"], ["b1", "b2", "b3"]])
+
+    def test_five_shot_auto_bracket_stays_whole(self):
+        frames = [auto(f"a{i}", i // 2, 1 / (60 * 2 ** b), b) for i, b in enumerate((0, -2, -1, 1, 2))]
+        self.assertEqual([len(b) for b in group_brackets(frames)[0]], [5])
+
+    def test_manual_brackets_split_on_repeated_exposure_settings(self):
+        # Manual bracketing leaves compensation at 0, so the exposure settings decide.
+        exposures = (1 / 60, 1 / 250, 1 / 15)
+        frames = ([auto(f"a{i}", i, e, 0) for i, e in enumerate(exposures)]
+                  + [auto(f"b{i}", 5 + i, e, 0) for i, e in enumerate(exposures)])
+        self.assertEqual(names(group_brackets(frames)[0]), [["a0", "a1", "a2"], ["b0", "b1", "b2"]])
+
+    def test_remaining_limit_different_manual_exposures_close_together_still_merge(self):
+        """Documents what is still NOT handled: no compensation pattern, all-different
+        exposures, under 10 s apart. Nothing in the files separates these brackets."""
+        frames = ([auto(f"a{i}", i, e, None) for i, e in enumerate((1 / 60, 1 / 250, 1 / 15))]
+                  + [auto(f"b{i}", 5 + i, e, None) for i, e in enumerate((1 / 30, 1 / 125, 1 / 8))])
+        self.assertEqual([len(b) for b in group_brackets(frames)[0]], [6])
 
 
 class EdgeCaseTests(unittest.TestCase):

@@ -55,6 +55,21 @@ def read_exif(path):
     return timestamp, number("EXIF ExposureTime"), number("EXIF FNumber"), number("EXIF ISOSpeedRatings")
 
 
+def read_bias(path):
+    """EXIF exposure compensation in EV (e.g. 0, -2, +2 in an auto bracket), or None.
+
+    Auto-bracketing gives every frame of one bracket a different value and starts
+    again for the next bracket, which is how back-to-back brackets are told apart.
+    """
+    try:
+        with open(path, "rb") as f:
+            tags = exifread.process_file(f, details=False)
+        tag = tags.get("EXIF ExposureBiasValue")
+        return float(tag.values[0]) if tag else None
+    except Exception:  # unreadable or empty file: no bias, grouping falls back to other rules
+        return None
+
+
 def describe_exposure(frame, bracket=None):
     """Shutter speed, plus aperture and ISO when they vary across `bracket`.
 
@@ -97,7 +112,8 @@ def find_frames(folder):
                 continue
             timestamp, exposure, f_number, iso = read_exif(path)
             frames.append({"path": path, "timestamp": timestamp,
-                           "exposure": exposure, "f_number": f_number, "iso": iso})
+                           "exposure": exposure, "f_number": f_number, "iso": iso,
+                           "bias": read_bias(path)})
     return frames
 
 
@@ -109,6 +125,25 @@ def chunk(cluster, warnings):
         names = ", ".join(f["path"].name for f in leftover)
         warnings.append(f"incomplete bracket skipped ({len(leftover)} of {BRACKET_SIZE}): {names}")
     return [cluster[i:i + BRACKET_SIZE] for i in range(0, full, BRACKET_SIZE)]
+
+
+def _repeats_exposure(frame, cluster):
+    """True if `frame` repeats an exposure already in `cluster`: the camera began a new bracket.
+
+    Within one bracket no exposure repeats. Exposure compensation (bias) is the best
+    signal, because auto-bracketing restarts its pattern (0, -2, +2, 0, -2, +2...) even
+    when the camera re-meters a new room. It is used when every frame has it and the
+    cluster's values vary (manual bracketing leaves them all at 0). Otherwise the
+    exposure settings themselves (shutter, aperture, ISO) are compared.
+    """
+    bias = frame.get("bias")
+    biases = [f.get("bias") for f in cluster]
+    if bias is not None and None not in biases and len(set(biases)) > 1:
+        return bias in biases
+    key = (frame.get("exposure"), frame.get("f_number"), frame.get("iso"))
+    if key[0] is None:
+        return False
+    return key in {(f.get("exposure"), f.get("f_number"), f.get("iso")) for f in cluster}
 
 
 def group_brackets(frames):
@@ -126,8 +161,9 @@ def group_brackets(frames):
         # Timestamps mark the start of an exposure, so measure from the end of the previous one.
         prev_end = prev["timestamp"].timestamp() + (prev["exposure"] or 0)
         gap = cur["timestamp"].timestamp() - prev_end
+        full = len(clusters[-1]) >= BRACKET_SIZE
         if gap <= GAP_SECONDS and not (
-            len(clusters[-1]) >= BRACKET_SIZE and gap > BETWEEN_BRACKETS_GAP_SECONDS
+            full and (gap > BETWEEN_BRACKETS_GAP_SECONDS or _repeats_exposure(cur, clusters[-1]))
         ):
             clusters[-1].append(cur)
         else:
