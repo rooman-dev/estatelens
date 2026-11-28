@@ -1,0 +1,73 @@
+"""Memory guard: never start a fusion that won't fit in free memory.
+
+    choose_half_size(bracket, want_half) -> (half_size, note or None)
+
+Before each bracket is fused, its memory need is estimated from the frame count
+and pixel count. If full size was asked for but won't fit in the memory that is
+actually free right now, that bracket is fused at half size instead and the note
+says why. Running out of RAM on Windows means heavy swapping (the app freezes for
+minutes) or a crash; a half-size result is the better outcome.
+
+Half size loses nothing for the web copy: a 20 MP camera at half size is about
+2,600 px on the long edge, above DataShield's 2,048 px.
+
+The estimate is linear in pixels x frames (decoding and Mertens fusion both are).
+Measured 28 Nov 2026 on 4 real brackets (3-5 frames, 3 cameras), whole-image
+fusion + straightening + enhancement at half size: 58.5-66.8 MB of extra memory
+per frame per output megapixel, i.e. about 60 bytes per pixel per frame.
+"""
+
+from pathlib import Path
+
+import cv2
+import psutil
+
+from core.prototype import JPEG_EXTS, RAW_EXTS, TIFF_EXTS
+
+MB_PER_FRAME_MEGAPIXEL = 62.0   # measured range 58.5-66.8 (see module docstring)
+SAFETY_FACTOR = 1.3             # covers the measured spread and other apps changing their use
+RESERVE_MB = 300                # left free for the app's own windows and the system
+
+
+def frame_megapixels(path, half_size):
+    """Decoded size of one frame in megapixels, without decoding a RAW (header only)."""
+    path = Path(path)
+    if path.suffix.lower() in RAW_EXTS:
+        import rawpy
+        with rawpy.imread(str(path)) as raw:
+            pixels = raw.sizes.width * raw.sizes.height
+    elif path.suffix.lower() in JPEG_EXTS | TIFF_EXTS:
+        image = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        if image is None:
+            raise ValueError(f"could not read {path.name}")
+        pixels = image.shape[0] * image.shape[1]
+    else:
+        raise ValueError(f"unsupported frame type: {path.name}")
+    return pixels / (4 if half_size else 1) / 1e6
+
+
+def estimate_mb(bracket, half_size):
+    """Extra memory (MB) the fusion of `bracket` needs, before the safety factor."""
+    megapixels = frame_megapixels(bracket[0]["path"], half_size)  # frames of a bracket share one size
+    return MB_PER_FRAME_MEGAPIXEL * megapixels * len(bracket)
+
+
+def free_mb():
+    return psutil.virtual_memory().available / 2**20
+
+
+def choose_half_size(bracket, want_half, available_mb=None):
+    """-> (half_size to use, note for the user or None).
+
+    Half size requested: always honoured. Full size requested: used only if the
+    estimate (with safety factor) fits in free memory minus a reserve; otherwise
+    half size, with a note giving the numbers.
+    """
+    if want_half:
+        return True, None
+    need = estimate_mb(bracket, half_size=False) * SAFETY_FACTOR
+    free = (free_mb() if available_mb is None else available_mb) - RESERVE_MB
+    if need <= free:
+        return False, None
+    return True, (f"full size needs ~{need / 1024:.1f} GB, {max(free, 0) / 1024:.1f} GB free: "
+                  f"used half size")
