@@ -53,6 +53,12 @@ DEFAULT_DB = Path("data/estatelens.db")
 MEMORY_SAMPLE_SECONDS = 0.02
 # Tile edge in pixels; 0 disables tiling. An image that fits in one tile is fused whole.
 TILE_SIZE = 2048
+# Jobs fuse whole images by default, exactly like the desktop app. Measured 28 Nov 2026 on a
+# 3 x 20 MP bracket at half size: tiling saved 60 MB of 1157 MB (5%), took 2.3x longer
+# (25.0 s vs 10.8 s) and made the image ~7.8 levels brighter than the app's. Memory is
+# handled by the memory guard (half size when full size won't fit); --tile-size still
+# turns tiling on for very large images.
+DEFAULT_JOB_TILE_SIZE = 0
 # Large overlap because Mertens' coarse pyramid levels see far beyond a tile's edge,
 # so neighbouring tiles differ in low-frequency brightness near their borders.
 OVERLAP = 256
@@ -483,6 +489,11 @@ def compare_tiling(conn, input_dir, output_dir, settings):
     if len(outputs) == 2:
         # Both are 8-bit JPEGs, so compression noise alone gives a difference of about 1.
         whole, tiled = (cv2.imread(str(outputs[m])).astype(np.int16) for m in ("whole", "tiled"))
+        if whole.shape != tiled.shape:
+            # Straightening ran on slightly different fused images and cropped them differently.
+            print(f"  whole vs tiled: sizes differ ({whole.shape[1]}x{whole.shape[0]} vs "
+                  f"{tiled.shape[1]}x{tiled.shape[0]}); straightening decided differently, no pixel comparison")
+            return
         diff = np.abs(whole - tiled)
         print(f"  whole vs tiled pixel difference: mean {diff.mean():.2f}, "
               f"99th percentile {np.percentile(diff, 99):.0f}, max {diff.max()} (0-255)")
@@ -520,8 +531,9 @@ def main():
     parser.add_argument("--no-align", action="store_true")
     parser.add_argument("--clahe-clip", type=float, default=CLAHE_CLIP)
     parser.add_argument("--saturation", type=float, default=SATURATION)
-    parser.add_argument("--tile-size", type=int, default=TILE_SIZE,
-                        help=f"tile edge in pixels, 0 to fuse whole (default {TILE_SIZE})")
+    parser.add_argument("--tile-size", type=int, default=DEFAULT_JOB_TILE_SIZE,
+                        help=f"tile edge in pixels; default 0 fuses whole images like the desktop app. "
+                             f"Try {TILE_SIZE} only for very large images (saves little memory, slower)")
     parser.add_argument("--overlap", type=int, default=OVERLAP, help=f"tile overlap in pixels (default {OVERLAP})")
     parser.add_argument("--no-sky", action="store_true",
                         help="don't replace skies (by default AeroSwap replaces real sky with a clear blue "
@@ -545,8 +557,10 @@ def main():
     if args.tile_size != 0 and args.tile_size < 2 * args.overlap:
         # Otherwise a tile's two feather ramps would overlap each other.
         parser.error("--tile-size must be 0 or at least twice --overlap")
-    if args.compare_tiling and (args.input_dir is None or args.tile_size == 0):
-        parser.error("--compare-tiling needs input_dir, output_dir and a non-zero --tile-size")
+    if args.compare_tiling and args.input_dir is None:
+        parser.error("--compare-tiling needs input_dir and output_dir")
+    if args.compare_tiling and args.tile_size == 0:
+        args.tile_size = TILE_SIZE   # the benchmark compares whole with tiled, so it needs a tile size
 
     conn = connect(args.db)
     if args.history:
