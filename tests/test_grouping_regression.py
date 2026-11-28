@@ -144,6 +144,17 @@ class BackToBackTests(unittest.TestCase):
         self.assertEqual([len(b) for b in group_brackets(frames)[0]], [6])
 
 
+class JpegWarningTests(unittest.TestCase):
+    def test_jpeg_only_bracket_is_flagged_but_raw_or_mixed_is_not(self):
+        def bracket(*names):
+            return [{"path": Path(n)} for n in names]
+        self.assertTrue(prototype.is_jpeg_only(bracket("a.JPG", "b.jpg", "c.jpeg")))
+        self.assertFalse(prototype.is_jpeg_only(bracket("a.ORF", "b.ORF", "c.ORF")))
+        self.assertFalse(prototype.is_jpeg_only(bracket("a.JPG", "b.ORF", "c.JPG")))
+        self.assertFalse(prototype.is_jpeg_only(bracket("a.tif", "b.tif", "c.tif")))
+        self.assertFalse(prototype.is_jpeg_only([]))
+
+
 class EdgeCaseTests(unittest.TestCase):
     def test_empty_input(self):
         self.assertEqual(group_brackets([]), ([], []))
