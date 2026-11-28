@@ -56,7 +56,7 @@ from core.prototype import (
     CLAHE_CLIP, JPEG_EXTS, JPEG_ONLY_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
     enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
 )
-from processing import aeroswap, datashield
+from processing import aeroswap, datashield, tonesync
 from processing.scenesense import classify_scene
 from processing.sky_replace import read_rgb
 from ui.style import apply_theme
@@ -357,9 +357,10 @@ class FuseWorker(QObject):
     fused_size_mode = Signal(int, bool)  # index, half size actually used (the memory guard may switch it)
     scene_ready = Signal(int, str)     # index, SceneSense label
     finished = Signal(int, int, bool)  # fused, failed, cancelled
+    tone_done = Signal(object)         # {bracket index: row note} after the whole-shoot tone step
 
     def __init__(self, brackets, out_dir, settings, clahe_clip, saturation, indices=None,
-                 replace_sky=True, web_export=True):
+                 replace_sky=True, web_export=True, tone_sync=False):
         super().__init__()
         self.brackets = brackets
         self.out_dir = out_dir
@@ -368,6 +369,7 @@ class FuseWorker(QObject):
         self.saturation = saturation
         self.replace_sky = replace_sky
         self.web_export = web_export
+        self.tone_sync = tone_sync
         self.indices = list(range(len(brackets))) if indices is None else list(indices)
         self._cancelled = False
 
@@ -379,6 +381,7 @@ class FuseWorker(QObject):
     @Slot()
     def run(self):
         fused = failed = 0
+        tone_items = []   # written outputs, for the whole-shoot tone step at the end
         try:
             self.out_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
@@ -413,10 +416,12 @@ class FuseWorker(QObject):
                 failed += 1
                 self.bracket_done.emit(i, False, str(e), None, None)
             else:
+                group = "interior"   # ToneSync group; unclassified brackets count as interiors
                 try:
                     # SceneSense expects BGR; fuse_to_image returns RGB.
                     label, _conf = classify_scene(cv2.cvtColor(image, cv2.COLOR_RGB2BGR), source=out_path.name)
                     self.scene_ready.emit(i, label)
+                    group = "exterior" if label == "exterior" else "interior"
                 except Exception:
                     pass  # unclassified: EchoLearn just skips this bracket
                 note, _final = finish_output(enhanced, out_path, middle_path,
@@ -425,8 +430,20 @@ class FuseWorker(QObject):
                 if memory_note:
                     note = f" · {memory_note}" + note
                 fused += 1
+                tone_items.append({"name": out_path.stem, "out_path": out_path, "source_path": middle_path,
+                                   "group": group, "index": i})
                 self.bracket_done.emit(i, True, out_path.name + note, middle_path, out_path)
+        if self.tone_sync and not self._cancelled and tone_items:
+            self.tone_done.emit(self.run_tone_step(tone_items))
         self.finished.emit(fused, failed, self._cancelled)
+
+    def run_tone_step(self, items):
+        """Whole-shoot ToneSync after every bracket is written; returns {index: row note}."""
+        try:
+            outcome = tonesync.tone_step(items, web_export=self.web_export)
+        except Exception as e:  # outputs stay as written; report on every row
+            return {item["index"]: f"tone step failed: {e}" for item in items}
+        return {item["index"]: tonesync.short_note(*outcome[item["name"]]) for item in items}
 
 
 class PostWorker(QObject):
@@ -491,6 +508,7 @@ def finish_output(enhanced, out_path, source_path, replace_sky, web_export):
     Returns (short note for the list row, final RGB image). A failing step is
     reported in the note; the fused JPEG already on disk is kept either way.
     """
+    tonesync.remove_untoned(out_path)   # the output was just rewritten: any _untoned copy is stale
     final, notes = enhanced, []
     if replace_sky:
         try:
@@ -602,6 +620,11 @@ class MainWindow(QMainWindow):
         self.web_export.setChecked(True)
         self.web_export.setToolTip("Also save a web-ready copy in a 'web' folder: at most 2048 px, "
                                    "camera details copied, GPS location removed.")
+        self.tone_sync = QCheckBox("Match tone")
+        self.tone_sync.setChecked(False)
+        self.tone_sync.setToolTip("After all brackets are processed, nudge the photos of this shoot toward "
+                                  "a shared brightness and colour (interiors and exteriors separately, at "
+                                  "least 3 of each). The version before is kept as *_untoned.jpg.")
         self.contrast = make_slider(CONTRAST_RANGE, CLAHE_CLIP)
         self.contrast.setToolTip("Local contrast. Applies to the selected bracket when released, "
                                  "and to every bracket on the next Process.")
@@ -711,6 +734,7 @@ class MainWindow(QMainWindow):
         options.addWidget(self.straighten)
         options.addWidget(self.replace_skies)
         options.addWidget(self.web_export)
+        options.addWidget(self.tone_sync)
         options.addSpacing(16)
         for text, slider, value in (("Contrast", self.contrast, self.contrast_value),
                                     ("Saturation", self.saturation, self.saturation_value)):
@@ -811,7 +835,8 @@ class MainWindow(QMainWindow):
         self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
                                      *self.post_settings(),
                                      replace_sky=self.replace_skies.isChecked(),
-                                     web_export=self.web_export.isChecked()))
+                                     web_export=self.web_export.isChecked(),
+                                     tone_sync=self.tone_sync.isChecked()))
 
     def fuse_settings(self):
         return FuseSettings(self.half_size.isChecked(), self.align.isChecked(), self.straighten.isChecked())
@@ -825,6 +850,17 @@ class MainWindow(QMainWindow):
         self.status.setText(f"Fusing bracket {i + 1} of {len(self.brackets)}…")
         item = self.bracket_items[i]
         item.setText(f"{item.text().split('  —')[0]}  — working…")
+
+    @Slot(object)
+    def on_tone_done(self, notes):
+        """Add each bracket's tone-matching result to its row; its files may have changed."""
+        for i, note in notes.items():
+            item = self.bracket_items[i]
+            item.setText(f"{item.text()} · {note}")
+            self._preview_cache.pop(i, None)
+        selected = self.selected_index()
+        if selected in notes:
+            self.show_preview(selected)
 
     @Slot(int, bool)
     def on_fused_size_mode(self, i, half_size):
@@ -1296,6 +1332,7 @@ class MainWindow(QMainWindow):
             worker.bracket_started.connect(self.on_bracket_started)
             worker.fused_ready.connect(self.on_fused_ready)
             worker.fused_size_mode.connect(self.on_fused_size_mode)
+            worker.tone_done.connect(self.on_tone_done)
             worker.bracket_done.connect(self.on_bracket_done)
             worker.scene_ready.connect(self.on_scene_ready)
             worker.finished.connect(self.on_fuse_finished)
@@ -1326,6 +1363,7 @@ class MainWindow(QMainWindow):
         self.straighten.setEnabled(not locked)
         self.replace_skies.setEnabled(not locked)
         self.web_export.setEnabled(not locked)
+        self.tone_sync.setEnabled(not locked)
         self.contrast.setEnabled(not locked)
         self.saturation.setEnabled(not locked)
         self.process_button.setText("Cancel" if processing else "Process")

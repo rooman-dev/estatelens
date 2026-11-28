@@ -370,6 +370,97 @@ def _log_group(db_path, group, target, strength, max_dL, max_dab, reports):
         log.warning("tone sync not logged to %s: %s", db_path, exc)
 
 
+# ---------------------------------------------------------------- pipeline step
+
+def untoned_path(out_path):
+    """Where the version before tone matching is kept: name_untoned.jpg."""
+    out_path = Path(out_path)
+    return out_path.with_name(out_path.stem + "_untoned" + out_path.suffix)
+
+
+def remove_untoned(out_path):
+    """Drop a stale _untoned file (its output was rewritten, or tone matching is off)."""
+    untoned_path(out_path).unlink(missing_ok=True)
+
+
+def tone_step(items, web_export=False, strength=DEFAULT_STRENGTH, db_path=None, quality=95):
+    """Pipeline step after a whole shoot is processed: match tone within each group of outputs.
+
+    items: [{"name", "out_path", "source_path", "group"}], one per written output; the
+           group is "interior" / "exterior" (matched separately).
+    Corrected outputs: the previous file moves to untoned_path(out) and out gets the
+    corrected image; with web_export the web copy is re-exported from it. Others are
+    left as written, and a stale _untoned file is removed.
+    One image is in memory at a time: all are measured first, then corrected one by one.
+    Returns {name: (status, reason or None, applied dL)}.
+    """
+    from processing import datashield   # only needed when web copies are re-exported
+
+    stats = {}
+    for item in items:
+        image = cv2.imread(str(item["out_path"]), cv2.IMREAD_COLOR)
+        if image is None:
+            raise OSError(f"could not read {item['out_path']}")
+        stats[item["name"]] = measure(image)
+
+    outcome = {}
+    members = {}
+    for item in items:
+        members.setdefault(item["group"], []).append(item)
+    for group, group_items in members.items():
+        reports = []
+        if len(group_items) < MIN_GROUP_SIZE:
+            target = None
+            for item in group_items:
+                reports.append(ImageReport(item["name"], group, "skipped", stats[item["name"]],
+                                           reason=f"group '{group}' has {len(group_items)} images, "
+                                                  f"needs {MIN_GROUP_SIZE}"))
+        else:
+            target = group_target(stats[item["name"]] for item in group_items)
+            for item in group_items:
+                result = SyncResult()
+                image = cv2.imread(str(item["out_path"]), cv2.IMREAD_COLOR)
+                report = _correct_one(item["name"], group, image, stats[item["name"]], target,
+                                      strength, MAX_DL, MAX_DAB, result)
+                reports.append(report)
+                if report.status == "corrected":
+                    _replace_output(item["out_path"], result.corrected.pop(item["name"]), quality)
+                    if web_export:
+                        corrected = cv2.imread(str(item["out_path"]), cv2.IMREAD_COLOR)
+                        datashield.web_step(cv2.cvtColor(corrected, cv2.COLOR_BGR2RGB),
+                                            item["source_path"], item["out_path"])
+        for item, report in zip(group_items, reports):
+            if report.status != "corrected":
+                remove_untoned(item["out_path"])
+            outcome[item["name"]] = (report.status, report.reason, report.applied_dL)
+        _log_group(db_path, group, target, strength, MAX_DL, MAX_DAB, reports)
+    return outcome
+
+
+def _replace_output(out_path, corrected_bgr, quality):
+    """Keep the current output as _untoned, then write the corrected one in its place."""
+    out_path = Path(out_path)
+    temporary = out_path.with_name(out_path.stem + ".tone.tmp" + out_path.suffix)
+    try:
+        if not cv2.imwrite(str(temporary), corrected_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality]):
+            raise OSError(f"could not write {temporary}")
+        Path(out_path).replace(untoned_path(out_path))
+        temporary.replace(out_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def short_note(status, reason, applied_dL):
+    """A few words for a list row."""
+    if status == "corrected":
+        return f"tone matched ({applied_dL:+.1f} L)"
+    if reason and "needs" in reason and "group" not in reason:
+        return "tone kept (too different)"
+    if reason and "group" in reason:
+        return "tone kept (fewer than 3 photos)"
+    return "tone kept"
+
+
 # ---------------------------------------------------------------- CLI
 
 def _read_image(path):

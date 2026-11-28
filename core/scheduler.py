@@ -19,7 +19,8 @@ Usage:
     python -m core.scheduler [input_dir output_dir] [--db data/estatelens.db]
                              [--half-size] [--no-align] [--clahe-clip 2.0] [--saturation 1.25]
                              [--tile-size 2048] [--overlap 256]
-                             [--no-sky] [--no-web] [--retry-failed] [--history] [--compare-tiling]
+                             [--no-sky] [--no-web] [--tone-sync] [--retry-failed] [--history]
+                             [--compare-tiling]
 
 Web export: by default each job also saves output_dir/web/<name>_web.jpg through
 DataShield (at most 2048 px, metadata from the normal exposure, GPS removed);
@@ -81,7 +82,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     peak_memory_mb REAL,
     sky_result     TEXT,                   -- 'replaced', or why AeroSwap left the sky; NULL if not run
     web_result     TEXT,                   -- DataShield web export summary; NULL if not run
-    memory_note    TEXT                    -- set when the memory guard fused at half size instead
+    memory_note    TEXT,                   -- set when the memory guard fused at half size instead
+    tone_result    TEXT                    -- ToneSync outcome when run with --tone-sync; NULL otherwise
 );
 CREATE TABLE IF NOT EXISTS runs (
     run_id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -123,7 +125,7 @@ def connect(db_path):
     if "peak_commit_mb" not in columns:
         conn.execute("ALTER TABLE memory_benchmarks ADD COLUMN peak_commit_mb REAL")
     job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
-    for column in ("sky_result", "web_result", "memory_note"):
+    for column in ("sky_result", "web_result", "memory_note", "tone_result"):
         if column not in job_columns:
             conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
     return conn
@@ -402,6 +404,8 @@ def run_job(conn, job):
             if not settings.get("web_export", False):
                 from processing.datashield import remove_web
                 remove_web(output_path)
+            from processing.tonesync import remove_untoned
+            remove_untoned(output_path)   # output rewritten: an old _untoned copy is stale
     except Exception as e:
         wall = time.perf_counter() - start
         peak = memory.peak_mb if hasattr(memory, "peak") else None
@@ -499,6 +503,39 @@ def compare_tiling(conn, input_dir, output_dir, settings):
               f"99th percentile {np.percentile(diff, 99):.0f}, max {diff.max()} (0-255)")
 
 
+def tone_sync_completed(conn, web_export):
+    """Whole-shoot ToneSync over the database's completed jobs (interiors and exteriors separately).
+
+    The group comes from SceneSense, as in the desktop app. Each job's outcome is stored
+    in jobs.tone_result.
+    """
+    from processing import tonesync
+    from processing.scenesense import is_exterior
+
+    items = []
+    for row in conn.execute("SELECT job_id, bracket_files, output_path FROM jobs "
+                            "WHERE status = 'complete' ORDER BY job_id"):
+        out = Path(row["output_path"])
+        image = cv2.imread(str(out), cv2.IMREAD_COLOR)
+        if image is None:
+            continue
+        files = json.loads(row["bracket_files"])
+        exterior, _confidence = is_exterior(image, db_path=None)
+        items.append({"name": f"job{row['job_id']}", "job_id": row["job_id"], "out_path": out,
+                      "source_path": Path(files[len(files) // 2]),
+                      "group": "exterior" if exterior else "interior"})
+        del image
+    if not items:
+        print("tone sync: no completed outputs")
+        return
+    outcome = tonesync.tone_step(items, web_export=web_export)
+    with conn:
+        for item in items:
+            note = tonesync.short_note(*outcome[item["name"]])
+            conn.execute("UPDATE jobs SET tone_result = ? WHERE job_id = ?", (note, item["job_id"]))
+            print(f"[job {item['job_id']}] {note}")
+
+
 def print_history(conn):
     print("jobs:")
     for r in conn.execute("SELECT job_id, status, wall_seconds, peak_memory_mb, error, sky_result, web_result "
@@ -541,6 +578,9 @@ def main():
     parser.add_argument("--no-web", action="store_true",
                         help="don't save web copies (by default DataShield writes output_dir/web/*_web.jpg: "
                              "at most 2048 px, camera metadata copied, GPS removed)")
+    parser.add_argument("--tone-sync", action="store_true",
+                        help="after processing, match tone across all completed outputs (interiors and "
+                             "exteriors separately); versions before are kept as *_untoned.jpg")
     parser.add_argument("--retry-failed", action="store_true", help="requeue failed jobs")
     parser.add_argument("--history", action="store_true", help="print jobs and status transitions, then exit")
     parser.add_argument("--compare-tiling", action="store_true",
@@ -581,6 +621,8 @@ def main():
     if args.input_dir is not None:
         enqueue_folder(conn, args.input_dir, args.output_dir, settings)
     process_pending(conn)
+    if args.tone_sync:
+        tone_sync_completed(conn, web_export=not args.no_web)
 
     counts = dict(conn.execute("SELECT status, COUNT(*) FROM jobs GROUP BY status").fetchall())
     print("database: " + ", ".join(f"{counts.get(s, 0)} {s}" for s in ("complete", "failed", "pending", "running")))
