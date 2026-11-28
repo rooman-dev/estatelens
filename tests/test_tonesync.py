@@ -84,5 +84,60 @@ class SyncTests(unittest.TestCase):
         self.assertEqual((runs, rows), (1, 3))
 
 
+class ToneStepTests(unittest.TestCase):
+    """The pipeline step works on files written by Process, one image in memory at a time."""
+
+    def _shoot(self, folder, levels, group="interior"):
+        import cv2
+        items = []
+        for k, level in enumerate(levels):
+            out = Path(folder) / f"room{k}_fused.jpg"
+            cv2.imwrite(str(out), room(level, seed=k), [cv2.IMWRITE_JPEG_QUALITY, 95])
+            items.append({"name": out.stem, "out_path": out, "source_path": out, "group": group})
+        return items
+
+    def test_corrected_outputs_keep_untoned_copy_and_web_copy_is_refreshed(self):
+        from processing import datashield
+        with tempfile.TemporaryDirectory() as d:
+            items = self._shoot(d, (0.55, 0.7, 0.85))
+            before = {i["name"]: i["out_path"].read_bytes() for i in items}
+            outcome = T.tone_step(items, web_export=True)
+            for item in items:
+                status, _reason, applied = outcome[item["name"]]
+                if status == "corrected" and abs(applied) > 0.5:
+                    self.assertEqual(T.untoned_path(item["out_path"]).read_bytes(), before[item["name"]])
+                    self.assertNotEqual(item["out_path"].read_bytes(), before[item["name"]])
+                    self.assertTrue(datashield.web_path(item["out_path"]).exists())
+            self.assertEqual({s for s, _, _ in outcome.values()}, {"corrected"})
+
+    def test_small_group_is_left_alone_and_stale_untoned_removed(self):
+        with tempfile.TemporaryDirectory() as d:
+            items = self._shoot(d, (0.55, 0.85), group="exterior")
+            before = items[0]["out_path"].read_bytes()
+            T.untoned_path(items[0]["out_path"]).write_bytes(b"left over from an earlier run")
+            outcome = T.tone_step(items)
+            self.assertEqual(outcome[items[0]["name"]][0], "skipped")
+            self.assertEqual(items[0]["out_path"].read_bytes(), before)
+            self.assertFalse(T.untoned_path(items[0]["out_path"]).exists())
+
+    def test_interiors_and_exteriors_are_matched_separately(self):
+        with tempfile.TemporaryDirectory() as d:
+            outside = Path(d) / "exteriors"      # own folder: file names repeat across groups
+            outside.mkdir()
+            interiors = self._shoot(d, (0.5, 0.52, 0.55), group="interior")
+            exteriors = self._shoot(outside, (0.9, 0.92, 0.95), group="exterior")
+            for item in exteriors:
+                item["name"] = "ext_" + item["name"]
+            outcome = T.tone_step(interiors + exteriors)
+            # Within each group the images are close, so changes stay small (no pull toward the other group).
+            self.assertTrue(all(abs(applied) < 2.0 for _, _, applied in outcome.values()))
+
+    def test_row_notes(self):
+        self.assertEqual(T.short_note("corrected", None, -2.34), "tone matched (-2.3 L)")
+        self.assertEqual(T.short_note("skipped", "needs dL=-13.7 (cap 12)", 0.0), "tone kept (too different)")
+        self.assertEqual(T.short_note("skipped", "group 'exterior' has 2 images, needs 3", 0.0),
+                         "tone kept (fewer than 3 photos)")
+
+
 if __name__ == "__main__":
     unittest.main()

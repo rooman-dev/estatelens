@@ -121,5 +121,34 @@ class WebExportTests(unittest.TestCase):
         self.assertIsNone(web_result)
 
 
+class ToneSyncTests(unittest.TestCase):
+    def test_tone_result_recorded_and_untoned_kept_for_corrected_jobs(self):
+        from processing import tonesync
+        from tests.test_tonesync import room
+        with tempfile.TemporaryDirectory() as d:
+            conn = scheduler.connect(Path(d) / "jobs.db")
+            outputs = []
+            for k, level in enumerate((0.55, 0.7, 0.85)):
+                out = Path(d) / f"room{k}_fused.jpg"
+                cv2.imwrite(str(out), room(level, seed=k))
+                outputs.append(out)
+                with conn:
+                    conn.execute("INSERT INTO jobs (bracket_files, status, output_path, created_at, settings) "
+                                 "VALUES (?, 'complete', ?, 'now', '{}')", (json.dumps([str(out)] * 3), str(out)))
+            scheduler.tone_sync_completed(conn, web_export=False)
+            notes = [r["tone_result"] for r in conn.execute("SELECT tone_result FROM jobs ORDER BY job_id")]
+            untoned = [tonesync.untoned_path(o).exists() for o in outputs]
+            conn.close()
+        self.assertTrue(all(n.startswith("tone ") for n in notes), notes)
+        self.assertEqual(untoned, [n.startswith("tone matched") for n in notes])
+
+    def test_old_database_gains_tone_result_column(self):
+        with tempfile.TemporaryDirectory() as d:
+            conn = scheduler.connect(Path(d) / "jobs.db")
+            columns = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+            conn.close()
+        self.assertIn("tone_result", columns)
+
+
 if __name__ == "__main__":
     unittest.main()
