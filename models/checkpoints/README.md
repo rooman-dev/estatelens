@@ -1,3 +1,55 @@
+# AeroSwap ADE20K v2 (current default)
+
+`aeroswap_ade_v2.pt` is v1 fine-tuned on ADE20K scenes that show sky next to
+buildings, the boundary v1 got wrong. It is the default model of
+`processing/aeroswap.py`. Same network, inputs and outputs as v1 (below).
+
+**Format.** A training checkpoint, not TorchScript: a dict with `model` (the
+`AeroSwapNet` state_dict), `epoch`, `val`, `train_images` and `val_images`.
+`processing.aeroswap.load_model()` loads it into `AeroSwapNet(pretrained=False)`
+with `torch.load(..., weights_only=True)`. Skipping TorchScript avoids the JIT
+deprecation noted for v1. A test checks that the `.pt` path gives byte-identical
+output to the `.ts` path for the same weights.
+
+**Data.** ADE20K scene parsing release `ADEChallengeData2016` (Zhou et al.,
+*Scene Parsing through ADE20K Dataset*, CVPR 2017; research / non-commercial
+terms). Class numbers were read from the release's `objectInfo150.txt` (sky,
+building, house). An image was kept if sky covered 5-70% of it and building or
+house at least 2%. Masks are white where the label is sky. Images were resized
+to 512x512 (area), masks with nearest neighbour. Training: the first 4,000
+qualifying images of the `training` split after a seeded shuffle (seed 0).
+Validation: all 404 qualifying images of the `validation` split. No SkyFinder
+data was used; v1's weights carry that training.
+
+**Training.** 28 November 2026 on a Google Colab GPU runtime, with the
+unchanged `models/train_aeroswap.py`, after replacing its model constructor so
+training started from v1's weights instead of ImageNet:
+
+```text
+--epochs 15 --batch-size 8 --accumulate 1 --train-per-camera 0 --val-per-camera 0
+--lr 3e-4 --patience 3 --workers 0 --device cuda
+```
+
+The trainer uses a tenth of `--lr` for the encoder (3e-5) and the full value
+for the decoder. All 15 epochs ran (no early stop, about 85 s each); the score
+was still rising slightly at the end. Epoch 15 was selected.
+
+**Results on the 404 ADE20K validation images** (pooled, threshold 0.5):
+
+| Model | mIoU | Sky IoU | Background IoU |
+| --- | ---: | ---: | ---: |
+| v1 | 0.7216 | 0.6274 | 0.8159 |
+| v2 | 0.9509 | 0.9265 | 0.9752 |
+
+v2 was selected on these same images, so its score is slightly optimistic.
+There is no separate ADE20K test result. On 8 fused photos from the project's
+bracket set (none is a house exterior), v1 marked a ceiling, a brick wall, wired
+glass and roofs as sky; v2 marked none of them. Its masks covered the visible
+sky, apart from a few glass blocks beside one window opening. Validation on labelled property exteriors is
+still needed before claiming real-estate performance.
+
+SHA-256: `f4dcd72f6f78eb8ac83f276d89ab601a95546272498568b3216c28cac8173f6a`
+
 # AeroSwap SkyFinder v1
 
 `aeroswap_skyfinder_v1.ts` is the selected TorchScript sky segmentation model.
