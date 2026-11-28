@@ -127,6 +127,14 @@ def chunk(cluster, warnings):
     return [cluster[i:i + BRACKET_SIZE] for i in range(0, full, BRACKET_SIZE)]
 
 
+JPEG_ONLY_WARNING = "⚠ JPEG only: less detail than RAW"
+
+
+def is_jpeg_only(bracket):
+    """True if every frame is a JPEG: it still works, but windows and shadows have less to recover."""
+    return bool(bracket) and all(f["path"].suffix.lower() in JPEG_EXTS for f in bracket)
+
+
 def _repeats_exposure(frame, cluster):
     """True if `frame` repeats an exposure already in `cluster`: the camera began a new bracket.
 

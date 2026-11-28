@@ -44,8 +44,8 @@ import cv2
 import numpy as np
 import psutil
 
-from core.prototype import (CLAHE_CLIP, JPEG_QUALITY, SATURATION, align, brightness, enhance, find_frames,
-                            group_brackets, load_image, read_exif)
+from core.prototype import (CLAHE_CLIP, JPEG_ONLY_WARNING, JPEG_QUALITY, SATURATION, align, brightness,
+                            enhance, find_frames, group_brackets, is_jpeg_only, load_image, read_exif)
 from core.memory_guard import choose_half_size
 from core.truevertical import correct_perspective_with_diagnostics
 
@@ -160,6 +160,8 @@ def enqueue_folder(conn, input_dir, output_dir, settings):
 
     added = skipped = 0
     for bracket in brackets:
+        if is_jpeg_only(bracket):
+            print(f"WARNING: {bracket[0]['path'].name}...: {JPEG_ONLY_WARNING}")
         if all(brightness(f) is not None for f in bracket):
             bracket = sorted(bracket, key=brightness)
         files = json.dumps([str(f["path"].resolve()) for f in bracket])

@@ -53,8 +53,8 @@ from PySide6.QtWidgets import (
 from core import echolearn
 from core.memory_guard import choose_half_size
 from core.prototype import (
-    CLAHE_CLIP, JPEG_EXTS, SATURATION, TIFF_EXTS, brightness, describe_exposure,
-    enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets,
+    CLAHE_CLIP, JPEG_EXTS, JPEG_ONLY_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
+    enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
 )
 from processing import aeroswap, datashield
 from processing.scenesense import classify_scene
@@ -742,7 +742,8 @@ class MainWindow(QMainWindow):
             exposures = ", ".join(describe_exposure(f, bracket) for f in bracket)
             # Tag the header and its file rows with the bracket index, so clicking
             # either one selects the same preview. Warning rows stay untagged.
-            self.bracket_items.append(self.add_item(f"Bracket {i}  ({exposures})", index=i - 1))
+            warning = f"  {JPEG_ONLY_WARNING}" if is_jpeg_only(bracket) else ""
+            self.bracket_items.append(self.add_item(f"Bracket {i}  ({exposures}){warning}", index=i - 1))
             for f in bracket:
                 self.add_item(f"      {f['path'].name}", index=i - 1)
         self.progress.setMaximum(max(len(brackets), 1))
