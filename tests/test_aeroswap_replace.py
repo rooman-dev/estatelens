@@ -66,6 +66,16 @@ class SafetyTests(unittest.TestCase):
         self.assertIsNone(A.check_safe(sky_prob(), True))
         self.assertIsNone(A.check_safe(sky_prob(), True, scene()))  # bright sky over a darker house
 
+    def test_night_or_dusk_photo_gets_no_daytime_sky(self):
+        """Sky brighter than the ground, but dark in absolute terms: a night shot. Any camera, any size."""
+        night = np.empty((200, 300, 3), np.uint8)
+        night[:80] = (40, 45, 70)     # dim dusk sky (LAB L ~ 20/100)
+        night[80:] = (10, 10, 12)     # near-black ground
+        reason = A.check_safe(sky_prob(), True, night)
+        self.assertIn("too dark", reason)
+        self.assertEqual(A.short_reason(reason), "night or dusk")
+        self.assertFalse(A.replace_sky(night, exterior=None, prob=sky_prob()).applied)
+
     def test_dark_region_marked_as_sky_is_rejected(self):
         """A confident mask over a ceiling: darker than the room below, so not sky."""
         room = np.empty((200, 300, 3), np.uint8)
