@@ -1,0 +1,189 @@
+"""AeroSwap sky replacement (processing/aeroswap.py): known inputs, known outputs."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from processing import aeroswap as A
+
+
+def scene(height=200, width=300, skyline=80):
+    """Grey sky over a brown 'house' with a sharp horizontal roof line at `skyline`."""
+    img = np.empty((height, width, 3), np.uint8)
+    img[:skyline] = (200, 200, 205)
+    img[skyline:] = (120, 90, 60)
+    return img
+
+
+def sky_prob(height=200, width=300, skyline=80, value=1.0):
+    prob = np.zeros((height, width), np.float32)
+    prob[:skyline] = value
+    return prob
+
+
+class SafetyTests(unittest.TestCase):
+    def test_confident_interior_is_skipped_without_running_the_model(self):
+        img = scene()
+        result = A.replace_sky(img, exterior=False)  # no prob given: the model must not be needed
+        self.assertFalse(result.applied)
+        self.assertIsNone(result.image)
+        self.assertIn("interior", result.reason)
+
+    def test_unsure_scene_with_real_sky_is_replaced(self):
+        """SceneSense unsure (None): the sky checks decide, and this sky is real."""
+        result = A.replace_sky(scene(), exterior=None, prob=sky_prob())
+        self.assertTrue(result.applied, result.reason)
+
+    def test_unsure_scene_without_sky_is_left_alone(self):
+        self.assertIn("too little sky", A.replace_sky(scene(), exterior=None, prob=sky_prob(skyline=2)).reason)
+        room = np.empty((200, 300, 3), np.uint8)
+        room[:80], room[80:] = (90, 85, 80), (170, 160, 150)   # dim ceiling masked as sky
+        self.assertIn("not brighter", A.replace_sky(room, exterior=None, prob=sky_prob()).reason)
+
+    def test_scene_verdict_maps_scenesense_three_ways(self):
+        from unittest.mock import patch
+        with patch("processing.scenesense.is_exterior", return_value=(True, 0.9)):
+            self.assertIs(A.scene_verdict(scene()), True)
+        with patch("processing.scenesense.is_exterior", return_value=(False, 0.8)):
+            self.assertIs(A.scene_verdict(scene()), False)
+        with patch("processing.scenesense.is_exterior", return_value=(False, 0.2)):
+            self.assertIsNone(A.scene_verdict(scene()))
+
+    def test_each_rule_has_its_own_reason(self):
+        self.assertIn("too little sky", A.check_safe(sky_prob(skyline=2), True))
+        self.assertIn("almost all sky", A.check_safe(sky_prob(skyline=195), True))
+        low_sky = np.zeros((200, 300), np.float32)
+        low_sky[60:140] = 1.0                       # a 'sky' band that doesn't touch the top
+        self.assertIn("top edge", A.check_safe(low_sky, True))
+        unsure = sky_prob()
+        unsure[:80, :150] = 0.55                    # half of the sky area is ~0.5
+        self.assertIn("unsure", A.check_safe(unsure, True))
+
+    def test_clean_mask_passes(self):
+        self.assertIsNone(A.check_safe(sky_prob(), True))
+        self.assertIsNone(A.check_safe(sky_prob(), True, scene()))  # bright sky over a darker house
+
+    def test_dark_region_marked_as_sky_is_rejected(self):
+        """A confident mask over a ceiling: darker than the room below, so not sky."""
+        room = np.empty((200, 300, 3), np.uint8)
+        room[:80] = (90, 85, 80)      # dim ceiling, wrongly masked as sky
+        room[80:] = (170, 160, 150)   # brighter walls and floor
+        reason = A.check_safe(sky_prob(), True, room)
+        self.assertIn("not brighter", reason)
+        self.assertFalse(A.replace_sky(room, exterior=True, prob=sky_prob()).applied)
+
+    def test_skip_leaves_input_untouched(self):
+        img = scene()
+        before = img.copy()
+        A.replace_sky(img, exterior=True, prob=sky_prob(skyline=2))
+        self.assertTrue(np.array_equal(img, before))
+
+
+class BuildingBlockTests(unittest.TestCase):
+    def test_blue_sky_is_deep_at_top_and_pale_from_skyline_down(self):
+        sky = A.blue_sky(100, 40, skyline_row=50)
+        self.assertEqual(sky.shape, (100, 40, 3))
+        self.assertEqual(sky.dtype, np.uint8)
+        self.assertEqual(tuple(sky[0, 0]), A.SKY_TOP_RGB)
+        self.assertEqual(tuple(sky[50, 0]), A.SKY_HORIZON_RGB)
+        self.assertEqual(tuple(sky[99, 39]), A.SKY_HORIZON_RGB)
+        self.assertTrue(np.all(np.diff(sky[:51, 0].astype(int), axis=0) >= 0))  # brightens steadily
+
+    def test_composite_extremes_are_exact(self):
+        img, sky = scene(), A.blue_sky(200, 300, 80)
+        self.assertTrue(np.array_equal(A.composite(img, sky, np.zeros((200, 300), np.float32)), img))
+        self.assertTrue(np.array_equal(A.composite(img, sky, np.ones((200, 300), np.float32)), sky))
+
+    @staticmethod
+    def _as_if_from_small_mask(truth, factor=5):
+        """What the pipeline sees: a mask made at low resolution, then scaled up."""
+        h, w = truth.shape
+        small = cv2.resize(truth, (w // factor, h // factor), interpolation=cv2.INTER_AREA)
+        return cv2.resize(small, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    def test_refinement_keeps_thin_branch_that_the_mask_lost(self):
+        img = scene(300, 400, 200)
+        truth = sky_prob(300, 400, 200)
+        cv2.line(img, (50, 40), (350, 120), (60, 50, 40), 2)   # dark 2 px branch across the sky
+        cv2.line(truth, (50, 40), (350, 120), 0, 2)
+        upscaled = self._as_if_from_small_mask(truth)
+        branch = (truth == 0) & (np.arange(300)[:, None] < 200)
+        refined = A.refine_alpha(img, upscaled)
+        self.assertGreater(float(upscaled[branch].mean()), 0.3)  # the scaled-up mask paints over it
+        self.assertLess(float(refined[branch].mean()), 0.05)     # refinement keeps the branch
+
+    def test_refinement_reduces_error_at_a_roofline(self):
+        img = scene(300, 400, 150)
+        truth = sky_prob(300, 400, 150)
+        upscaled = self._as_if_from_small_mask(truth)
+        refined = A.refine_alpha(img, upscaled)
+        self.assertLess(float(np.abs(refined - truth).mean()), float(np.abs(upscaled - truth).mean()))
+
+    def test_refinement_never_adds_sky(self):
+        rng = np.random.default_rng(0)
+        img = rng.integers(0, 256, (120, 160, 3), dtype=np.uint8)
+        prob = rng.random((120, 160)).astype(np.float32)
+        self.assertTrue(np.all(A.refine_alpha(img, prob) <= prob))
+
+    def test_lighting_strength_zero_changes_nothing(self):
+        img = scene()
+        alpha = sky_prob()
+        self.assertTrue(np.array_equal(A.match_lighting(img, alpha, A.blue_sky(200, 300, 80), 0), img))
+
+    def test_lighting_moves_house_toward_blue_and_leaves_brightness(self):
+        img = scene()
+        alpha = sky_prob()
+        out = A.match_lighting(img, alpha, A.blue_sky(200, 300, 80), strength=0.5)
+        before = cv2.cvtColor(img[150:, :], cv2.COLOR_RGB2LAB).astype(int)
+        after = cv2.cvtColor(out[150:, :], cv2.COLOR_RGB2LAB).astype(int)
+        self.assertLess(after[..., 2].mean(), before[..., 2].mean())       # LAB b falls = bluer
+        self.assertLessEqual(abs(after[..., 0].mean() - before[..., 0].mean()), 1.0)  # L kept
+
+
+class ReplaceSkyTests(unittest.TestCase):
+    def test_sky_replaced_and_house_kept_away_from_the_edge(self):
+        img = scene()
+        result = A.replace_sky(img, exterior=True, prob=sky_prob(), strength=0)
+        self.assertTrue(result.applied, result.reason)
+        self.assertEqual(result.image.shape, img.shape)
+        sky = A.blue_sky(200, 300, A.horizon_row(result.alpha))
+        # 10 px from the roof line on either side, the answer is fully determined.
+        self.assertLessEqual(int(np.abs(result.image[:70].astype(int) - sky[:70]).max()), 1)
+        self.assertTrue(np.array_equal(result.image[90:], img[90:]))
+
+    def test_given_sky_photo_is_used_instead_of_the_gradient(self):
+        img = scene()
+        photo_sky = np.full((50, 50, 3), (10, 200, 30), np.uint8)
+        result = A.replace_sky(img, exterior=True, sky_rgb=photo_sky, prob=sky_prob(), strength=0)
+        self.assertTrue(np.array_equal(result.image[10, 10], [10, 200, 30]))
+
+
+class ModelTests(unittest.TestCase):
+    """Uses the committed v1 checkpoint; CPU, about a second."""
+
+    def test_probability_map_matches_image_size_and_range(self):
+        img = scene(240, 320, 100)
+        prob = A.sky_probability(img)
+        self.assertEqual(prob.shape, (240, 320))
+        self.assertEqual(prob.dtype, np.float32)
+        self.assertGreaterEqual(float(prob.min()), 0.0)
+        self.assertLessEqual(float(prob.max()), 1.0)
+
+    def test_pt_state_dict_gives_same_result_as_torchscript(self):
+        """The path v2 will take: a plain weights file instead of TorchScript."""
+        import torch
+
+        img = scene(240, 320, 100)
+        ts_prob = A.sky_probability(img, A.load_model(A.DEFAULT_CHECKPOINT))
+        with tempfile.TemporaryDirectory() as d:
+            pt = Path(d) / "best.pt"
+            torch.save({"model": A.load_model(A.DEFAULT_CHECKPOINT).state_dict()}, pt)
+            pt_prob = A.sky_probability(img, A.load_model(pt))
+        self.assertTrue(np.array_equal(ts_prob, pt_prob))
+
+
+if __name__ == "__main__":
+    unittest.main()
