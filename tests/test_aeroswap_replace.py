@@ -161,6 +161,51 @@ class ReplaceSkyTests(unittest.TestCase):
         self.assertTrue(np.array_equal(result.image[10, 10], [10, 200, 30]))
 
 
+class SaveTests(unittest.TestCase):
+    def _fused(self, folder):
+        path = Path(folder) / "house_fused.jpg"
+        cv2.imwrite(str(path), cv2.cvtColor(scene(), cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, 95])
+        return path
+
+    def test_writes_new_full_size_file_and_leaves_original_untouched(self):
+        with tempfile.TemporaryDirectory() as d:
+            fused = self._fused(d)
+            before = fused.read_bytes()
+            out = Path(d) / "house_sky.jpg"
+            result = A.save_sky_version(fused, out, exterior=True, prob=sky_prob())
+            self.assertTrue(result.applied)
+            self.assertEqual(cv2.imread(str(out)).shape, (200, 300, 3))
+            self.assertEqual(fused.read_bytes(), before)
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()),
+                             ["house_fused.jpg", "house_sky.jpg"])  # no temporary file left
+
+    def test_refuses_to_overwrite_inputs_or_bad_formats(self):
+        with tempfile.TemporaryDirectory() as d:
+            fused = self._fused(d)
+            sky = Path(d) / "sky.png"
+            cv2.imwrite(str(sky), np.full((20, 20, 3), 200, np.uint8))
+            with self.assertRaisesRegex(ValueError, "overwrite"):
+                A.save_sky_version(fused, fused, exterior=True, prob=sky_prob())
+            with self.assertRaisesRegex(ValueError, "overwrite"):
+                A.save_sky_version(fused, sky, exterior=True, sky_path=sky, prob=sky_prob())
+            with self.assertRaisesRegex(ValueError, "JPEG or PNG"):
+                A.save_sky_version(fused, Path(d) / "out.bmp", exterior=True, prob=sky_prob())
+
+    def test_skip_raises_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            fused = self._fused(d)
+            out = Path(d) / "house_sky.jpg"
+            with self.assertRaisesRegex(ValueError, "interior"):
+                A.save_sky_version(fused, out, exterior=False)
+            self.assertFalse(out.exists())
+
+    def test_overlay_tints_only_sky(self):
+        img = scene()
+        out = A.overlay_mask(img, sky_prob())
+        self.assertFalse(np.array_equal(out[:80], img[:80]))
+        self.assertTrue(np.array_equal(out[80:], img[80:]))
+
+
 class ModelTests(unittest.TestCase):
     """Uses the committed checkpoints; CPU, about a second each."""
 

@@ -19,12 +19,14 @@ without re-running post-processing; releasing a slider logs the value against
 the global default. Brackets that aren't classified (not fused yet, or
 classification failed) leave the sliders alone and log nothing.
 
-Sky-mask review runs on another worker thread. A user can choose a sky image,
-review the replacement, and save a separate sky version. Neither preview nor
-save modifies the original fused JPEG.
+AeroSwap sky replacement (processing/aeroswap.py) runs on another worker thread.
+Preview sky checks a downscaled copy: if real sky is present it shows the photo
+with a clear blue sky; if not, it shows what was detected and why it was left
+alone. The user may choose their own sky photo instead, and Save sky version
+redoes the replacement at full resolution into a separate file. Neither preview
+nor save modifies the original fused JPEG.
 """
 
-import os
 import sys
 import time
 from collections import OrderedDict
@@ -47,9 +49,9 @@ from core.prototype import (
     CLAHE_CLIP, JPEG_EXTS, SATURATION, TIFF_EXTS, brightness, describe_exposure,
     enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets,
 )
-from processing.scenesense import classify_scene, is_exterior
-from processing.sky_preview import mask_overlay, predict_sky_probability
-from processing.sky_replace import composite_sky, read_rgb, save_sky_version
+from processing import aeroswap
+from processing.scenesense import classify_scene
+from processing.sky_replace import read_rgb
 from ui.style import apply_theme
 
 WARNING_COLOR = QColor("#faa61a")
@@ -61,7 +63,21 @@ SLIDER_SCALE = 100          # QSlider holds ints; value 150 means 1.50
 CONTRAST_RANGE = (1.0, 3.0, 0.1)    # min, max, step
 SATURATION_RANGE = (1.0, 2.0, 0.05)
 SLIDER_SETTLE_MS = 300      # merges bursts of wheel/arrow-key steps into one run
-EXPERIMENTAL_SKY_ENABLED = os.environ.get("ESTATELENS_EXPERIMENTAL_SKY") == "1"
+
+
+@dataclass
+class SkyPreview:
+    """One bracket's AeroSwap check, made on the downscaled preview copy."""
+    verdict: object          # SceneSense: True exterior, False interior, None unsure
+    probability: object      # sky probability at preview size, or None if not run
+    overlay: object          # QImage with detected sky tinted, or None
+    preview: object          # QImage with the sky replaced, or None if skipped
+    coverage: object         # share of the photo detected as sky, or None
+    reason: object           # why the sky was not replaced, or None
+
+    @property
+    def applied(self):
+        return self.preview is not None
 
 
 @dataclass(frozen=True)
@@ -209,9 +225,9 @@ class PreviewWorker(QObject):
 
 
 class SkyPreviewWorker(QObject):
-    """Generate a mask overlay without changing the fused JPEG."""
+    """Check for sky with AeroSwap on a downscaled copy; the fused JPEG is not changed."""
 
-    ready = Signal(int, object, object, float, bool, float, str)
+    ready = Signal(int, object, str)  # index, SkyPreview, error
     finished = Signal()
 
     def __init__(self, index, after_path):
@@ -226,29 +242,34 @@ class SkyPreviewWorker(QObject):
             if fused is None:
                 raise ValueError(f"could not read {self.after_path.name}")
             small = downscale(fused)
-            exterior, confidence = is_exterior(small, db_path=None)
+            verdict = aeroswap.scene_verdict(small)
             rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
-            probability = predict_sky_probability(rgb)
-            overlay, coverage = mask_overlay(rgb, probability)
-            self.ready.emit(self.index, to_qimage(overlay), probability, coverage,
-                            exterior, confidence, "")
+            # A confident interior is skipped before the model runs.
+            probability = None if verdict is False else aeroswap.sky_probability(rgb)
+            result = aeroswap.replace_sky(rgb, verdict, prob=probability)
+            overlay = (to_qimage(aeroswap.overlay_mask(rgb, probability))
+                       if probability is not None else None)
+            preview = to_qimage(result.image) if result.applied else None
+            self.ready.emit(self.index, SkyPreview(verdict, probability, overlay, preview,
+                                                   result.sky_fraction, result.reason), "")
         except Exception as e:
-            self.ready.emit(self.index, None, None, 0.0, False, 0.0, str(e))
+            self.ready.emit(self.index, None, str(e))
         finally:
             self.finished.emit()
 
 
 class SkyCompositeWorker(QObject):
-    """Build a replacement preview after the user chooses a sky image."""
+    """Preview the replacement with a sky photo the user chose instead of the blue sky."""
 
     ready = Signal(int, object, object, str)  # index, QImage, sky path, error
     finished = Signal()
 
-    def __init__(self, index, fused_path, sky_path, probability):
+    def __init__(self, index, fused_path, sky_path, verdict, probability):
         super().__init__()
         self.index = index
         self.fused_path = fused_path
         self.sky_path = sky_path
+        self.verdict = verdict
         self.probability = probability
 
     @Slot()
@@ -256,8 +277,10 @@ class SkyCompositeWorker(QObject):
         try:
             fused = downscale(read_rgb(self.fused_path))
             sky = read_rgb(self.sky_path)
-            preview = composite_sky(fused, sky, self.probability)
-            self.ready.emit(self.index, to_qimage(preview), self.sky_path, "")
+            result = aeroswap.replace_sky(fused, self.verdict, sky_rgb=sky, prob=self.probability)
+            if not result.applied:
+                raise ValueError(result.reason)
+            self.ready.emit(self.index, to_qimage(result.image), self.sky_path, "")
         except Exception as e:
             self.ready.emit(self.index, None, self.sky_path, str(e))
         finally:
@@ -265,23 +288,24 @@ class SkyCompositeWorker(QObject):
 
 
 class SkySaveWorker(QObject):
-    """Save a separate full-resolution sky version after visual approval."""
+    """Redo the replacement at full resolution and save it as a separate file."""
 
     done = Signal(int, object, str)  # index, output path, error
     finished = Signal()
 
-    def __init__(self, index, fused_path, sky_path, probability, output_path):
+    def __init__(self, index, fused_path, sky_path, verdict, output_path):
         super().__init__()
         self.index = index
         self.fused_path = fused_path
-        self.sky_path = sky_path
-        self.probability = probability
+        self.sky_path = sky_path          # None: the generated clear blue sky
+        self.verdict = verdict
         self.output_path = output_path
 
     @Slot()
     def run(self):
         try:
-            save_sky_version(self.fused_path, self.sky_path, self.probability, self.output_path)
+            aeroswap.save_sky_version(self.fused_path, self.output_path, self.verdict,
+                                      sky_path=self.sky_path)
             self.done.emit(self.index, self.output_path, "")
         except Exception as e:
             self.done.emit(self.index, self.output_path, str(e))
@@ -452,8 +476,8 @@ class MainWindow(QMainWindow):
         self._scene_types = {}           # bracket index -> SceneSense label
         self._sky_thread = None
         self._sky_worker = None
-        self._sky_cache = {}             # bracket index -> overlay, probability, coverage, exterior, confidence
-        self._sky_composite_cache = {}   # bracket index -> composite QImage, chosen sky path
+        self._sky_cache = {}             # bracket index -> SkyPreview
+        self._sky_composite_cache = {}   # bracket index -> (replaced QImage, sky path or None for blue sky)
         self._sky_display_index = None   # overlay currently shown in the After pane
         self._sky_display_mode = None    # mask, composite, or None
 
@@ -510,7 +534,7 @@ class MainWindow(QMainWindow):
         self.preview_status = QLabel("Fuse a bracket, or click one that is already done.")
         self.preview_status.setObjectName("PreviewCaptionLabel")
         self.preview_status.setWordWrap(True)
-        self.sky_button = QPushButton("Preview sky mask")
+        self.sky_button = QPushButton("Preview sky")
         self.sky_button.setEnabled(False)
         self.choose_sky_button = QPushButton("Choose sky…")
         self.choose_sky_button.setEnabled(False)
@@ -557,14 +581,13 @@ class MainWindow(QMainWindow):
         preview_rows = QVBoxLayout()
         preview_rows.addLayout(panes, 1)
         preview_rows.addWidget(self.preview_status)
-        if EXPERIMENTAL_SKY_ENABLED:
-            preview_controls = QHBoxLayout()
-            preview_controls.addStretch(1)
-            preview_controls.addWidget(self.sky_button)
-            preview_controls.addWidget(self.choose_sky_button)
-            preview_controls.addWidget(self.save_sky_button)
-            preview_controls.addWidget(self.photo_button)
-            preview_rows.addLayout(preview_controls)
+        preview_controls = QHBoxLayout()
+        preview_controls.addStretch(1)
+        preview_controls.addWidget(self.sky_button)
+        preview_controls.addWidget(self.choose_sky_button)
+        preview_controls.addWidget(self.save_sky_button)
+        preview_controls.addWidget(self.photo_button)
+        preview_rows.addLayout(preview_controls)
         preview_panel = QWidget()
         preview_panel.setObjectName("PreviewPanel")
         preview_panel.setLayout(preview_rows)
@@ -862,10 +885,10 @@ class MainWindow(QMainWindow):
                  and not self._busy and self._post_thread is None
                  and self._sky_thread is None and not self._post_timer.isActive())
         self.sky_button.setEnabled(ready)
-        confirmed_exterior = index in self._sky_cache and self._sky_cache[index][3]
-        self.choose_sky_button.setEnabled(ready and confirmed_exterior)
+        sky_found = index in self._sky_cache and self._sky_cache[index].applied
+        self.choose_sky_button.setEnabled(ready and sky_found)
         self.save_sky_button.setEnabled(
-            ready and confirmed_exterior and index in self._sky_composite_cache
+            ready and sky_found and index in self._sky_composite_cache
             and self._sky_display_index == index and self._sky_display_mode == "composite")
         self.photo_button.setEnabled(index is not None and self._sky_display_index == index)
 
@@ -890,38 +913,42 @@ class MainWindow(QMainWindow):
                 or self._sky_thread is not None or self._post_timer.isActive()):
             return
         if index in self._sky_cache:
-            self.show_sky_overlay(index)
+            self.show_sky_result(index)
             return
         worker = SkyPreviewWorker(index, self.results[index][1])
         self.start_sky_task(worker, worker.ready, self.on_sky_ready,
-                            f"Checking sky in bracket {index + 1}… original photo unchanged.")
+                            f"Checking for sky in bracket {index + 1}… original photo unchanged.")
 
-    @Slot(int, object, object, float, bool, float, str)
-    def on_sky_ready(self, index, overlay, probability, coverage, exterior, confidence, error):
+    @Slot(int, object, str)
+    def on_sky_ready(self, index, preview, error):
         if error:
             if index == self.selected_index():
                 self.preview_status.setText(f"Sky preview failed: {error}")
             return
-        self._sky_cache[index] = (overlay, probability, coverage, exterior, confidence)
+        self._sky_cache[index] = preview
+        if preview.applied:
+            self._sky_composite_cache[index] = (preview.preview, None)  # None: clear blue sky
         if index == self.selected_index():
-            self.show_sky_overlay(index)
+            self.show_sky_result(index)
 
-    def show_sky_overlay(self, index):
-        overlay, _probability, coverage, exterior, confidence = self._sky_cache[index]
-        self.after_pane.set_image(overlay)
-        self.after_caption.setText("After — predicted sky highlighted (preview only)")
-        self._sky_display_index = index
-        self._sky_display_mode = "mask"
-        scene = (f"SceneSense: exterior ({confidence:.2f})" if exterior else
-                 "SceneSense: exterior not confirmed; this may be a ceiling or wall")
-        self.preview_status.setText(
-            f"AeroSwap marked {coverage:.0%} as sky. {scene}. Original output unchanged.")
+    def show_sky_result(self, index):
+        """Replaced preview if real sky was found; otherwise what was detected and why it was skipped."""
+        preview = self._sky_cache[index]
+        if preview.applied:
+            self.show_sky_composite(index)
+            return
+        if preview.overlay is not None:
+            self.after_pane.set_image(preview.overlay)
+            self.after_caption.setText("After — detected sky highlighted (not replaced)")
+            self._sky_display_index = index
+            self._sky_display_mode = "mask"
+        self.preview_status.setText(f"Sky not replaced: {preview.reason}. Original output unchanged.")
         self.update_sky_buttons()
 
     @Slot()
     def choose_sky_selected(self):
         index = self.selected_index()
-        if (index not in self._sky_cache or not self._sky_cache[index][3]
+        if (index not in self._sky_cache or not self._sky_cache[index].applied
                 or self._busy or self._post_thread is not None or self._sky_thread is not None
                 or self._post_timer.isActive()):
             return
@@ -930,8 +957,9 @@ class MainWindow(QMainWindow):
             "Images (*.jpg *.jpeg *.png)")
         if not filename:
             return
-        probability = self._sky_cache[index][1]
-        worker = SkyCompositeWorker(index, self.results[index][1], Path(filename), probability)
+        preview = self._sky_cache[index]
+        worker = SkyCompositeWorker(index, self.results[index][1], Path(filename),
+                                    preview.verdict, preview.probability)
         self.start_sky_task(worker, worker.ready, self.on_sky_composite_ready,
                             "Building sky version preview… original photo unchanged.")
 
@@ -946,12 +974,15 @@ class MainWindow(QMainWindow):
             self.show_sky_composite(index)
 
     def show_sky_composite(self, index):
-        preview, _sky_path = self._sky_composite_cache[index]
-        self.after_pane.set_image(preview)
+        image, sky_path = self._sky_composite_cache[index]
+        self.after_pane.set_image(image)
         self.after_caption.setText("After — sky version preview (not saved)")
         self._sky_display_index = index
         self._sky_display_mode = "composite"
+        coverage = self._sky_cache[index].coverage
+        sky_name = "a clear blue sky" if sky_path is None else Path(sky_path).name
         self.preview_status.setText(
+            f"AeroSwap found sky in {coverage:.0%} of the photo and replaced it with {sky_name}. "
             "Review the roofline and buildings carefully. Save sky version writes a new file; "
             "the original remains unchanged.")
         self.update_sky_buttons()
@@ -961,7 +992,7 @@ class MainWindow(QMainWindow):
         index = self.selected_index()
         if (index not in self._sky_composite_cache or self._sky_display_index != index
                 or self._sky_display_mode != "composite" or index not in self._sky_cache
-                or not self._sky_cache[index][3] or self._busy or self._post_thread is not None
+                or not self._sky_cache[index].applied or self._busy or self._post_thread is not None
                 or self._sky_thread is not None or self._post_timer.isActive()):
             return
         fused_path = self.results[index][1]
@@ -974,12 +1005,12 @@ class MainWindow(QMainWindow):
         output_path = Path(filename)
         if not output_path.suffix:
             output_path = output_path.with_suffix(".jpg")
-        sky_path = self._sky_composite_cache[index][1]
-        if output_path.resolve() in (fused_path.resolve(), sky_path.resolve()):
+        sky_path = self._sky_composite_cache[index][1]   # None: the clear blue sky
+        protected = {fused_path.resolve()} | ({sky_path.resolve()} if sky_path is not None else set())
+        if output_path.resolve() in protected:
             self.preview_status.setText("Choose a new filename; input photos cannot be overwritten.")
             return
-        probability = self._sky_cache[index][1]
-        worker = SkySaveWorker(index, fused_path, sky_path, probability, output_path)
+        worker = SkySaveWorker(index, fused_path, sky_path, self._sky_cache[index].verdict, output_path)
         self.start_sky_task(worker, worker.done, self.on_sky_saved,
                             f"Saving sky version for bracket {index + 1}…")
 

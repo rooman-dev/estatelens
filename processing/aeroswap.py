@@ -16,8 +16,8 @@ Steps, one function each so every step can be tested and tuned on its own:
   5. match_lighting   small colour shift of the house toward the new sky
   6. composite        photo * (1 - alpha) + sky * alpha
 
-The input image is never modified, and nothing is written to disk here: the
-caller saves the result as a separate file (see processing.sky_replace).
+The input image is never modified. Only save_sky_version() writes to disk, and
+it always writes a NEW file, refusing to overwrite the fused photo or the sky photo.
 
 The model is chosen by checkpoint path: a TorchScript file (.ts, v1) or a
 training checkpoint / state_dict (.pt, v2). The default is v2.
@@ -26,6 +26,7 @@ Every threshold below is an untuned first guess, to be tuned on labelled
 property photos.
 """
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -241,6 +242,14 @@ def composite(rgb, sky_rgb, alpha):
     return out
 
 
+def overlay_mask(rgb, prob, colour=(255, 0, 255)):
+    """Review image: pixels the model calls sky (> 0.5) tinted, for showing what was detected."""
+    out = rgb.copy()
+    sky = prob > 0.5
+    out[sky] = (0.5 * rgb[sky] + 0.5 * np.array(colour)).astype(np.uint8)
+    return out
+
+
 # ---------------------------------------------------------------- entry point
 
 def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIGHTING_STRENGTH):
@@ -273,3 +282,47 @@ def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIG
         sky = fill_frame(sky_rgb, width, height)
     base = match_lighting(rgb, alpha, sky, strength)
     return SkyResult(composite(base, sky, alpha), True, None, fraction, alpha)
+
+
+# ---------------------------------------------------------------- saving
+
+def _read_rgb(path):
+    bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if bgr is None:
+        raise OSError(f"could not read image: {path}")
+    return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+
+
+def save_sky_version(fused_path, output_path, exterior, sky_path=None, prob=None, model=None):
+    """Replace the sky at full resolution and write it to a NEW file. Returns the SkyResult.
+
+    Refuses to overwrite the fused photo or the sky photo, and writes through a
+    temporary file so a crash never leaves a half-written image. Raises ValueError
+    if the sky checks decide not to replace: the preview may have passed on a
+    smaller copy, but the full-resolution run is what gets saved.
+    """
+    fused_path, output_path = Path(fused_path), Path(output_path)
+    protected = {fused_path.resolve()}
+    if sky_path is not None:
+        protected.add(Path(sky_path).resolve())
+    if output_path.resolve() in protected:
+        raise ValueError("sky version cannot overwrite an input photo")
+    if output_path.suffix.lower() not in (".jpg", ".jpeg", ".png"):
+        raise ValueError("sky version must be a JPEG or PNG")
+
+    rgb = _read_rgb(fused_path)
+    sky = _read_rgb(sky_path) if sky_path is not None else None
+    result = replace_sky(rgb, exterior, sky_rgb=sky, prob=prob, model=model)
+    if not result.applied:
+        raise ValueError(f"sky not replaced: {result.reason}")
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = output_path.with_name(output_path.stem + ".tmp" + output_path.suffix)
+    options = [cv2.IMWRITE_JPEG_QUALITY, 95] if output_path.suffix.lower() in (".jpg", ".jpeg") else []
+    try:
+        if not cv2.imwrite(str(temporary), cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR), options):
+            raise OSError(f"could not write sky version: {temporary}")
+        os.replace(temporary, output_path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return result
