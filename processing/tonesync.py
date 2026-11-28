@@ -286,16 +286,52 @@ def _correct_one(name, group, image, s, target, strength, max_dL, max_dab, resul
         report.reason = "needs " + ", ".join(over)
         return report
 
-    report.applied_dL = strength * report.needed_dL
+    wanted_dL = strength * report.needed_dL
     if colour_measured:
         report.applied_da = strength * (target["a"] - s.a)
         report.applied_db = strength * (target["b"] - s.b)
-    result.corrected[name] = apply_correction(image, s.L, s.L + report.applied_dL,
-                                              report.applied_da, report.applied_db)
+    curve_L = _curve_target(image, s.L, s.L + wanted_dL, report.applied_da, report.applied_db)
+    corrected = apply_correction(image, s.L, curve_L, report.applied_da, report.applied_db)
+    result.corrected[name] = corrected
+    # Log what was achieved, measured the same way as the target, not what was asked for.
+    achieved = measure(corrected).L
+    report.applied_dL = wanted_dL if achieved is None else achieved - s.L
     report.status = "corrected"
     if not colour_measured:
         report.reason = "no neutral pixels found; brightness only"
     return report
+
+
+CURVE_SEARCH_STEPS = 20       # bisection steps; 98 L units / 2**20 is far below anything visible
+CURVE_SEARCH_TOLERANCE = 0.05  # L units
+
+
+def _curve_target(image, source_L, wanted_L, da, db):
+    """The curve setting that makes the MEASURED median land on wanted_L.
+
+    apply_correction maps the median of all pixels, but measure() takes the median of
+    the usable pixels only (L within VALID_L). Darkening pushes near-black pixels out
+    of that set and moves its median back up, so aiming the curve at wanted_L directly
+    under-corrects (on a real dark room: -3.39 asked, -0.92 achieved). Bisection on the
+    small analysis copy finds the setting that hits the target as measure() sees it;
+    the brighter the setting, the brighter the result, so the search is monotonic.
+    """
+    small = _shrink(_to_float(image))
+    lo, hi = L_CLAMP
+    best = wanted_L
+    for _ in range(CURVE_SEARCH_STEPS):
+        mid = (lo + hi) / 2
+        measured = measure(apply_correction(small, source_L, mid, da, db)).L
+        if measured is None:              # too clipped to judge: fall back to the direct mapping
+            return wanted_L
+        best = mid
+        if abs(measured - wanted_L) <= CURVE_SEARCH_TOLERANCE:
+            break
+        if measured < wanted_L:
+            lo = mid
+        else:
+            hi = mid
+    return best
 
 
 # ---------------------------------------------------------------- logging
