@@ -31,9 +31,9 @@ def write_bracket(folder):
     return paths
 
 
-def queue_job(conn, files, output, replace_sky):
+def queue_job(conn, files, output, replace_sky, web_export=False):
     settings = {"half_size": False, "align": False, "clahe_clip": 1.5, "saturation": 1.1,
-                "tile_size": 0, "overlap": 256, "replace_sky": replace_sky}
+                "tile_size": 0, "overlap": 256, "replace_sky": replace_sky, "web_export": web_export}
     with conn:
         conn.execute("INSERT INTO jobs (bracket_files, status, output_path, created_at, settings) "
                      "VALUES (?, 'pending', ?, ?, ?)", (json.dumps(files), str(output), "now", json.dumps(settings)))
@@ -53,6 +53,7 @@ class SchemaTests(unittest.TestCase):
             columns = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
             conn.close()
             self.assertIn("sky_result", columns)
+            self.assertIn("web_result", columns)
 
 
 class SkyStepTests(unittest.TestCase):
@@ -77,15 +78,47 @@ class SkyStepTests(unittest.TestCase):
         self.assertTrue(exists)
 
     def test_replaced_sky_is_recorded(self):
-        row, _, _ = self._run(True, SimpleNamespace(applied=True, reason=None))
+        row, _, _ = self._run(True, SimpleNamespace(applied=True, reason=None, image=np.zeros((96, 128, 3), np.uint8)))
         self.assertEqual(row["sky_result"], "replaced")
 
     def test_no_sky_jobs_never_call_aeroswap(self):
-        row, step, exists = self._run(False, SimpleNamespace(applied=True, reason=None))
+        row, step, exists = self._run(False, SimpleNamespace(applied=True, reason=None, image=np.zeros((96, 128, 3), np.uint8)))
         self.assertEqual(row["status"], "complete", row["error"])
         self.assertIsNone(row["sky_result"])
         self.assertEqual(step.call_count, 0)
         self.assertTrue(exists)
+
+
+class WebExportTests(unittest.TestCase):
+    """The web step runs for real here (DataShield), with or without ExifTool installed."""
+
+    def _run(self, web_export):
+        with tempfile.TemporaryDirectory() as d:
+            files = write_bracket(d)
+            output = Path(d) / "out" / "a_fused.jpg"
+            conn = scheduler.connect(Path(d) / "jobs.db")
+            queue_job(conn, files, output, replace_sky=False, web_export=web_export)
+            scheduler.process_pending(conn)
+            row = conn.execute("SELECT status, error, web_result FROM jobs").fetchone()
+            web = output.parent / "web" / "a_fused_web.jpg"
+            info = (row["status"], row["error"], row["web_result"], web.exists(),
+                    None if not web.exists() else cv2.imread(str(web)).shape[:2],
+                    cv2.imread(str(output)).shape[:2])
+            conn.close()
+            return info
+
+    def test_web_copy_written_and_recorded(self):
+        status, error, web_result, exists, web_size, out_size = self._run(True)
+        self.assertEqual(status, "complete", error)
+        self.assertTrue(exists)
+        self.assertEqual(web_size, out_size)          # small image: never enlarged, same size
+        self.assertTrue(web_result.startswith("web "), web_result)
+
+    def test_no_web_jobs_write_no_web_copy(self):
+        status, error, web_result, exists, _, _ = self._run(False)
+        self.assertEqual(status, "complete", error)
+        self.assertFalse(exists)
+        self.assertIsNone(web_result)
 
 
 if __name__ == "__main__":

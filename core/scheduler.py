@@ -19,7 +19,11 @@ Usage:
     python -m core.scheduler [input_dir output_dir] [--db data/estatelens.db]
                              [--half-size] [--no-align] [--clahe-clip 2.0] [--saturation 1.25]
                              [--tile-size 2048] [--overlap 256]
-                             [--no-sky] [--retry-failed] [--history] [--compare-tiling]
+                             [--no-sky] [--no-web] [--retry-failed] [--history] [--compare-tiling]
+
+Web export: by default each job also saves output_dir/web/<name>_web.jpg through
+DataShield (at most 2048 px, metadata from the normal exposure, GPS removed);
+a summary is stored in jobs.web_result.
 
 Sky replacement: by default each job ends with AeroSwap's pipeline step (the
 same function the desktop app uses). Real sky becomes a clear blue sky and the
@@ -68,7 +72,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     error          TEXT,
     wall_seconds   REAL,
     peak_memory_mb REAL,
-    sky_result     TEXT                    -- 'replaced', or why AeroSwap left the sky; NULL if not run
+    sky_result     TEXT,                   -- 'replaced', or why AeroSwap left the sky; NULL if not run
+    web_result     TEXT                    -- DataShield web export summary; NULL if not run
 );
 CREATE TABLE IF NOT EXISTS runs (
     run_id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -109,8 +114,10 @@ def connect(db_path):
     columns = {r["name"] for r in conn.execute("PRAGMA table_info(memory_benchmarks)")}
     if "peak_commit_mb" not in columns:
         conn.execute("ALTER TABLE memory_benchmarks ADD COLUMN peak_commit_mb REAL")
-    if "sky_result" not in {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}:
-        conn.execute("ALTER TABLE jobs ADD COLUMN sky_result TEXT")
+    job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
+    for column in ("sky_result", "web_result"):
+        if column not in job_columns:
+            conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
     return conn
 
 
@@ -305,13 +312,15 @@ def mertens(images, tile_size, overlap, guide_factor=GUIDE_FACTOR):
 
 
 def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, saturation, tile_size, overlap,
-                       replace_sky=False):
+                       replace_sky=False, web_export=False):
     """prototype.fuse_bracket with tiled Mertens; every other step is the same and runs on the whole image.
 
     Alignment, perspective and CLAHE are global operations, so they must never run
-    per tile. With replace_sky, AeroSwap's pipeline step runs last (same function as
-    the desktop app). Off by default so memory benchmarks measure fusion alone.
-    Returns (perspective note, (width, height), number of tiles, sky result or None).
+    per tile. With replace_sky, AeroSwap's pipeline step runs next, then with
+    web_export DataShield's web export (same functions as the desktop app). Both
+    are off by default so memory benchmarks measure fusion alone.
+    Returns (perspective note, (width, height), number of tiles, sky result or None,
+    web export note or None).
     Stopgap: keep in step with prototype.fuse_bracket until lumamerge replaces both.
     """
     images = [load_image(f["path"], half_size) for f in bracket]
@@ -331,12 +340,19 @@ def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, satur
     if not cv2.imwrite(str(out_path), cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
                        [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]):
         raise OSError(f"could not write {out_path}")
-    sky = None
+    sky = web = None
     if replace_sky:
         from processing import aeroswap  # imported here: torch is slow to load and benchmarks don't need it
         result = aeroswap.sky_step(out, out_path, quality=JPEG_QUALITY)
         sky = "replaced" if result.applied else result.reason
-    return note, (width, height), tiles, sky
+        if result.applied:
+            out = result.image
+    if web_export:
+        from processing import datashield
+        # Metadata comes from the bracket's normal exposure (the middle of the dark-to-bright list).
+        exported = datashield.web_step(out, bracket[len(bracket) // 2]["path"], out_path)
+        web = datashield.web_note(exported)
+    return note, (width, height), tiles, sky, web
 
 
 def run_job(conn, job):
@@ -360,13 +376,18 @@ def run_job(conn, job):
         with memory:
             # Jobs queued before tiling existed have no tile settings: fuse them whole, as queued.
             # Jobs queued before sky replacement existed have no replace_sky setting: run them as queued.
-            _, _, tiles, sky = fuse_bracket_tiled(bracket, output_path, settings["half_size"], settings["align"],
-                                                  settings["clahe_clip"], settings["saturation"],
-                                                  settings.get("tile_size", 0), settings.get("overlap", OVERLAP),
-                                                  replace_sky=settings.get("replace_sky", False))
+            # Likewise for replace_sky and web_export: older jobs run without those steps.
+            _, _, tiles, sky, web = fuse_bracket_tiled(
+                bracket, output_path, settings["half_size"], settings["align"],
+                settings["clahe_clip"], settings["saturation"],
+                settings.get("tile_size", 0), settings.get("overlap", OVERLAP),
+                replace_sky=settings.get("replace_sky", False), web_export=settings.get("web_export", False))
             if not settings.get("replace_sky", False):
                 from processing.aeroswap import remove_stale_nosky
                 remove_stale_nosky(output_path)
+            if not settings.get("web_export", False):
+                from processing.datashield import remove_web
+                remove_web(output_path)
     except Exception as e:
         wall = time.perf_counter() - start
         peak = memory.peak_mb if hasattr(memory, "peak") else None
@@ -376,10 +397,10 @@ def run_job(conn, job):
 
     wall = time.perf_counter() - start
     set_status(conn, job_id, "complete", error=None, wall_seconds=wall, peak_memory_mb=memory.peak_mb,
-               sky_result=sky)
+               sky_result=sky, web_result=web)
     print(f"[job {job_id}] complete -> {output_path.name} "
           f"({wall:.1f}s, peak {memory.peak_mb:.0f} MB, {tiles} tile(s)"
-          f"{'' if sky is None else ', sky ' + sky})")
+          f"{'' if sky is None else ', sky ' + sky}{'' if web is None else ', ' + web})")
 
 
 def process_pending(conn):
@@ -397,7 +418,7 @@ def benchmark_child(files, out_path, settings, tile_size, results):
         baseline = psutil.Process().memory_info().rss / 2**20
         start = time.perf_counter()
         with PeakMemory() as memory:
-            _, (width, height), tiles, _sky = fuse_bracket_tiled(
+            _, (width, height), tiles, _sky, _web = fuse_bracket_tiled(
                 bracket, out_path, settings["half_size"], settings["align"],
                 settings["clahe_clip"], settings["saturation"], tile_size, settings["overlap"])
         results.put({"tiles": tiles, "width": width, "height": height, "baseline_memory_mb": baseline,
@@ -461,11 +482,12 @@ def compare_tiling(conn, input_dir, output_dir, settings):
 
 def print_history(conn):
     print("jobs:")
-    for r in conn.execute("SELECT job_id, status, wall_seconds, peak_memory_mb, error, sky_result "
+    for r in conn.execute("SELECT job_id, status, wall_seconds, peak_memory_mb, error, sky_result, web_result "
                           "FROM jobs ORDER BY job_id"):
         stats = f"{r['wall_seconds']:.1f}s, {r['peak_memory_mb']:.0f} MB" if r["wall_seconds"] is not None else ""
         sky = f"sky: {r['sky_result']}" if r["sky_result"] else ""
-        print(f"  {r['job_id']:>4}  {r['status']:<9} {stats}  {sky}  {r['error'] or ''}".rstrip())
+        web = r["web_result"] or ""
+        print(f"  {r['job_id']:>4}  {r['status']:<9} {stats}  {sky}  {web}  {r['error'] or ''}".rstrip())
     print("runs:")
     for r in conn.execute("SELECT timestamp, job_id, old_status, new_status FROM runs ORDER BY run_id"):
         print(f"  {r['timestamp']}  job {r['job_id']:>4}  {r['old_status'] or '(new)':<9} -> {r['new_status']}")
@@ -496,6 +518,9 @@ def main():
     parser.add_argument("--no-sky", action="store_true",
                         help="don't replace skies (by default AeroSwap replaces real sky with a clear blue "
                              "sky and keeps the untouched output as *_nosky.jpg)")
+    parser.add_argument("--no-web", action="store_true",
+                        help="don't save web copies (by default DataShield writes output_dir/web/*_web.jpg: "
+                             "at most 2048 px, camera metadata copied, GPS removed)")
     parser.add_argument("--retry-failed", action="store_true", help="requeue failed jobs")
     parser.add_argument("--history", action="store_true", help="print jobs and status transitions, then exit")
     parser.add_argument("--compare-tiling", action="store_true",
@@ -522,7 +547,8 @@ def main():
 
     settings = {"half_size": args.half_size, "align": not args.no_align,
                 "clahe_clip": args.clahe_clip, "saturation": args.saturation,
-                "tile_size": args.tile_size, "overlap": args.overlap, "replace_sky": not args.no_sky}
+                "tile_size": args.tile_size, "overlap": args.overlap, "replace_sky": not args.no_sky,
+                "web_export": not args.no_web}
     if args.compare_tiling:
         compare_tiling(conn, args.input_dir, args.output_dir, settings)
         return
