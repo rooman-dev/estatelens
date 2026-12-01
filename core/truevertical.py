@@ -323,6 +323,11 @@ def estimate_correction(image, focal_px=None):
     if correction_deg > MAX_CORRECTION_DEG:
         diag["reason"] = f"correction too large ({correction_deg:.1f} deg); likely wrong lines"
         return diag
+    # Nothing to gain: the lines that agree are already as vertical as a correction could make them.
+    before_median, before_p90 = diag["before"][0], diag["before"][1]
+    if before_median is not None and max(before_median, before_p90) < MIN_CORRECTION_DEG:
+        diag["reason"] = "already vertical"
+        return diag
     if correction_deg < MIN_CORRECTION_DEG:
         diag["reason"] = "already vertical"
         return diag

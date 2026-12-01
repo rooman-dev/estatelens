@@ -10,8 +10,9 @@ Encoder, best available first (none is a hard dependency):
     2. cv2 + mozjpeg_lossless_optimization (cv2 output, losslessly re-optimised)
     3. cv2                                (progressive, optimised Huffman, 4:2:0)
 
-Metadata: ExifTool copies EXIF/XMP/IPTC from the source (RAW files work).
-GPS is stripped by default, because property coordinates are the address.
+Metadata: ExifTool copies a short list of camera details (ALLOWED_TAGS) from the source
+(RAW files work). Nothing else is copied, because location can hide in many fields and
+property coordinates are the address. The result is then checked without ExifTool too.
 The source ICC profile is not copied: pixels are sRGB after export, and an
 untagged JPEG is treated as sRGB by browsers. Orientation is reset because the
 pixels are already upright. If ExifTool is missing, the JPEG is still written
@@ -39,14 +40,12 @@ DEFAULT_MAX_LONG_EDGE = 2048
 DEFAULT_QUALITY = 85
 MIN_QUALITY = 40
 
-# Embedded previews and maker notes can add megabytes to a web JPEG.
-# "MakerNotes" (not "MakerNotes:all") matches the maker note block itself, which
-# ExifTool copies as one binary tag (e.g. ExifIFD:MakerNoteCanon).
-EXIF_EXCLUDE = ["ICC_Profile:all", "PreviewImage", "ThumbnailImage", "JpgFromRaw",
-                "OtherImage", "MakerNotes"]
-# GPS is removed with deletions ("-TAG=") after the copy, not "--TAG" exclusions:
-# with ExifTool 13.59, "--GPS:all" still let the EXIF GPS block through.
-GPS_TAGS = ["GPS:all", "XMP-exif:GPS*", "XMP:Location*"]
+# Only these camera details are copied. A list of what is allowed is safer than a list of what is
+# removed: location can hide in many places (EXIF GPS, XMP, IPTC city and street, Photoshop
+# fields, maker notes, captions), and each camera or editor adds its own.
+ALLOWED_TAGS = ["Make", "Model", "LensMake", "LensModel", "ExposureTime", "FNumber", "ISO",
+                "ExposureCompensation", "ExposureProgram", "MeteringMode", "Flash", "FocalLength",
+                "FocalLengthIn35mmFormat", "WhiteBalance", "DateTimeOriginal"]
 
 
 @dataclass
@@ -205,9 +204,9 @@ def copy_metadata(source_path, jpeg_path, width, height, keep_gps=False):
         return False
 
     cmd = [exiftool, "-m", "-q", "-q", "-overwrite_original",
-           "-TagsFromFile", str(source_path), "-all:all",
-           *(f"--{tag}" for tag in EXIF_EXCLUDE),
-           *([] if keep_gps else (f"-{tag}=" for tag in GPS_TAGS)),
+           "-all=", "-TagsFromFile", str(source_path),
+           *(f"-EXIF:{tag}" for tag in ALLOWED_TAGS),
+           *(["-GPS:all"] if keep_gps else []),
            "-Orientation#=1", "-ColorSpace#=1",
            f"-ExifImageWidth={width}", f"-ExifImageHeight={height}",
            str(jpeg_path)]
@@ -218,17 +217,66 @@ def copy_metadata(source_path, jpeg_path, width, height, keep_gps=False):
         return False
 
     # Fail safe: a location leak is worse than losing metadata.
-    if not keep_gps and _gps_tags(exiftool, jpeg_path):
-        log.warning("GPS still present after stripping; removing all metadata")
+    if not keep_gps and (location_data(jpeg_path) or _gps_tags(exiftool, jpeg_path)):
+        log.warning("Location data still present after stripping; removing all metadata")
         _strip_all(exiftool, jpeg_path)
         return False
     return True
 
 
 def _gps_tags(exiftool, path):
-    run = subprocess.run([exiftool, "-q", "-q", "-a", "-s", "-G1", "-GPS:all", "-XMP:GPS*",
-                          "-XMP:Location*", str(path)], capture_output=True, text=True)
+    run = subprocess.run([exiftool, "-q", "-q", "-a", "-s", "-G1", "-GPS:all", "-XMP:all",
+                          "-IPTC:all", "-Photoshop:all", str(path)], capture_output=True, text=True)
     return run.stdout.strip().splitlines()
+
+
+def location_data(path):
+    """Places in a JPEG that hold, or could hold, location: read directly, without ExifTool.
+
+    Returns e.g. ["EXIF GPS", "XMP"]; [] means there is none. XMP, IPTC/Photoshop, comments and unknown
+    application segments are reported whatever they contain: an export needs none of them.
+    """
+    data = Path(path).read_bytes()
+    if data[:2] != b"\xff\xd8":
+        raise ValueError(f"not a JPEG: {path}")
+    found, i = [], 2
+    while i + 4 <= len(data) and data[i] == 0xFF:
+        marker = data[i + 1]
+        if marker == 0xFF:                       # fill byte
+            i += 1
+            continue
+        if marker in (0xDA, 0xD9):               # image data / end
+            break
+        size = int.from_bytes(data[i + 2:i + 4], "big")
+        body = data[i + 4:i + 2 + size]
+        if marker == 0xE1 and body.startswith(b"Exif\0\0"):
+            if _exif_has_gps(body[6:]):
+                found.append("EXIF GPS")
+        elif marker == 0xE1:
+            found.append("XMP")
+        elif marker == 0xED:
+            found.append("IPTC/Photoshop")
+        elif marker == 0xFE:
+            found.append("comment")
+        elif 0xE2 <= marker <= 0xEF and not (marker == 0xEE and body.startswith(b"Adobe")):
+            found.append(f"APP{marker - 0xE0}")
+        i += 2 + size
+    if b"\xff\xd9" in data and data[data.rfind(b"\xff\xd9") + 2:].strip(b"\0"):
+        found.append("data after the image")
+    return found
+
+
+def _exif_has_gps(tiff):
+    """True if the main image directory points to a GPS directory (tag 0x8825), or can't be read."""
+    try:
+        order = {b"II": "little", b"MM": "big"}[tiff[:2]]
+        number = lambda at, n: int.from_bytes(tiff[at:at + n], order)
+        start = number(4, 4)
+        if start + 2 > len(tiff):
+            return True
+        return any(number(start + 2 + 12 * k, 2) == 0x8825 for k in range(number(start, 2)))
+    except (KeyError, IndexError):
+        return True                              # unreadable: assume the worst
 
 
 def _strip_all(exiftool, path):
@@ -266,6 +314,11 @@ def export_image(image, source_path, output_path, max_long_edge=DEFAULT_MAX_LONG
         with os.fdopen(fd, "wb") as f:
             f.write(data)
         exif_copied = copy_metadata(source_path, tmp, w, h, keep_gps)
+        # Last line of defence, with or without ExifTool: nothing carrying location leaves here.
+        if not keep_gps and location_data(tmp):
+            log.warning("location data still present; exporting without any metadata")
+            Path(tmp).write_bytes(data)
+            exif_copied = False
         os.replace(tmp, output_path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -303,7 +356,7 @@ def remove_web(out_path):
 def web_note(result):
     """A few words for a list row or log line."""
     if result.exif_copied:
-        return f"web {result.width}x{result.height}, metadata copied, GPS removed"
+        return f"web {result.width}x{result.height}, camera details copied, no location data"
     return f"web {result.width}x{result.height}, no metadata (ExifTool not found or failed)"
 
 

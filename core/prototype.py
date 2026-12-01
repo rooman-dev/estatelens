@@ -9,6 +9,7 @@ Usage:
 """
 
 import argparse
+import re
 import sys
 import time
 from datetime import datetime
@@ -20,6 +21,7 @@ import numpy as np
 import rawpy
 
 from core.truevertical import correct_perspective_with_diagnostics
+from processing import lumamerge
 
 RAW_EXTS = {".cr2", ".nef", ".arw", ".dng", ".orf", ".srw"}
 TIFF_EXTS = {".tif", ".tiff"}  # synthetic test brackets; rawpy cannot read these
@@ -70,6 +72,29 @@ def read_bias(path):
         return None
 
 
+def read_shot(path):
+    """What identifies the shot and the lens: (exact time or None, lens or None).
+
+    The exact time includes sub-seconds, so a RAW and the JPEG saved with it can be
+    paired whatever their names are. Phones switch lens by themselves, even within a bracket.
+    """
+    try:
+        with open(path, "rb") as f:
+            tags = exifread.process_file(f, details=False)
+    except Exception:
+        return None, None
+    stamp, sub = tags.get("EXIF DateTimeOriginal"), tags.get("EXIF SubSecTimeOriginal")
+    exact = f"{stamp}.{str(sub).strip()}" if stamp and sub and str(sub).strip() else None
+    # Focal length is left out: a zoom lens reports a slightly different value as it focuses.
+    lens = tags.get("EXIF LensModel")
+    return exact, (str(lens).strip() or None) if lens else None
+
+
+def pair_stem(path):
+    """Name shared by the files of one shot: 'PXL_1.RAW-01.jpg' and 'PXL_1.RAW-02.ORIGINAL.dng' -> 'pxl_1'."""
+    return re.sub(r"\.raw-\d+(\.[a-z]+)*$", "", path.stem.casefold())
+
+
 def describe_exposure(frame, bracket=None):
     """Shutter speed, plus aperture and ISO when they vary across `bracket`.
 
@@ -103,17 +128,22 @@ def exposure_order(frame):
 def find_frames(folder):
     frames = []
     paths = sorted(path for path in folder.iterdir() if path.is_file())
-    raw_stems = {path.stem.casefold() for path in paths if path.suffix.lower() in RAW_EXTS}
+    raws = [path for path in paths if path.suffix.lower() in RAW_EXTS]
+    raw_stems = {pair_stem(path) for path in raws}
+    raw_times = {read_shot(path)[0] for path in raws} - {None}
     for path in paths:
         if path.suffix.lower() in RAW_EXTS | TIFF_EXTS | JPEG_EXTS:
             # Cameras often save a JPEG alongside each RAW. Treating both as
             # exposures duplicates frames and changes the bracket boundaries.
-            if path.suffix.lower() in JPEG_EXTS and path.stem.casefold() in raw_stems:
+            if path.suffix.lower() in JPEG_EXTS and pair_stem(path) in raw_stems:
+                continue
+            exact, lens = read_shot(path)
+            if path.suffix.lower() in JPEG_EXTS and exact in raw_times:
                 continue
             timestamp, exposure, f_number, iso = read_exif(path)
             frames.append({"path": path, "timestamp": timestamp,
                            "exposure": exposure, "f_number": f_number, "iso": iso,
-                           "bias": read_bias(path)})
+                           "bias": read_bias(path), "lens": lens})
     return frames
 
 
@@ -155,6 +185,36 @@ def _repeats_exposure(frame, cluster):
 
 
 NO_EXIF_WARNING = "some files have no EXIF timestamp; grouping by filename order"
+
+
+SAME_EXPOSURE_EV = 0.5        # brackets step by at least 2/3 EV: closer than this is a repeat
+
+
+def one_lens(bracket):
+    """(frames that share the bracket's most common lens, frames from other lenses).
+
+    Photos from two lenses show different views and can't be merged. If EXIF has no lens, or
+    no lens has at least two frames, nothing is separated.
+    """
+    lenses = [f.get("lens") for f in bracket]
+    if None in lenses or len(set(lenses)) == 1:
+        return list(bracket), []
+    common = max(dict.fromkeys(lenses), key=lenses.count)
+    if lenses.count(common) < 2:
+        return list(bracket), []
+    return ([f for f in bracket if f["lens"] == common], [f for f in bracket if f["lens"] != common])
+
+
+def bracket_warnings(bracket):
+    """Problems with how a bracket was shot that are worth telling the user about."""
+    warnings = []
+    kept, others = one_lens(bracket)
+    if others:
+        warnings.append(f"⚠ {len(others)} frame(s) from another lens left out")
+    levels = sorted(np.log2(b) for b in map(brightness, kept) if b)
+    if len(levels) == len(kept) and any(b - a < SAME_EXPOSURE_EV for a, b in zip(levels, levels[1:])):
+        warnings.append("⚠ repeated exposure in this bracket")
+    return warnings
 
 
 def has_timestamps(frames):
@@ -222,12 +282,36 @@ def load_image(path, half_size):
 
 
 def align(images):
-    """Shift every frame onto the middle exposure using median threshold bitmaps."""
-    mtb = cv2.createAlignMTB()
-    gray = [cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_RGB2GRAY) for img in images]
-    ref = len(images) // 2
-    return [img if i == ref else mtb.shiftMat(img, mtb.calculateShift(gray[ref], gray[i]))
-            for i, img in enumerate(images)]
+    """Line every frame up with the middle exposure (LumaMerge); cropped to the area all frames cover."""
+    return lumamerge.align_frames(images).images
+
+
+def prepare_frames(bracket, half_size, do_align, warnings=None):
+    """Decode and line up one bracket. Shared by the app and the batch tool.
+
+    Frames shot with another lens are left out. `warnings`, a list, receives text for the user.
+    """
+    warnings = [] if warnings is None else warnings
+    warnings += bracket_warnings(bracket)
+    kept, _others = one_lens(bracket)
+    images = [load_image(f["path"], half_size) for f in kept]
+    if len({img.shape for img in images}) != 1:
+        raise ValueError("frames have different sizes (from different cameras, lenses or zoom settings)")
+    if do_align:
+        result = lumamerge.align_frames(images)
+        images = result.images
+        if result.note:
+            warnings.append(result.note)
+    return images
+
+
+def brighten_if_dark_room(rgb):
+    """LumaMerge's dark-room lift, only where SceneSense is confident it is an interior."""
+    if not lumamerge.DARK_ROOM_LIFT:
+        return rgb
+    from processing.scenesense import is_exterior
+    exterior, confidence = is_exterior(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), db_path=None)
+    return lumamerge.lift_dark_room(rgb, interior=not exterior and confidence >= 0.5)
 
 
 def enhance(img, clahe_clip=CLAHE_CLIP, saturation=SATURATION):
@@ -251,18 +335,14 @@ def enhance(img, clahe_clip=CLAHE_CLIP, saturation=SATURATION):
     return img
 
 
-def fuse_to_image(bracket, half_size, do_align, do_perspective=True):
+def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=None):
     """Decode, align, fuse and straighten one bracket, before any post-processing.
 
     Returns (RGB uint8 image, note about the perspective step or None). The image is
     what enhance_and_save() takes, so callers can keep it and re-apply contrast and
     saturation without fusing again.
     """
-    images = [load_image(f["path"], half_size) for f in bracket]
-    if len({img.shape for img in images}) != 1:
-        raise ValueError("frames have different sizes")
-    if do_align:
-        images = align(images)
+    images = prepare_frames(bracket, half_size, do_align, warnings)
     fused = cv2.createMergeMertens().process(images)
     out = np.clip(fused * 255, 0, 255).astype(np.uint8)
     note = None
@@ -273,7 +353,7 @@ def fuse_to_image(bracket, half_size, do_align, do_perspective=True):
         out, diag = correct_perspective_with_diagnostics(out)
         note = (f"perspective {diag['correction_deg']:.1f} deg"
                 if diag["applied"] else f"no perspective ({diag['reason']})")
-    return out, note
+    return brighten_if_dark_room(out), note
 
 
 def enhance_and_save(img, out_path, clahe_clip=CLAHE_CLIP, saturation=SATURATION):

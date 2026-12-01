@@ -10,7 +10,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from core.prototype import align, enhance, find_frames, fuse_to_image
+from core.prototype import enhance, find_frames, fuse_to_image
+from processing.lumamerge import align_frames
 
 
 def gradient_scene(width=320, height=240, seed=0):
@@ -77,7 +78,7 @@ class AlignTests(SingleThreaded):
         bright = np.clip(base * 1.8, 0, 255)
         shifted = cv2.warpAffine(bright, np.float32([[1, 0, 4], [0, 1, -3]]), (320, 240),
                                  borderMode=cv2.BORDER_REFLECT)
-        out = align([base * 0.5, base, shifted])
+        out = align_frames([base * 0.5, base, shifted], crop=False).images
         inner = (slice(16, -16), slice(16, -16))
         self.assertTrue(np.array_equal(out[1], base))  # the middle frame is the reference
         self.assertGreater(float(np.abs(shifted[inner] - bright[inner]).mean()), 5.0)
