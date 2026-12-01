@@ -45,8 +45,10 @@ import cv2
 import numpy as np
 import psutil
 
-from core.prototype import (CLAHE_CLIP, JPEG_ONLY_WARNING, JPEG_QUALITY, SATURATION, align, brightness,
-                            enhance, find_frames, group_brackets, is_jpeg_only, load_image, read_exif)
+from core.prototype import (CLAHE_CLIP, JPEG_ONLY_WARNING, JPEG_QUALITY, SATURATION, brightness,
+                            brighten_if_dark_room,
+                            enhance, find_frames, group_brackets, is_jpeg_only, prepare_frames,
+                            read_bias, read_exif, read_shot)
 from core.memory_guard import choose_half_size
 from core.truevertical import correct_perspective_with_diagnostics
 
@@ -83,7 +85,8 @@ CREATE TABLE IF NOT EXISTS jobs (
     sky_result     TEXT,                   -- 'replaced', or why AeroSwap left the sky; NULL if not run
     web_result     TEXT,                   -- DataShield web export summary; NULL if not run
     memory_note    TEXT,                   -- set when the memory guard fused at half size instead
-    tone_result    TEXT                    -- ToneSync outcome when run with --tone-sync; NULL otherwise
+    tone_result    TEXT,                   -- ToneSync outcome when run with --tone-sync; NULL otherwise
+    warnings       TEXT                    -- alignment, lens or exposure warnings for the user; NULL if none
 );
 CREATE TABLE IF NOT EXISTS runs (
     run_id     INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -125,7 +128,7 @@ def connect(db_path):
     if "peak_commit_mb" not in columns:
         conn.execute("ALTER TABLE memory_benchmarks ADD COLUMN peak_commit_mb REAL")
     job_columns = {r["name"] for r in conn.execute("PRAGMA table_info(jobs)")}
-    for column in ("sky_result", "web_result", "memory_note", "tone_result"):
+    for column in ("sky_result", "web_result", "memory_note", "tone_result", "warnings"):
         if column not in job_columns:
             conn.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
     return conn
@@ -239,7 +242,8 @@ class PeakMemory:
 def frame_from_path(path):
     """Rebuild the frame dict that prototype.find_frames produces."""
     timestamp, exposure, f_number, iso = read_exif(path)
-    return {"path": path, "timestamp": timestamp, "exposure": exposure, "f_number": f_number, "iso": iso}
+    return {"path": path, "timestamp": timestamp, "exposure": exposure, "f_number": f_number, "iso": iso,
+            "bias": read_bias(path), "lens": read_shot(path)[1]}
 
 
 def tile_starts(length, tile_size, overlap):
@@ -324,7 +328,7 @@ def mertens(images, tile_size, overlap, guide_factor=GUIDE_FACTOR):
 
 
 def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, saturation, tile_size, overlap,
-                       replace_sky=False, web_export=False):
+                       replace_sky=False, web_export=False, warnings=None):
     """prototype.fuse_bracket with tiled Mertens; every other step is the same and runs on the whole image.
 
     Alignment, perspective and CLAHE are global operations, so they must never run
@@ -335,11 +339,7 @@ def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, satur
     web export note or None).
     Stopgap: keep in step with prototype.fuse_bracket until lumamerge replaces both.
     """
-    images = [load_image(f["path"], half_size) for f in bracket]
-    if len({img.shape for img in images}) != 1:
-        raise ValueError("frames have different sizes")
-    if do_align:
-        images = align(images)
+    images = prepare_frames(bracket, half_size, do_align, warnings)
     height, width = images[0].shape[:2]
     fused, tiles = mertens(images, tile_size, overlap)
     del images
@@ -348,7 +348,7 @@ def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, satur
     out, diag = correct_perspective_with_diagnostics(out)
     note = (f"perspective {diag['correction_deg']:.1f} deg"
             if diag["applied"] else f"no perspective ({diag['reason']})")
-    out = enhance(out, clahe_clip, saturation)
+    out = enhance(brighten_if_dark_room(out), clahe_clip, saturation)
     if not cv2.imwrite(str(out_path), cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
                        [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]):
         raise OSError(f"could not write {out_path}")
@@ -389,6 +389,7 @@ def run_job(conn, job):
         half_size, memory_note = choose_half_size(bracket, settings["half_size"])
         if memory_note:
             print(f"[job {job_id}] {memory_note}")
+        warnings = []
         with memory:
             # Jobs queued before tiling existed have no tile settings: fuse them whole, as queued.
             # Jobs queued before sky replacement existed have no replace_sky setting: run them as queued.
@@ -397,7 +398,8 @@ def run_job(conn, job):
                 bracket, output_path, half_size, settings["align"],
                 settings["clahe_clip"], settings["saturation"],
                 settings.get("tile_size", 0), settings.get("overlap", OVERLAP),
-                replace_sky=settings.get("replace_sky", False), web_export=settings.get("web_export", False))
+                replace_sky=settings.get("replace_sky", False), web_export=settings.get("web_export", False),
+                warnings=warnings)
             if not settings.get("replace_sky", False):
                 from processing.aeroswap import remove_stale_nosky
                 remove_stale_nosky(output_path)
@@ -415,7 +417,10 @@ def run_job(conn, job):
 
     wall = time.perf_counter() - start
     set_status(conn, job_id, "complete", error=None, wall_seconds=wall, peak_memory_mb=memory.peak_mb,
-               sky_result=sky, web_result=web, memory_note=memory_note)
+               sky_result=sky, web_result=web, memory_note=memory_note,
+               warnings="; ".join(warnings) or None)
+    for warning in warnings:
+        print(f"[job {job_id}] WARNING: {warning}")
     print(f"[job {job_id}] complete -> {output_path.name} "
           f"({wall:.1f}s, peak {memory.peak_mb:.0f} MB, {tiles} tile(s)"
           f"{'' if sky is None else ', sky ' + sky}{'' if web is None else ', ' + web})")
@@ -512,23 +517,34 @@ def tone_sync_completed(conn, web_export):
     from processing import tonesync
     from processing.scenesense import is_exterior
 
-    items = []
+    items, restored = [], set()
     for row in conn.execute("SELECT job_id, bracket_files, output_path FROM jobs "
                             "WHERE status = 'complete' ORDER BY job_id"):
         out = Path(row["output_path"])
+        # A second run starts again from the version before tone matching, never on top of it.
+        untoned = tonesync.untoned_path(out)
+        if untoned.exists():
+            untoned.replace(out)
+            restored.add(row["job_id"])
         image = cv2.imread(str(out), cv2.IMREAD_COLOR)
         if image is None:
             continue
         files = json.loads(row["bracket_files"])
-        exterior, _confidence = is_exterior(image, db_path=None)
+        exterior, confidence = is_exterior(image, db_path=None)
         items.append({"name": f"job{row['job_id']}", "job_id": row["job_id"], "out_path": out,
                       "source_path": Path(files[len(files) // 2]),
-                      "group": "exterior" if exterior else "interior"})
+                      "group": tonesync.scene_group(exterior, confidence)})
         del image
     if not items:
         print("tone sync: no completed outputs")
         return
     outcome = tonesync.tone_step(items, web_export=web_export)
+    if web_export:
+        from processing import datashield
+        for item in items:     # restored but not corrected this time: its web copy shows the old tone
+            if item["job_id"] in restored and outcome[item["name"]][0] != "corrected":
+                rgb = cv2.cvtColor(cv2.imread(str(item["out_path"])), cv2.COLOR_BGR2RGB)
+                datashield.web_step(rgb, item["source_path"], item["out_path"])
     with conn:
         for item in items:
             note = tonesync.short_note(*outcome[item["name"]])

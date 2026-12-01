@@ -48,7 +48,8 @@ def frame_megapixels(path, half_size):
 
 def estimate_mb(bracket, half_size):
     """Extra memory (MB) the fusion of `bracket` needs, before the safety factor."""
-    megapixels = frame_megapixels(bracket[0]["path"], half_size)  # frames of a bracket share one size
+    # The largest frame decides: a phone may switch lens mid-bracket, and the sizes then differ.
+    megapixels = max(frame_megapixels(f["path"], half_size) for f in bracket)
     return MB_PER_FRAME_MEGAPIXEL * megapixels * len(bracket)
 
 

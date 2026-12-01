@@ -383,6 +383,17 @@ def remove_untoned(out_path):
     untoned_path(out_path).unlink(missing_ok=True)
 
 
+UNSURE_GROUP = "unsure"
+
+
+def scene_group(exterior, confidence):
+    """SceneSense's answer -> ToneSync group. Unsure photos get their own group and are left alone:
+    counted as interiors, they pulled rooms toward outdoor tones and the other way round."""
+    if exterior:
+        return "exterior"
+    return "interior" if confidence >= 0.5 else UNSURE_GROUP
+
+
 def tone_step(items, web_export=False, strength=DEFAULT_STRENGTH, db_path=None, quality=95):
     """Pipeline step after a whole shoot is processed: match tone within each group of outputs.
 
@@ -409,7 +420,12 @@ def tone_step(items, web_export=False, strength=DEFAULT_STRENGTH, db_path=None, 
         members.setdefault(item["group"], []).append(item)
     for group, group_items in members.items():
         reports = []
-        if len(group_items) < MIN_GROUP_SIZE:
+        if group == UNSURE_GROUP:
+            target = None
+            for item in group_items:
+                reports.append(ImageReport(item["name"], group, "skipped", stats[item["name"]],
+                                           reason="scene unsure: not matched with interiors or exteriors"))
+        elif len(group_items) < MIN_GROUP_SIZE:
             target = None
             for item in group_items:
                 reports.append(ImageReport(item["name"], group, "skipped", stats[item["name"]],
@@ -454,6 +470,8 @@ def short_note(status, reason, applied_dL):
     """A few words for a list row."""
     if status == "corrected":
         return f"tone matched ({applied_dL:+.1f} L)"
+    if reason and "unsure" in reason:
+        return "tone kept (scene unsure)"
     if reason and "needs" in reason and "group" not in reason:
         return "tone kept (too different)"
     if reason and "group" in reason:

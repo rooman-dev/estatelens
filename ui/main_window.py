@@ -54,10 +54,10 @@ from core import echolearn
 from core.memory_guard import choose_half_size
 from core.prototype import (
     BRACKET_SIZE, CLAHE_CLIP, JPEG_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
-    enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
+    bracket_warnings, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
 )
 from processing import aeroswap, datashield, tonesync
-from processing.scenesense import classify_scene
+from processing.scenesense import classify_scene, is_exterior
 from processing.sky_replace import read_rgb
 from ui.style import apply_theme
 
@@ -406,8 +406,9 @@ class FuseWorker(QObject):
             try:
                 # Never start a fusion that won't fit in free memory: fall back to half size.
                 half_size, memory_note = choose_half_size(bracket, self.settings.half_size)
+                warnings = []
                 image, perspective_note = fuse_to_image(bracket, half_size, self.settings.align,
-                                             self.settings.straighten)
+                                                        self.settings.straighten, warnings)
                 self.fused_size_mode.emit(i, half_size)
                 # The array is handed over to the GUI thread's cache and never modified
                 # again here: enhance_and_save() leaves its input untouched.
@@ -417,12 +418,13 @@ class FuseWorker(QObject):
                 failed += 1
                 self.bracket_done.emit(i, False, str(e), None, None)
             else:
-                group = "interior"   # ToneSync group; unclassified brackets count as interiors
+                group = tonesync.UNSURE_GROUP   # ToneSync group; unclassified brackets are left alone
                 try:
                     # SceneSense expects BGR; fuse_to_image returns RGB.
-                    label, _conf = classify_scene(cv2.cvtColor(image, cv2.COLOR_RGB2BGR), source=out_path.name)
+                    bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+                    label, _conf = classify_scene(bgr, source=out_path.name)
                     self.scene_ready.emit(i, label)
-                    group = "exterior" if label == "exterior" else "interior"
+                    group = tonesync.scene_group(*is_exterior(bgr, db_path=None))
                 except Exception:
                     pass  # unclassified: EchoLearn just skips this bracket
                 note, _final = finish_output(enhanced, out_path, middle_path,
@@ -430,6 +432,8 @@ class FuseWorker(QObject):
                 note = f" · {straighten_note(perspective_note)}" + note if self.settings.straighten else note
                 if memory_note:
                     note = f" · {memory_note}" + note
+                if warnings:
+                    note = "".join(f" · {w}" for w in warnings) + note
                 fused += 1
                 tone_items.append({"name": out_path.stem, "out_path": out_path, "source_path": middle_path,
                                    "group": group, "index": i})
@@ -834,6 +838,7 @@ class MainWindow(QMainWindow):
             # Tag the header and its file rows with the bracket index, so clicking
             # either one selects the same preview. Warning rows stay untagged.
             warning = f"  {JPEG_ONLY_WARNING}" if is_jpeg_only(bracket) else ""
+            warning += "".join(f"  {w}" for w in bracket_warnings(bracket))
             self.bracket_items.append(self.add_item(f"Bracket {i}  ({exposures}){warning}", index=i - 1))
             for f in bracket:
                 self.add_item(f"      {f['path'].name}", index=i - 1)
