@@ -1,89 +1,127 @@
-"""SceneSense (processing/scenesense.py): interior / exterior / unsure on scenes with a clear answer.
+"""SceneSense (processing/scenesense.py + models/scenesense_net.py).
 
-Room types (kitchen, bathroom, ...) are not asserted: on real photos they were wrong
-(non-kitchens called 'kitchen'), so there is no behaviour to pin down yet.
+Rules and failure behaviour are tested on chosen probabilities. How often the network is
+right is measured on labelled photos, which can't be committed: those tests skip
+themselves where the local ADE20K folder is missing.
 """
 
 import sqlite3
 import tempfile
-from contextlib import closing
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 
-from processing.scenesense import classify_scene, is_exterior
+from models import scenesense_net as N
+from processing import scenesense as S
 
-H, W = 480, 640
-
-
-def exterior_scene(sky_rows=200, seed=0):
-    """Bright smooth blue sky above blocky ground texture (survives SceneSense's blur) and houses. BGR."""
-    rng = np.random.default_rng(seed)
-    img = np.zeros((H, W, 3), np.float32)
-    y = np.linspace(0, 1, sky_rows)[:, None]
-    img[:sky_rows] = np.array([235, 190, 120]) * (1 - y[..., None] * 0.15)
-    coarse = cv2.resize(rng.normal(0, 1, ((H - sky_rows) // 6, W // 6)).astype(np.float32),
-                        (W, H - sky_rows), interpolation=cv2.INTER_NEAREST)
-    img[sky_rows:] = np.array([60, 110, 70]) + 45 * coarse[..., None]
-    for x in range(40, W, 90):
-        cv2.rectangle(img, (x, sky_rows + 10), (x + 50, sky_rows + 150), (80, 85, 120), -1)
-        cv2.rectangle(img, (x + 10, sky_rows + 40), (x + 22, sky_rows + 60), (40, 40, 40), -1)
-    return np.clip(img, 0, 255).astype(np.uint8)
+ROOT = Path(__file__).resolve().parents[1]
+ADE = ROOT / "data" / "ade_subset"
+NOISE = np.random.default_rng(0).integers(0, 256, (120, 160, 3), np.uint8)
 
 
-def interior_scene(seed=0):
-    """Darker smooth ceiling over brighter walls with door frames and horizontal lines. BGR."""
-    rng = np.random.default_rng(seed)
-    img = np.zeros((H, W, 3), np.float32)
-    img[:150] = 110
-    img[150:] = 185 + rng.normal(0, 3, (H - 150, W, 3))
-    for x in range(60, W, 100):
-        cv2.line(img, (x, 150), (x, H - 1), (60, 60, 60), 3)
-    cv2.line(img, (0, 150), (W - 1, 150), (70, 70, 70), 3)
-    for yy in range(250, H, 80):
-        cv2.line(img, (0, yy), (W - 1, yy), (90, 90, 90), 2)
-    return np.clip(img, 0, 255).astype(np.uint8)
+def answering(p_exterior, **rooms):
+    rooms = {**{r: 0.0 for r in N.ROOMS}, **{k.replace("_", "-"): v for k, v in rooms.items()}}
+    return patch("models.scenesense_net.scene_probabilities", return_value=(p_exterior, rooms))
 
 
-class ExteriorDecisionTests(unittest.TestCase):
-    def test_clear_exterior_is_confident_exterior(self):
-        for rows in (150, 200, 260):            # sky covering ~30-55% of the frame
-            with self.subTest(sky_rows=rows):
-                exterior, confidence = is_exterior(exterior_scene(rows), db_path=None)
-                self.assertTrue(exterior)
-                self.assertGreaterEqual(confidence, 0.5)
-                self.assertEqual(classify_scene(exterior_scene(rows), db_path=None)[0], "exterior")
+class DecisionTests(unittest.TestCase):
+    def test_only_a_probable_side_is_answered(self):
+        for p, expected in ((0.95, (True, 0.95)), (0.81, (True, 0.81)), (0.79, (False, 0.2)), (0.5, (False, 0.2)),
+                            (0.21, (False, 0.2)), (0.1, (False, 0.9))):
+            with self.subTest(p=p), answering(p):
+                exterior, confidence = S.is_exterior(NOISE, db_path=None)
+                self.assertEqual(exterior, expected[0])
+                self.assertAlmostEqual(confidence, expected[1])
 
-    def test_room_with_ceiling_is_confident_interior(self):
-        exterior, confidence = is_exterior(interior_scene(), db_path=None)
-        self.assertFalse(exterior)
-        self.assertGreaterEqual(confidence, 0.5)      # a clear decision, not 'unsure'
+    def test_rooms_are_named_only_for_confident_interiors(self):
+        with answering(0.02, kitchen=0.9):
+            self.assertEqual(S.classify_scene(NOISE, db_path=None)[0], "kitchen")
+        with answering(0.02, bedroom_living=0.7):
+            self.assertEqual(S.classify_scene(NOISE, db_path=None)[0], "bedroom-living")
+        with answering(0.02, kitchen=0.5, bathroom=0.5):
+            self.assertEqual(S.classify_scene(NOISE, db_path=None), ("other", 0.2))
+        with answering(0.5, kitchen=0.99):
+            self.assertEqual(S.classify_scene(NOISE, db_path=None), ("other", 0.2))
+        with answering(0.97, kitchen=0.99):
+            self.assertEqual(S.classify_scene(NOISE, db_path=None)[0], "exterior")
 
-    def test_featureless_frame_is_unsure_not_exterior(self):
-        """Fail safe: no evidence either way must not unlock sky replacement."""
-        self.assertEqual(is_exterior(np.full((H, W, 3), 128, np.uint8), db_path=None), (False, 0.2))
-        self.assertEqual(classify_scene(np.full((H, W, 3), 128, np.uint8), db_path=None), ("other", 0.2))
+
+class FailSafeTests(unittest.TestCase):
+    def tearDown(self):
+        N._loaded.clear()
+
+    def test_missing_or_corrupt_weights_mean_unsure_never_exterior(self):
+        with tempfile.TemporaryDirectory() as d:
+            corrupt, missing = Path(d) / "corrupt.pt", Path(d) / "missing.pt"
+            corrupt.write_bytes(b"not a checkpoint")
+            for path in (corrupt, missing):
+                with self.subTest(path=path.name), patch.object(N, "CHECKPOINT", path), self.assertLogs(N.log):
+                    self.assertEqual(S.is_exterior(NOISE, db_path=None), (False, 0.2))
+                    self.assertEqual(S.classify_scene(NOISE, db_path=None), ("other", 0.2))
+
+    def test_without_weights_no_sky_is_ever_replaced(self):
+        from processing import aeroswap
+        with patch.object(N, "CHECKPOINT", Path("nowhere.pt")), self.assertLogs(N.log):
+            verdict = aeroswap.scene_verdict(NOISE)
+        self.assertIsNone(verdict)
+        self.assertFalse(aeroswap.replace_sky(NOISE, verdict, prob=np.ones((120, 160), np.float32)).applied)
+
+
+class NetworkTests(unittest.TestCase):
+    """The committed weights."""
+
+    def test_probabilities_are_valid_and_repeatable(self):
+        first, second = N.scene_probabilities(NOISE), N.scene_probabilities(NOISE)
+        self.assertEqual(first, second)
+        self.assertTrue(0 <= first[0] <= 1)
+        self.assertAlmostEqual(sum(first[1].values()), 1.0, places=5)
 
     def test_same_answer_for_uint8_uint16_and_float(self):
-        for scene in (exterior_scene(), interior_scene()):
-            answer = is_exterior(scene, db_path=None)
-            self.assertEqual(is_exterior(scene.astype(np.uint16) * 257, db_path=None), answer)
-            self.assertEqual(is_exterior(scene.astype(np.float32) / 255, db_path=None), answer)
+        answer = S._probabilities(NOISE)[0]
+        self.assertAlmostEqual(S._probabilities(NOISE.astype(np.uint16) * 257)[0], answer, places=3)
+        self.assertAlmostEqual(S._probabilities(NOISE.astype(np.float32) / 255)[0], answer, places=3)
+
+    def test_featureless_and_extreme_shapes_do_not_crash(self):
+        for shape in ((10, 10, 3), (30, 2000, 3), (2000, 30, 3)):
+            for value in (0, 128, 255):
+                S.classify_scene(np.full(shape, value, np.uint8), db_path=None)
+
+    def test_weights_file_holds_everything_so_nothing_is_downloaded(self):
+        N._loaded.clear()
+        with patch("torch.hub.load_state_dict_from_url", side_effect=AssertionError("download")):
+            self.assertIsNotNone(N.scene_probabilities(NOISE))
+
+    @unittest.skipUnless((ADE / "subset.txt").exists(), "local ADE20K photos not present")
+    def test_labelled_photos_kept_out_of_training(self):
+        from models.train_scenesense import INTERIOR
+        wrong, total = [], 0
+        rows = [line.split() for line in (ADE / "subset.txt").read_text().splitlines()]
+        for image_id, category, split in rows:
+            if split != "val" or not (ADE / f"{image_id}.jpg").exists():
+                continue
+            exterior, confidence = S.is_exterior(cv2.imread(str(ADE / f"{image_id}.jpg")), db_path=None)
+            total += 1
+            if confidence >= 0.5 and exterior == (category in INTERIOR):
+                wrong.append((image_id, category))
+        self.assertGreater(total, 300)
+        self.assertLess(len(wrong) / total, 0.03, wrong)
 
 
 class LoggingTests(unittest.TestCase):
     def test_each_call_logs_one_row_with_its_label(self):
         with tempfile.TemporaryDirectory() as d:
             db = Path(d) / "scenes.db"
-            is_exterior(exterior_scene(), source="ext.jpg", db_path=db)
-            classify_scene(interior_scene(), source="int.jpg", db_path=db)
+            with answering(0.95):
+                S.is_exterior(NOISE, source="ext.jpg", db_path=db)
+            with answering(0.05, kitchen=0.9):
+                S.classify_scene(NOISE, source="int.jpg", db_path=db)
             with closing(sqlite3.connect(db)) as conn:   # closing(): `with connect()` alone never closes
                 rows = conn.execute("SELECT source, call, label FROM scene_classifications ORDER BY id").fetchall()
-        self.assertEqual(rows[0], ("ext.jpg", "is_exterior", "exterior"))
-        self.assertEqual(rows[1][:2], ("int.jpg", "classify_scene"))
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows, [("ext.jpg", "is_exterior", "exterior"), ("int.jpg", "classify_scene", "kitchen")])
 
 
 if __name__ == "__main__":
