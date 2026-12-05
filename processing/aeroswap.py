@@ -4,12 +4,13 @@
     scene_verdict(bgr)         -> True / False / None from SceneSense
 
 Only photos that really contain sky are changed. `exterior` is SceneSense's verdict:
-True (exterior) or None (SceneSense unsure) both go on to the sky checks, which
-decide whether real sky is present; False (confident interior) is skipped.
+only True (confident exterior) goes on to the sky checks, which decide whether real sky
+is present. False (interior) and None (unsure) are skipped: a missed sky is a small
+problem, a sky on somebody's ceiling is not.
 
 Steps, one function each so every step can be tested and tuned on its own:
   1. sky_probability  the model's per-pixel sky probability, scaled to full size
-  2. check_safe       skip instead of guessing: interior, little sky, unsure mask, dark "sky"
+  2. check_safe       skip instead of guessing: not an exterior, little sky, unsure mask, night
   3. refine_alpha     near uncertain edges, drop pixels whose colour is far from the
                       nearby sky (branches, roof edges); never adds sky
   4. blue_sky         clear-sky gradient, deep blue at the top, pale at the skyline
@@ -47,10 +48,9 @@ TOP_BAND_FRACTION = 0.05       # height of the strip along the top edge that is 
 MIN_TOP_SKY = 0.30             # sky must cover at least this much of that strip
 UNSURE_RANGE = (0.2, 0.8)      # probabilities in here count as "the model is unsure"
 MAX_UNSURE_RATIO = 0.25        # unsure pixels, relative to the sky area
-# Daylight sky is the light source, so it is brighter than the scene under it. A
-# "sky" darker than the rest is a ceiling or a wall: on v1's masks a ceiling scored
-# 0.81 and a brick wall 0.70, while a real sky scored 1.59 (median LAB lightness ratio).
-MIN_SKY_BRIGHTNESS_RATIO = 1.1
+# There used to be a rule that sky must be brighter than the scene, to catch ceilings. SceneSense now
+# does that, and the rule rejected real deep-blue skies: on the ADE20K training photos removing it
+# replaced 17 more real skies of 373, for 1 more false one of 870.
 # A daytime sky is bright in absolute terms too: median lightness (LAB L, 0-100) of the
 # masked sky. Below this the photo is a night or dusk shot, and a bright blue daytime sky
 # would be wrong (seen on a near-black synthetic bracket: 6.6/100 photo given a blue sky).
@@ -136,11 +136,13 @@ def scene_verdict(bgr):
 def check_safe(prob, exterior, rgb=None):
     """Return a reason to skip, or None if real sky is present and can be replaced.
 
-    exterior: True, or None (SceneSense unsure) -> the sky checks decide; False -> skip.
-    With `rgb`, also require the masked sky to be brighter than the rest of the photo.
+    exterior: True -> the sky checks decide; False (interior) or None (unsure) -> skip.
+    With `rgb`, also require the masked sky to be bright enough for daytime.
     """
     if exterior is False:
         return "SceneSense is confident this is an interior"
+    if exterior is None:
+        return "SceneSense is not sure this is outdoors"
     sky = prob > 0.5
     fraction = float(sky.mean())
     if fraction < MIN_SKY_FRACTION:
@@ -157,11 +159,7 @@ def check_safe(prob, exterior, rgb=None):
         return f"mask is unsure ({unsure:.0%} of the sky area)"
     if rgb is not None:
         lightness = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[:, :, 0]
-        sky_l, rest_l = float(np.median(lightness[sky])), float(np.median(lightness[~sky]))
-        # Ceiling/wall first: the more specific reason when both apply.
-        ratio = sky_l / max(rest_l, 1.0)
-        if ratio < MIN_SKY_BRIGHTNESS_RATIO:
-            return f"masked 'sky' is not brighter than the scene ({ratio:.2f}x); likely a ceiling or wall"
+        sky_l = float(np.median(lightness[sky]))
         if sky_l / 2.55 < MIN_SKY_LIGHTNESS:
             return f"sky too dark for a daytime sky ({sky_l / 2.55:.0f}/100); night or dusk photo"
     return None
@@ -264,14 +262,14 @@ def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIG
     """Replace the sky, or explain why not.
 
     rgb:      fused photo, RGB uint8. Never modified.
-    exterior: SceneSense's verdict (see scene_verdict): True or None -> the sky checks
-              decide; False (confident interior) skips before running the model.
+    exterior: SceneSense's verdict (see scene_verdict): True -> the sky checks
+              decide; False (interior) or None (unsure) skips before running the model.
     sky_rgb:  replacement sky photo (cropped to fit); None generates a clear blue sky.
     prob:     precomputed sky_probability() map, to reuse one model run.
     """
     _check_rgb(rgb)
-    if exterior is False:
-        return SkyResult(None, False, check_safe(None, False), None)
+    if exterior is not True:
+        return SkyResult(None, False, check_safe(None, exterior), None)
     if prob is None:
         prob = sky_probability(rgb, model)
     if prob.shape != rgb.shape[:2]:
@@ -346,7 +344,7 @@ SHORT_REASONS = (                 # list labels for why a sky was not replaced
     ("almost all sky", "mostly sky"),
     ("top edge", "sky not at top"),
     ("unsure", "unsure mask"),
-    ("not brighter", "dark 'sky'"),
+    ("not sure", "scene unsure"),
     ("too dark", "night or dusk"),
 )
 

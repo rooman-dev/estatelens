@@ -32,16 +32,17 @@ class SafetyTests(unittest.TestCase):
         self.assertIsNone(result.image)
         self.assertIn("interior", result.reason)
 
-    def test_unsure_scene_with_real_sky_is_replaced(self):
-        """SceneSense unsure (None): the sky checks decide, and this sky is real."""
-        result = A.replace_sky(scene(), exterior=None, prob=sky_prob())
-        self.assertTrue(result.applied, result.reason)
+    def test_unsure_scene_is_left_alone_even_with_a_clean_sky_mask(self):
+        """A missed sky is a small problem; a sky on a ceiling is not. No prob: the model must not run."""
+        self.assertFalse(A.replace_sky(scene(), exterior=None, prob=sky_prob()).applied)
+        from unittest.mock import patch
+        with patch.object(A, "sky_probability", side_effect=AssertionError("model was run")):
+            self.assertIn("not sure", A.replace_sky(scene(), exterior=None).reason)
 
-    def test_unsure_scene_without_sky_is_left_alone(self):
-        self.assertIn("too little sky", A.replace_sky(scene(), exterior=None, prob=sky_prob(skyline=2)).reason)
-        room = np.empty((200, 300, 3), np.uint8)
-        room[:80], room[80:] = (90, 85, 80), (170, 160, 150)   # dim ceiling masked as sky
-        self.assertIn("not brighter", A.replace_sky(room, exterior=None, prob=sky_prob()).reason)
+    def test_deep_blue_sky_darker_than_a_sunlit_building_is_replaced(self):
+        photo = np.empty((200, 300, 3), np.uint8)
+        photo[:80], photo[80:] = (70, 120, 190), (225, 215, 195)
+        self.assertTrue(A.replace_sky(photo, exterior=True, prob=sky_prob()).applied)
 
     def test_scene_verdict_maps_scenesense_three_ways(self):
         from unittest.mock import patch
@@ -74,16 +75,7 @@ class SafetyTests(unittest.TestCase):
         reason = A.check_safe(sky_prob(), True, night)
         self.assertIn("too dark", reason)
         self.assertEqual(A.short_reason(reason), "night or dusk")
-        self.assertFalse(A.replace_sky(night, exterior=None, prob=sky_prob()).applied)
-
-    def test_dark_region_marked_as_sky_is_rejected(self):
-        """A confident mask over a ceiling: darker than the room below, so not sky."""
-        room = np.empty((200, 300, 3), np.uint8)
-        room[:80] = (90, 85, 80)      # dim ceiling, wrongly masked as sky
-        room[80:] = (170, 160, 150)   # brighter walls and floor
-        reason = A.check_safe(sky_prob(), True, room)
-        self.assertIn("not brighter", reason)
-        self.assertFalse(A.replace_sky(room, exterior=True, prob=sky_prob()).applied)
+        self.assertFalse(A.replace_sky(night, exterior=True, prob=sky_prob()).applied)
 
     def test_skip_leaves_input_untouched(self):
         img = scene()
@@ -227,7 +219,7 @@ class PipelineStepTests(unittest.TestCase):
             img = scene()
             out = self._written(d, img)
             before = out.read_bytes()
-            result = A.sky_step(img, out, exterior=None, prob=sky_prob())
+            result = A.sky_step(img, out, exterior=True, prob=sky_prob())
             self.assertTrue(result.applied)
             nosky = A.nosky_path(out)
             self.assertEqual(nosky.name, "house_fused_nosky.jpg")
@@ -253,10 +245,10 @@ class PipelineStepTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             img = scene()
             out = self._written(d, img)
-            A.sky_step(img, out, exterior=None, prob=sky_prob())
+            A.sky_step(img, out, exterior=True, prob=sky_prob())
             out2 = self._written(d, img)                            # pipeline rewrites the output
             fresh = out2.read_bytes()
-            A.sky_step(img, out2, exterior=None, prob=sky_prob())
+            A.sky_step(img, out2, exterior=True, prob=sky_prob())
             self.assertEqual(A.nosky_path(out2).read_bytes(), fresh)
 
     def test_short_reasons(self):
@@ -264,7 +256,7 @@ class PipelineStepTests(unittest.TestCase):
         self.assertEqual(A.short_reason("too little sky (0.0%)"), "no sky")
         self.assertEqual(A.short_reason("sky does not reach the top edge (13%)"), "sky not at top")
         self.assertEqual(A.short_reason("mask is unsure (49% of the sky area)"), "unsure mask")
-        self.assertEqual(A.short_reason("masked 'sky' is not brighter than the scene"), "dark 'sky'")
+        self.assertEqual(A.short_reason("SceneSense is not sure this is outdoors"), "scene unsure")
 
 
 class ModelTests(unittest.TestCase):

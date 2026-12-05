@@ -1,0 +1,80 @@
+"""SceneSense's network: a frozen ImageNet MobileNetV3-Small with two small learned layers.
+
+    scene_probabilities(bgr_uint8) -> (P(exterior), {room: P}) or None if the weights can't be used
+
+Only the two layers on top (interior/exterior, and room type) were trained, by
+models/train_scenesense.py. The frozen part is stored in the same file at half
+precision, so nothing is downloaded when the app runs.
+"""
+
+import logging
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+log = logging.getLogger(__name__)
+
+CHECKPOINT = Path(__file__).resolve().parent / "checkpoints" / "scenesense_v1.pt"
+INPUT_SIZE = 224
+EMBEDDING_SIZE = 576
+ROOMS = ("kitchen", "bathroom", "bedroom-living", "other")
+MEAN = np.float32([0.485, 0.456, 0.406])
+STD = np.float32([0.229, 0.224, 0.225])
+
+_loaded = {}
+
+
+def to_input(bgr):
+    """BGR uint8 -> normalised (3, 224, 224) float32. The whole frame is used: the top edge matters."""
+    small = cv2.resize(bgr, (INPUT_SIZE, INPUT_SIZE), interpolation=cv2.INTER_AREA)
+    rgb = small[:, :, ::-1].astype(np.float32) / 255
+    return ((rgb - MEAN) / STD).transpose(2, 0, 1)
+
+
+def build_backbone(pretrained=False):
+    from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
+    weights = MobileNet_V3_Small_Weights.IMAGENET1K_V1 if pretrained else None
+    return mobilenet_v3_small(weights=weights).features.eval()
+
+
+def embed(backbone, inputs):
+    """(N, 3, 224, 224) float32 array -> (N, 576) array."""
+    import torch
+    with torch.no_grad():
+        return backbone(torch.from_numpy(np.ascontiguousarray(inputs))).mean(dim=(2, 3)).numpy()
+
+
+def _load(path):
+    import torch
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if tuple(state["rooms"]) != ROOMS:
+        raise ValueError("checkpoint was trained for other room types")
+    backbone = build_backbone()
+    backbone.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in state["backbone"].items()})
+    return backbone, {k: state[k].numpy() for k in ("mean", "std", "scene_w", "scene_b", "room_w", "room_b")}
+
+
+def _softmax(values):
+    e = np.exp(values - values.max())
+    return e / e.sum()
+
+
+def scene_probabilities(bgr, checkpoint=None):
+    """None means "no answer" (missing or broken weights): callers must treat it as unsure."""
+    path = Path(checkpoint or CHECKPOINT)
+    if path not in _loaded:
+        try:
+            _loaded[path] = _load(path)
+        except Exception as e:       # missing, corrupt or wrong file must never stop the pipeline
+            log.warning("SceneSense weights not usable (%s); every scene will be 'unsure'", e)
+            _loaded[path] = None
+    if _loaded[path] is None:
+        return None
+    backbone, head = _loaded[path]
+    features = (embed(backbone, to_input(bgr)[None])[0] - head["mean"]) / head["std"]
+    exterior = float(_softmax(features @ head["scene_w"] + head["scene_b"])[1])
+    rooms = _softmax(features @ head["room_w"] + head["room_b"])
+    if not np.isfinite(exterior) or not np.isfinite(rooms).all():
+        return None
+    return exterior, {name: float(p) for name, p in zip(ROOMS, rooms)}

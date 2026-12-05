@@ -112,3 +112,14 @@ that test the model wrongly replaces parts of a roof, so the preview must be
 reviewed carefully. The current dataset of 15 real property brackets contains
 interiors only; an exterior property example is still needed to evaluate the
 feature for its intended use.
+
+# SceneSense v1
+
+`scenesense_v1.pt` (2.0 MB, SHA-256 `623db5e6282ff0a756595eef379b831d66d17f704aebe772d1daea53c8e4e75f`): frozen ImageNet MobileNetV3-Small
+(half precision) with two trained layers, interior/exterior and room type. Made by
+`python -m models.train_scenesense data/ade_subset --save` from 2,236 ADE20K training photos
+(research / non-commercial use), each also darkened, brightened and cropped tall.
+
+5-fold cross-validation: scene 98.7-99.5% right over the four versions. On 335 ADE20K validation
+photos, scored once after all choices were made: 331 right, 4 unsure, 0 wrong; rooms 66 of 87 right,
+2 wrong, 19 not answered. The validation photos had been used earlier to measure the old rules.

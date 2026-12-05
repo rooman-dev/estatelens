@@ -1,37 +1,25 @@
-"""Scene classification from classical image features (no neural network).
+"""Scene classification: interior or exterior, and the room type.
 
     is_exterior(image)    -> (bool, confidence)   gates sky replacement
     classify_scene(image) -> (label, confidence)  kitchen / bathroom / bedroom-living / exterior / other
 
 `image` is a fused BGR image: uint8, uint16, or float in [0, 1] (display-referred,
-as Mertens fusion produces). Colour, edge and brightness statistics are measured
-on a copy shrunk to ANALYSIS_LONG_EDGE.
+as Mertens fusion produces).
 
-is_exterior never depends on room typing. It weighs two kinds of positive evidence:
-  exterior: a sky found by structure, not hue. That means a large smooth region
-            spanning down from the top edge, with few fine edges, a smooth
-            brightness gradient, and brighter than what lies below it. Colour and
-            vegetation are weak support.
-  interior: a smooth top region darker than what's below (a ceiling), and
-            rectilinear lines.
-A confident answer needs one side strong and clearly ahead. "No evidence either
-way" (e.g. a sky-less canyon) gives (False, AMBIGUOUS_CONFIDENCE): unsure,
-failing safe, since a missed sky replacement is cheaper than a sky pasted onto a
-ceiling. A confidence >= 0.5 means a clear decision. Logged label: exterior /
-interior / unsure.
+The answer comes from a small network (models/scenesense_net.py): a frozen pretrained
+MobileNetV3-Small with two layers taught on labelled photos by models/train_scenesense.py.
+It replaced hand-picked thresholds on image statistics, which mistook ceilings for skies.
 
-classify_scene calls the same exterior scorer first, and types rooms only for
-confident interiors. When scores are weak or too close, it returns
-("other", OTHER_CONFIDENCE) rather than guessing.
+A confident answer needs a probability of at least SCENE_MIN_PROB for one side. Anything
+else, including missing weights, gives (False, AMBIGUOUS_CONFIDENCE): unsure, failing safe,
+since a missed sky replacement is cheaper than a sky pasted onto a ceiling. A confidence
+>= 0.5 means a clear decision. Rooms are typed only for confident interiors, and only
+with probability ROOM_MIN_PROB; otherwise the label is ("other", OTHER_CONFIDENCE).
 
-Every threshold below is an untuned first guess. Confidences are heuristic
-scores, not calibrated probabilities.
-
-Logging: each public call writes one row to `scene_classifications` in the
-SQLite database (features, scores, label, threshold snapshot). Pass db_path=None
-to skip. `true_label` is left NULL to be filled in by hand; exterior_score() and
-room_scores() take a SceneFeatures, so logged rows can be re-scored with new
-thresholds without reloading images.
+Logging: each public call writes one row to `scene_classifications` in the SQLite
+database: probabilities, label, thresholds, and classical image features (colour, edges,
+brightness), which are for analysis only and do not decide anything. Pass db_path=None
+to skip. `true_label` is left NULL to be filled in by hand.
 
 CLI:
     python -m processing.scenesense fused.tif [--exterior-only] [--verbose] [--db data/estatelens.db | --no-log]
@@ -80,16 +68,10 @@ SKY_RANGE_TOL = 0.10              # grown pixels must stay within the seed's [p5
 SKY_MIN_COMPONENT_FRAC = 0.01     # of image area
 SKY_FINE_CANNY = (30, 90)         # on the unblurred image, to see texture the blur hid
 
-# Exterior decision: two-sided evidence
-EXTERIOR_MIN_EVIDENCE = 0.55      # E >= this to call exterior
-INTERIOR_MIN_EVIDENCE = 0.50      # I >= this to call interior
-DECISION_MIN_MARGIN = 0.20        # winner must beat the other side by this much
-AMBIGUOUS_CONFIDENCE = 0.2
-
-# Room typing
-ROOM_MIN_SCORE = 0.55
-ROOM_MIN_MARGIN = 0.08
-ROOM_SOFTMAX_TEMPERATURE = 0.1
+# Decisions
+SCENE_MIN_PROB = 0.80             # interior or exterior must be at least this probable
+AMBIGUOUS_CONFIDENCE = 0.2        # reported when neither is
+ROOM_MIN_PROB = 0.60
 OTHER_CONFIDENCE = 0.2
 
 SCHEMA = """
@@ -335,88 +317,35 @@ def extract_features(image):
     )
 
 
-# ---------------------------------------------------------------- scoring
+# ---------------------------------------------------------------- decisions
 
-def _top_region_presence(f):
-    """How clearly a large smooth region spans the top of the frame, in [0, 1]. Says nothing about sky vs ceiling."""
-    return _ramp(f.sky_area_frac, 0.05, 0.25) * _ramp(f.sky_top_coverage, 0.30, 0.80)
-
-
-def exterior_score(f):
-    """Positive evidence for exterior in [0, 1]. Sky structure dominates; colour and vegetation only support."""
-    presence = _top_region_presence(f)
-    # Brighter-than-below is required, not just weighted: without it a flat grey frame scored as sky.
-    brighter = _ramp(f.sky_below_ratio, 1.0, 1.15)
-    quality = (0.55 * (1.0 - _ramp(f.sky_edge_density, 0.01, 0.06))
-               + 0.45 * (1.0 - _ramp(f.sky_residual, 0.04, 0.15)))
-    structure = brighter * (0.4 + 0.6 * quality)
-    return (0.80 * presence * structure
-            + 0.10 * presence * f.sky_colour_support
-            + 0.10 * _ramp(f.green_bottom_frac, 0.05, 0.30))
-
-
-def interior_score(f):
-    """Positive evidence for interior in [0, 1]. The absence of sky is NOT evidence here."""
-    # Ceiling: a smooth top region that is darker than, or level with, what's below it. Skies are brighter.
-    ceiling = _top_region_presence(f) * (1.0 - _ramp(f.sky_below_ratio, 0.85, 1.05))
-    rectilinear = _ramp(f.axis_line_frac, 0.60, 0.90) * _ramp(f.line_length_norm, 1.0, 3.0)
-    return 0.70 * ceiling + 0.30 * rectilinear
-
-
-def exterior_decision(ext, inte):
-    """(exterior evidence, interior evidence) -> (is_exterior, confidence, ambiguous).
-
-    A confident answer needs strong evidence for one side that clearly beats the other.
-    Weak or conflicting evidence gives (False, AMBIGUOUS_CONFIDENCE): unsure, failing safe.
-    """
-    if ext >= EXTERIOR_MIN_EVIDENCE and ext - inte >= DECISION_MIN_MARGIN:
-        return True, 0.5 + 0.5 * _ramp(ext - inte, DECISION_MIN_MARGIN, 0.70), False
-    if inte >= INTERIOR_MIN_EVIDENCE and inte - ext >= DECISION_MIN_MARGIN:
-        return False, 0.5 + 0.5 * _ramp(inte - ext, DECISION_MIN_MARGIN, 0.70), False
+def scene_decision(p_exterior):
+    """P(exterior), or None if there is no answer -> (is_exterior, confidence, ambiguous)."""
+    if p_exterior is not None and p_exterior >= SCENE_MIN_PROB:
+        return True, p_exterior, False
+    if p_exterior is not None and 1.0 - p_exterior >= SCENE_MIN_PROB:
+        return False, 1.0 - p_exterior, False
     return False, AMBIGUOUS_CONFIDENCE, True
 
 
-def room_scores(f):
-    """Evidence for each interior room type, each in [0, 1]."""
-    return {
-        "bathroom": (0.40 * _ramp(f.white_frac, 0.15, 0.45)
-                     + 0.25 * (1.0 - _ramp(f.sat_mean, 0.10, 0.30))
-                     + 0.20 * _ramp(f.neutral_frac, 0.30, 0.70)
-                     + 0.15 * _ramp(f.fine_texture, 0.02, 0.06)),
-        "kitchen": (0.35 * _ramp(f.edge_density, 0.05, 0.14)
-                    + 0.30 * _ramp(f.line_length_norm, 0.5, 3.0)
-                    + 0.20 * _ramp(f.axis_line_frac, 0.50, 0.85)
-                    + 0.15 * _ramp(f.neutral_frac, 0.20, 0.50)),
-        "bedroom-living": (0.35 * _ramp(f.warm_frac, 0.10, 0.40)
-                           + 0.30 * (1.0 - _ramp(f.edge_density, 0.04, 0.12))
-                           + 0.20 * _ramp(f.sat_mean, 0.12, 0.30)
-                           + 0.15 * (1.0 - _ramp(f.white_frac, 0.10, 0.35))),
-    }
-
-
-def classify_features(f):
-    """SceneFeatures -> (label, confidence, scores). No I/O, so logged rows can be re-scored."""
-    ext, inte = exterior_score(f), interior_score(f)
-    is_ext, ext_conf, ambiguous = exterior_decision(ext, inte)
-    scores = {"exterior": ext, "interior": inte}
-    if is_ext:
-        return "exterior", ext_conf, scores
+def room_decision(p_exterior, rooms):
+    """-> (label, confidence)."""
+    exterior, confidence, ambiguous = scene_decision(p_exterior)
+    if exterior:
+        return "exterior", confidence
     if ambiguous:
-        return "other", OTHER_CONFIDENCE, scores   # not sure it is even an interior
+        return "other", OTHER_CONFIDENCE          # not sure it is even an interior
+    label = max(rooms, key=rooms.get)
+    if rooms[label] < ROOM_MIN_PROB:
+        return "other", OTHER_CONFIDENCE
+    return label, rooms[label] * confidence
 
-    rooms = room_scores(f)
-    scores.update(rooms)
-    names = list(rooms)
-    values = np.array([rooms[n] for n in names])
-    probs = np.exp(values / ROOM_SOFTMAX_TEMPERATURE)
-    probs /= probs.sum()
-    scores["room_probs"] = {n: float(p) for n, p in zip(names, probs)}
 
-    order = np.argsort(values)[::-1]
-    top, second = values[order[0]], values[order[1]]
-    if top < ROOM_MIN_SCORE or top - second < ROOM_MIN_MARGIN:
-        return "other", OTHER_CONFIDENCE, scores
-    return names[order[0]], float(probs[order[0]] * ext_conf), scores
+def _probabilities(image):
+    """-> (P(exterior), rooms) or (None, {}) when the network has no answer."""
+    from models.scenesense_net import scene_probabilities   # imports torch only when needed
+    answer = scene_probabilities(_prepare(image))
+    return (None, {}) if answer is None else answer
 
 
 # ---------------------------------------------------------------- logging
@@ -425,16 +354,17 @@ def _thresholds():
     names = ["ANALYSIS_LONG_EDGE", "COLOURED_MIN_S", "COLOURED_MIN_V", "BLUE_H", "GREEN_H", "WARM_H",
              "NEUTRAL_MAX_S", "NEUTRAL_MIN_V", "WHITE_MIN_V",
              "LINE_MIN_LENGTH_FRACTION", "AXIS_TOLERANCE_DEG", "SKY_BLUR_SIGMA", "SKY_MAX_GRADIENT",
-             "SKY_CLOSE_FRACTION", "SKY_STEP_TOL", "SKY_RANGE_TOL", "SKY_MIN_COMPONENT_FRAC", "SKY_FINE_CANNY", "EXTERIOR_MIN_EVIDENCE",
-             "INTERIOR_MIN_EVIDENCE", "DECISION_MIN_MARGIN", "AMBIGUOUS_CONFIDENCE", "ROOM_MIN_SCORE", "ROOM_MIN_MARGIN", "ROOM_SOFTMAX_TEMPERATURE",
+             "SKY_CLOSE_FRACTION", "SKY_STEP_TOL", "SKY_RANGE_TOL", "SKY_MIN_COMPONENT_FRAC", "SKY_FINE_CANNY",
+             "SCENE_MIN_PROB", "AMBIGUOUS_CONFIDENCE", "ROOM_MIN_PROB",
              "OTHER_CONFIDENCE"]
     return {n: globals()[n] for n in names}
 
 
-def _log_row(db_path, call, label, confidence, features, scores, source):
+def _log_row(db_path, call, label, confidence, image, scores, source):
     """Write one row. A logging failure is warned about, never raised: classification still returns."""
     if db_path is None:
         return
+    features = extract_features(image)
     try:
         db_path = Path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -456,19 +386,18 @@ def _log_row(db_path, call, label, confidence, features, scores, source):
 
 def is_exterior(image, source=None, db_path=DEFAULT_DB):
     """-> (is_exterior, confidence). Independent of room typing."""
-    f = extract_features(image)
-    ext, inte = exterior_score(f), interior_score(f)
-    result, conf, ambiguous = exterior_decision(ext, inte)
+    p_exterior, rooms = _probabilities(image)
+    result, conf, ambiguous = scene_decision(p_exterior)
     label = "exterior" if result else ("unsure" if ambiguous else "interior")
-    _log_row(db_path, "is_exterior", label, conf, f, {"exterior": ext, "interior": inte}, source)
+    _log_row(db_path, "is_exterior", label, conf, image, {"exterior": p_exterior, "rooms": rooms}, source)
     return result, conf
 
 
 def classify_scene(image, source=None, db_path=DEFAULT_DB):
     """-> (label, confidence), label in kitchen / bathroom / bedroom-living / exterior / other."""
-    f = extract_features(image)
-    label, conf, scores = classify_features(f)
-    _log_row(db_path, "classify_scene", label, conf, f, scores, source)
+    p_exterior, rooms = _probabilities(image)
+    label, conf = room_decision(p_exterior, rooms)
+    _log_row(db_path, "classify_scene", label, conf, image, {"exterior": p_exterior, "rooms": rooms}, source)
     return label, conf
 
 
@@ -482,7 +411,7 @@ def _read_image(path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Classify a fused image with classical features.")
+    parser = argparse.ArgumentParser(description="Classify a fused image.")
     parser.add_argument("image", type=Path)
     parser.add_argument("--exterior-only", action="store_true", help="run is_exterior only")
     parser.add_argument("--verbose", action="store_true", help="print features and scores")
@@ -501,8 +430,9 @@ def main():
         print(f"label={label} confidence={conf:.2f}")
 
     if args.verbose:
-        f = extract_features(image)
-        print(json.dumps({"features": asdict(f), "scores": classify_features(f)[2]}, indent=2))
+        p_exterior, rooms = _probabilities(image)
+        print(json.dumps({"exterior": p_exterior, "rooms": rooms,
+                          "features": asdict(extract_features(image))}, indent=2))
 
 
 if __name__ == "__main__":
