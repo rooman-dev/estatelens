@@ -1,6 +1,6 @@
 # EstateLens: verification report
 
-**Date:** 28 November 2026 · **Tested by:** Arham, with Claude Code · **Code version:** `main` at `792eb27`
+**Date:** 28 November 2026 · **Tested by:** Arham, with Claude Code · **Code version:** `main` at `cbb0e0c`
 
 ## Summary
 
@@ -44,22 +44,22 @@ Supporting changes: a **memory guard** fuses a bracket at half size when full si
 
 | Problem found | Fix | Commit |
 |---|---|---|
-| No tests for grouping, fusion, perspective, tiling | 30 regression tests (6 of 6 planted faults caught) | `e2cc7a9` |
-| Sky replacement experimental and unused | AeroSwap module, v2 model, GUI connection; automatic during Process | `d8584d9`, `32e1e07`, `7487fd9`, `069d0b3` |
-| `main.py` was a 1,212-line copy of the GUI | Now a 5-line launcher | `7487fd9` |
-| Web export not in the app | DataShield step in app and batch | `049dc53` |
-| TrueVertical damaged 3 photos | 15° limit; "never make it worse" | `acd942d` |
-| Full-size runs could exhaust memory | Memory guard; half size by default | `532b53f` |
-| SceneSense, EchoLearn, ChromaRaw RAW reading untested | Tests | `a874141` |
-| ToneSync missed its target and overstated it in the log | Aims at the measured target; logs what was achieved | `da72737` |
-| Brackets ≤10 s apart merged | Split on repeated exposure | `a87a76d` |
-| JPEG-only input not flagged | Warning in the row | `8f211af` |
-| Batch output 7.8 levels brighter than the app's | Batch fuses whole images like the app | `3e89cce` |
-| Straightening decision invisible | Shown in each row; tooltips | `be8b691` |
-| ToneSync built but unused | Optional "Match tone" step | `ff5aa41` |
-| TrueVertical up to 12 s per photo | 2.9× faster, identical results | `822cb75` |
-| Night photo got a daytime sky (stress test) | Sky must be at least 40/100 lightness | `fa3789c` |
-| No-EXIF 5/7-shot brackets cut into threes (stress test) | "Frames per bracket" box, only when needed | `792eb27` |
+| No tests for grouping, fusion, perspective, tiling | 30 regression tests (6 of 6 planted faults caught) | `40b183a` |
+| Sky replacement experimental and unused | AeroSwap module, v2 model, GUI connection; automatic during Process | `89113ed`, `7d2f7ae`, `f020665`, `aec4ca1` |
+| `main.py` was a 1,212-line copy of the GUI | Now a 5-line launcher | `f020665` |
+| Web export not in the app | DataShield step in app and batch | `3e4153a` |
+| TrueVertical damaged 3 photos | 15° limit; "never make it worse" | `6b93812` |
+| Full-size runs could exhaust memory | Memory guard; half size by default | `87d5a7b` |
+| SceneSense, EchoLearn, ChromaRaw RAW reading untested | Tests | `7beb059` |
+| ToneSync missed its target and overstated it in the log | Aims at the measured target; logs what was achieved | `c9745fb` |
+| Brackets ≤10 s apart merged | Split on repeated exposure | `a67d8e9` |
+| JPEG-only input not flagged | Warning in the row | `22c4152` |
+| Batch output 7.8 levels brighter than the app's | Batch fuses whole images like the app | `5933a39` |
+| Straightening decision invisible | Shown in each row; tooltips | `3b12be2` |
+| ToneSync built but unused | Optional "Match tone" step | `32a16be` |
+| TrueVertical up to 12 s per photo | 2.9× faster, identical results | `6f06506` |
+| Night photo got a daytime sky (stress test) | Sky must be at least 40/100 lightness | `31425a6` |
+| No-EXIF 5/7-shot brackets cut into threes (stress test) | "Frames per bracket" box, only when needed | `cbb0e0c` |
 
 ## Automated tests
 

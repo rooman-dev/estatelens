@@ -21,9 +21,9 @@ not be used to claim independent implementation.
 
 | Work | Evidence | Current result |
 | --- | --- | --- |
-| Support mixed RAW/JPEG bracket datasets, including `.ORF` and `.SRW` RAW files and matching camera JPEGs | `ea7917d` | The supplied dataset can be scanned without counting a RAW+JPEG pair as two exposures. Two grouping regression tests cover this path. |
+| Support mixed RAW/JPEG bracket datasets, including `.ORF` and `.SRW` RAW files and matching camera JPEGs | `3be8e7c` | The supplied dataset can be scanned without counting a RAW+JPEG pair as two exposures. Two grouping regression tests cover this path. |
 | Run real exposure brackets through the batch pipeline | Local `data/reddit_bkt/batch.db` and `data/reddit_bkt/batch/` | 15 of 15 jobs marked complete; all 15 output JPEGs exist; no recorded job errors. Only four show furnished homes; the rest include damaged/industrial and outdoor scenes. Input and output photos are ignored by Git. This verifies processing completed, not that every image looks good. |
-| Add a tiled-versus-whole fusion regression check | `badc6e6`, `tests/test_tiled_fusion.py` | Two tests exercise the single-tile path and compare multi-tile output with whole-image fusion on a synthetic interior-like scene. |
+| Add a tiled-versus-whole fusion regression check | `4cfb9a8`, `tests/test_tiled_fusion.py` | Two tests exercise the single-tile path and compare multi-tile output with whole-image fusion on a synthetic interior-like scene. |
 
 The full automated suite currently reports **13 passing tests**. Most of these
 test the experimental sky work; they do not constitute full coverage of the
@@ -32,7 +32,7 @@ three assigned image-processing modules.
 The RAW+JPEG fix addresses a silent grouping defect: a camera saving both
 formats for each shutter press could count one exposure twice, breaking bracket
 boundaries. The same commit added `.ORF` and `.SRW` support for the supplied RAW
-set. This is a finding for the FYP verification report, with `ea7917d` and
+set. This is a finding for the FYP verification report, with `3be8e7c` and
 `tests/test_bracket_grouping.py` as evidence.
 
 ## Existing work inherited from Rooman
@@ -49,12 +49,12 @@ is identified by its own commit.
 
 ## Experimental work outside the current sprint scope
 
-Commits from `e65e826` through `90e19bd` added AeroSwap training, evaluation,
+Commits from `8506a58` through `e1f51fe` added AeroSwap training, evaluation,
 and an optional sky preview/save flow with Codex assistance. This was started
 earlier than the team's intended schedule. The held-out SkyFinder report records
 pooled mIoU **0.6627** versus a brightness baseline of **0.5377** across 4,880
 test images, but visual checks show false sky on buildings and roofs. It has
-not been validated on exterior property photos. Commit `c0be1b6` hides the
+not been validated on exterior property photos. Commit `9918817` hides the
 experimental controls from the normal app. AeroSwap is **parked** for the later
 project phase and is not presented as a finished FYP-I module.
 
