@@ -170,9 +170,11 @@ def evaluate(predict, root=DEFAULT_ROOT, split="test", threshold=THRESHOLD,
             cam = row["camera"]
             cond = "night" if str(row.get("night", "0")) == "1" else "day"
             p, t = pred[i:i + 1], true[i:i + 1]
-            if cam not in true_boundaries:
-                true_boundaries[cam] = sky_boundary(t[0, 0].numpy())
-            boundary_counts = boundary_pixel_counts(p[0, 0].numpy(), true_boundaries[cam])
+            # Keyed by mask file: SkyFinder shares one mask per camera, but ADE20K and
+            # hand-labelled photos have one mask each under a single "camera" number.
+            if row["mask"] not in true_boundaries:
+                true_boundaries[row["mask"]] = sky_boundary(t[0, 0].numpy())
+            boundary_counts = boundary_pixel_counts(p[0, 0].numpy(), true_boundaries[row["mask"]])
             pooled.add(p, t, boundary_counts)
             per_camera[cam].add(p, t, boundary_counts)
             per_camera_condition[(cam, cond)].add(p, t, boundary_counts)
@@ -245,11 +247,22 @@ def brightness_baseline(threshold=0.55):
 
 
 def load_checkpoint(path, device="cpu"):
+    """TorchScript (.ts) or a training checkpoint / state_dict (.pt), loaded the way the app loads it."""
     if torch is None:
         raise RuntimeError("checkpoint evaluation requires a working PyTorch installation")
+    if Path(path).suffix == ".pt":
+        from processing.aeroswap import load_model
+        return load_model(path).to(device)
     model = torch.jit.load(str(path), map_location=device)
     model.eval()
     return model
+
+
+def with_flip(predict):
+    """Test-time flip: average the prediction for the photo and for its mirror image."""
+    def flipped(batch):
+        return (predict(batch) + predict(batch.flip(-1)).flip(-1)) / 2
+    return flipped
 
 
 def print_report(report):
@@ -276,7 +289,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     ap.add_argument("--split", default="test", choices=("train", "val", "test"))
-    ap.add_argument("--checkpoint", type=Path, help="TorchScript model file")
+    ap.add_argument("--checkpoint", type=Path, help="TorchScript (.ts) or training checkpoint (.pt)")
+    ap.add_argument("--flip", action="store_true", help="also predict on the mirror image and average")
     ap.add_argument("--baseline", action="store_true",
                     help="score the brightness baseline instead of a model")
     ap.add_argument("--threshold", type=float, default=THRESHOLD)
@@ -291,6 +305,8 @@ def main():
         report = evaluate_brightness_numpy(args.root, args.split, threshold=args.threshold)
     else:
         predict = brightness_baseline() if args.baseline else load_checkpoint(args.checkpoint, args.device)
+        if args.flip:
+            predict = with_flip(predict)
         report = evaluate(predict, args.root, args.split, args.threshold, args.batch_size, args.device)
     print_report(report)
     if args.out:

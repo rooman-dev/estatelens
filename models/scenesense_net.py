@@ -15,7 +15,11 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
-CHECKPOINT = Path(__file__).resolve().parent / "checkpoints" / "scenesense_v1.pt"
+V1_CHECKPOINT = Path(__file__).resolve().parent / "checkpoints" / "scenesense_v1.pt"   # ADE20K only
+# v3: inside/outside layer from v2 (ADE20K + Places365), room layer on house rooms from ADE20K,
+# Places365 and MIT Indoor-67. See models/checkpoints/README.md for how it was made and scored.
+V3_CHECKPOINT = Path(__file__).resolve().parent / "checkpoints" / "scenesense_v3.pt"
+CHECKPOINT = V3_CHECKPOINT
 INPUT_SIZE = 224
 EMBEDDING_SIZE = 576
 ROOMS = ("kitchen", "bathroom", "bedroom-living", "other")

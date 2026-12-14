@@ -90,6 +90,11 @@ class NetworkTests(unittest.TestCase):
             for value in (0, 128, 255):
                 S.classify_scene(np.full(shape, value, np.uint8), db_path=None)
 
+    def test_default_is_v3_and_v1_still_loads_as_a_fallback(self):
+        self.assertEqual(N.CHECKPOINT, N.V3_CHECKPOINT)
+        self.assertIsNotNone(N.scene_probabilities(NOISE, checkpoint=N.V1_CHECKPOINT))
+        self.assertIsNotNone(N.scene_probabilities(NOISE, checkpoint=N.V3_CHECKPOINT))
+
     def test_weights_file_holds_everything_so_nothing_is_downloaded(self):
         N._loaded.clear()
         with patch("torch.hub.load_state_dict_from_url", side_effect=AssertionError("download")):

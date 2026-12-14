@@ -25,17 +25,84 @@ from models.aeroswap import AeroSwapNet
 from models.aeroswap_data import SkyFinderDataset
 
 
+def add_haze(image, strength, airlight):
+    """Haze model I = J*t + A*(1 - t). t falls towards the top of the frame (far away = more haze).
+
+    image [3, H, W] in 0-1; strength 0-1 is how much is lost at the top; airlight [3] in 0-1.
+    The sky mask does not change: hazy sky is still sky.
+    """
+    height = image.shape[-2]
+    rows = torch.linspace(1.0, 0.0, height).view(1, height, 1)      # 1 at the top, 0 at the bottom
+    t = 1.0 - strength * (0.4 + 0.6 * rows)                          # some haze everywhere, most at the top
+    return (image * t + airlight.view(3, 1, 1) * (1 - t)).clamp(0, 1)
+
+
+def sky_crops(dataset, count, seed, min_rows=None):
+    """Real skies for --sky-swap: the top rows of training photos whose top block is all sky.
+
+    -> list of [3, rows, W] tensors. Taken from the training split only. min_rows defaults
+    to an eighth of the photo height (64 rows at 512 px).
+    """
+    rng = random.Random(seed)
+    order = list(range(len(dataset)))
+    rng.shuffle(order)
+    crops = []
+    for i in order:
+        image, mask = dataset[i]
+        full = (mask[0].mean(dim=1) > 0.995).int()                  # rows that are entirely sky
+        rows = int(full.cumprod(0).sum())                            # from the top, until a row is not
+        if rows >= (min_rows or max(8, mask.shape[-2] // 8)):
+            crops.append(image[:, :rows].clone())
+        if len(crops) >= count:
+            break
+    return crops
+
+
+def sky_bank_images(folder):
+    """Extra skies from a folder (JPEG/PNG, sky only) -> list of [3, H, W] tensors."""
+    crops = []
+    for path in sorted(Path(folder).iterdir()):
+        if path.suffix.lower() in (".jpg", ".jpeg", ".png"):
+            bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            if bgr is not None:
+                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                crops.append(torch.from_numpy(rgb).permute(2, 0, 1).float().div_(255))
+    return crops
+
+
+def swap_sky(image, mask, sky, feather=2):
+    """Put another sky where the mask says sky. The mask stays exact; the seam is softened by
+    `feather` px so the network cannot learn to find skies by spotting a hard paste line."""
+    height, width = image.shape[-2:]
+    sky = F.interpolate(sky[None], size=(height, width), mode="bilinear", align_corners=False)[0]
+    alpha = mask
+    if feather > 0:
+        size = 2 * feather + 1
+        alpha = F.avg_pool2d(mask[None], size, stride=1, padding=feather, count_include_pad=False)[0]
+        alpha = torch.minimum(alpha, mask)                           # soften only inside the sky
+    return (image * (1 - alpha) + sky * alpha).clamp(0, 1)
+
+
 class TrainTransform:
+    def __init__(self, haze=0.0, sky_swap=0.0, skies=()):
+        self.haze, self.sky_swap, self.skies = haze, sky_swap, list(skies)
+
     def __call__(self, image, mask):
         if torch.rand(()) < 0.5:
             image = image.flip(-1)
             mask = mask.flip(-1)
+        if self.skies and mask.sum() > 0 and torch.rand(()) < self.sky_swap:
+            image = swap_sky(image, mask, self.skies[int(torch.randint(len(self.skies), ()))])
         # SkyFinder spans seasons and times of day. Small exposure changes make
         # the model less dependent on sky brightness without changing the mask.
         if torch.rand(()) < 0.5:
             gain = 0.8 + 0.4 * torch.rand(())
             bias = -0.05 + 0.1 * torch.rand(())
             image = (image * gain + bias).clamp(0, 1)
+        if torch.rand(()) < self.haze:
+            grey = 0.75 + 0.25 * torch.rand(())
+            airlight = (grey + torch.tensor([-0.03, 0.0, 0.03]) * torch.rand(())).clamp(0, 1)  # slightly blue
+            image = add_haze(image, 0.3 + 0.5 * torch.rand(()), airlight)
         return image, mask
 
 
@@ -53,10 +120,24 @@ def sampled_indices(rows, per_camera, seed):
     return sorted(chosen)
 
 
-def segmentation_loss(logits, target):
+def edge_band(target, radius=3):
+    """1 within `radius` px of a sky/not-sky edge, else 0 (dilation minus erosion of the mask)."""
+    size = 2 * radius + 1
+    dilated = F.max_pool2d(target, size, stride=1, padding=radius)
+    eroded = -F.max_pool2d(-target, size, stride=1, padding=radius)
+    return dilated - eroded
+
+
+def segmentation_loss(logits, target, edge_weight=0.0):
+    """BCE + Dice. edge_weight > 0 makes BCE count pixels near the sky edge (1 + edge_weight) times,
+    because IoU barely notices a wrong roof line or tree top, but a swapped sky shows it."""
     logits = logits.float()
     probability = torch.sigmoid(logits)
-    bce = F.binary_cross_entropy_with_logits(logits, target)
+    if edge_weight > 0:
+        weight = 1 + edge_weight * edge_band(target)
+        bce = (F.binary_cross_entropy_with_logits(logits, target, reduction="none") * weight).sum() / weight.sum()
+    else:
+        bce = F.binary_cross_entropy_with_logits(logits, target)
     intersection = (probability * target).sum(dim=(1, 2, 3))
     total = probability.sum(dim=(1, 2, 3)) + target.sum(dim=(1, 2, 3))
     dice = (2 * intersection + 1) / (total + 1)
@@ -118,8 +199,18 @@ def train(args):
     use_amp = device.type == "cuda"
     print(f"device {device}; PyTorch {torch.__version__}; AMP {use_amp}", flush=True)
 
-    train_data = SkyFinderDataset(args.root, "train", transform=TrainTransform())
+    train_data = SkyFinderDataset(args.root, "train")
     val_data = SkyFinderDataset(args.root, "val")
+    skies = []
+    if args.sky_swap > 0:
+        skies = sky_crops(train_data, args.sky_crops, args.seed)
+        if args.sky_bank:
+            skies += sky_bank_images(args.sky_bank)
+        if not skies:
+            raise SystemExit("--sky-swap needs skies: no all-sky top block found and no --sky-bank images")
+    train_data.transform = TrainTransform(haze=args.haze, sky_swap=args.sky_swap, skies=skies)
+    print(f"augmentation: haze {args.haze}, sky swap {args.sky_swap} ({len(skies)} skies), "
+          f"edge weight {args.edge_weight}", flush=True)
     train_ids = sampled_indices(train_data.rows, args.train_per_camera, args.seed)
     val_ids = sampled_indices(val_data.rows, args.val_per_camera, args.seed)
     if not train_ids or not val_ids:
@@ -131,7 +222,12 @@ def train(args):
     print(f"train {len(train_ids)} images; val {len(val_ids)} images; "
           f"test untouched", flush=True)
 
-    model = AeroSwapNet(pretrained=args.resume is None and not args.no_pretrained).to(device)
+    model = AeroSwapNet(pretrained=args.resume is None and args.init is None and not args.no_pretrained)
+    if args.init and not args.resume:
+        state = torch.load(args.init, map_location="cpu", weights_only=True)
+        model.load_state_dict(state.get("model", state))      # strict: wrong layers fail loudly
+        print(f"starting from {args.init}", flush=True)
+    model = model.to(device)
     encoder = list(model.enc2.parameters()) + list(model.enc4.parameters()) + list(model.enc8.parameters()) \
               + list(model.enc16.parameters()) + list(model.enc32.parameters())
     decoder = list(model.up16.parameters()) + list(model.up8.parameters()) \
@@ -166,7 +262,7 @@ def train(args):
             target = target.to(device, non_blocking=True)
             with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=use_amp):
                 logits = model.forward_logits(image)
-            loss = segmentation_loss(logits, target)
+            loss = segmentation_loss(logits, target, args.edge_weight)
             window_start = ((step - 1) // args.accumulate) * args.accumulate
             window_size = min(args.accumulate, steps_this_epoch - window_start)
             scaler.scale(loss / window_size).backward()
@@ -229,7 +325,21 @@ def main():
                         help="initialize encoder randomly (for offline smoke tests)")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--resume", type=Path)
-    train(parser.parse_args())
+    parser.add_argument("--init", type=Path,
+                        help="start from these weights (a .pt checkpoint with 'model', or a state_dict)")
+    parser.add_argument("--haze", type=float, default=0.0, help="share of training photos given haze")
+    parser.add_argument("--sky-swap", type=float, default=0.0,
+                        help="share of training photos whose sky is replaced by another real sky")
+    parser.add_argument("--sky-crops", type=int, default=300,
+                        help="how many all-sky top blocks to cut from training photos for --sky-swap")
+    parser.add_argument("--sky-bank", type=Path, help="folder of extra sky-only images for --sky-swap")
+    parser.add_argument("--edge-weight", type=float, default=0.0,
+                        help="extra weight for pixels within 3 px of a sky edge (0 = off)")
+    args = parser.parse_args()
+    for name in ("haze", "sky_swap"):
+        if not 0 <= getattr(args, name) <= 1:
+            raise SystemExit(f"--{name.replace('_', '-')} must be between 0 and 1")
+    train(args)
 
 
 if __name__ == "__main__":

@@ -113,7 +113,39 @@ reviewed carefully. The current dataset of 15 real property brackets contains
 interiors only; an exterior property example is still needed to evaluate the
 feature for its intended use.
 
-# SceneSense v1
+# SceneSense v3 (current default)
+
+`scenesense_v3.pt` (2.0 MB, SHA-256 `23c76b6cfb8fc62b4f16c50702700b51dbe53fc80135bc09613c0e16886683fe`):
+the same frozen ImageNet MobileNetV3-Small as v1 and the same file format, with retrained layers.
+Default of `models/scenesense_net.py` since 15 December 2026.
+
+**Made in two steps** (commands in `docs/SETUP_AND_RUN.md`):
+
+1. *v2* (not shipped): both layers trained on 2,236 ADE20K + 4,480 Places365 photos. Places365:
+   the official validation set (`val_256.tar`, 100 photos per category), 64 categories mapped to
+   ADE20K names by `models/prepare_places.py`; 70 per category for training, 30 held back.
+2. *v3*: v2's inside/outside layer and normalisation copied **unchanged**; the room layer trained
+   again (`--base`) on 7,122 photos of **house rooms only** from ADE20K, Places365 and MIT Indoor-67
+   (13 house-room categories, `models/prepare_indoor67.py`; MIT's official test list held back).
+   Offices, classrooms, lobbies and waiting rooms were left out of the room layer.
+
+Indoor-67 was taken from the Hugging Face copy `u5753411/MIT-Indoor-Scenes` because MIT's own
+image link is dead; its split files match MIT's byte for byte, and MIT's own `TestImages.txt`
+was used. All three datasets are for research / non-commercial use.
+
+**Scores** on photos no version trained on, with 109 copies of training photos left out
+(found by the duplicate check in `eval/scenesense_eval.py`, confirmed by eye):
+
+| | v1 | v3 |
+|---|---|---|
+| Inside/outside, Places365 (1,917) | 1716 right, 57 wrong | 1757 right, 34 wrong (p = 0.0002) |
+| Inside/outside, ADE20K (275) / Indoor-67 (207) | 272 / 200 right | 273 / 200 right |
+| Room type, 279 rooms over the three sets | 176 right, 10 wrong | 182 right, 6 wrong (p = 0.42) |
+| Our 17 brackets | | same answer as v1 for every photo |
+
+Full table and method: `docs/TESTING.md`.
+
+# SceneSense v1 (fallback)
 
 `scenesense_v1.pt` (2.0 MB, SHA-256 `623db5e6282ff0a756595eef379b831d66d17f704aebe772d1daea53c8e4e75f`): frozen ImageNet MobileNetV3-Small
 (half precision) with two trained layers, interior/exterior and room type. Made by

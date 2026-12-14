@@ -1,13 +1,15 @@
 """Teach SceneSense's two small layers from labelled photos, with 5-fold cross-validation.
 
-    python -m models.train_scenesense data/ade_subset [--save]
+    python -m models.train_scenesense data/ade_subset [more folders] [--save] [--out FILE]
 
-The folder holds <image id>.jpg files and lists "image_id category split" per line
-(subset.txt, extra.txt). Only lines marked 'train' are used. Every photo also appears
-darker, brighter and as a tall crop, because merged phone photos look like that; all
+Each folder holds <image id>.jpg files and lists "image_id category split" per line
+(subset.txt, extra.txt, places.txt). Only lines marked 'train' are used. Every photo also
+appears darker, brighter and as a tall crop, because merged phone photos look like that; all
 versions of a photo stay in the same fold, so none is tested on a copy of itself.
 
-Labels come from ADE20K scene names (research / non-commercial use).
+Labels come from ADE20K scene names (research / non-commercial use). Places365 photos
+(models/prepare_places.py) use the same names; a name not in INTERIOR counts as exterior,
+so every indoor name a dataset uses must be listed there.
 """
 
 import argparse
@@ -19,8 +21,15 @@ import numpy as np
 from models.scenesense_net import CHECKPOINT, ROOMS, build_backbone, embed, to_input
 
 INTERIOR = set("""kitchen bathroom bedroom living_room dining_room corridor childs_room office home_office
-classroom conference_room attic staircase playroom nursery lobby waiting_room basement closet utility_room""".split())
-ROOM_OF = {"kitchen": 0, "bathroom": 1, "bedroom": 2, "living_room": 2, "childs_room": 2, "nursery": 2}
+classroom conference_room attic staircase playroom nursery lobby waiting_room basement closet utility_room
+bedchamber television_room dorm_room hotel_room shower pantry dressing_room storage_room recreation_room
+home_theater wet_bar garage_indoor""".split())       # second line: Places365 names
+ROOM_OF = {"kitchen": 0, "bathroom": 1, "bedroom": 2, "living_room": 2, "childs_room": 2, "nursery": 2,
+           "shower": 1, "bedchamber": 2, "television_room": 2, "dorm_room": 2, "hotel_room": 2}
+# Rooms a property shoot shows. With --base only these train the room layer: offices, classrooms,
+# lobbies and the like are left out so "other" does not outnumber the named rooms.
+HOME_ROOMS = set(ROOM_OF) | set("""dining_room corridor attic staircase playroom basement closet utility_room
+home_office pantry dressing_room storage_room recreation_room home_theater garage_indoor""".split())
 L2_SCENE, L2_ROOM = 1e-2, 3e-2
 FOLDS = 5
 
@@ -35,13 +44,16 @@ def versions(bgr):
     return [bgr, gamma(1.9), gamma(0.65), bgr[:, left:left + tall]]
 
 
-def load_rows(folder):
+def load_rows(folder, split="train"):
+    """-> sorted [(image_id, category)] of one folder's photos in that split."""
     rows = {}
-    for name in ("subset.txt", "extra.txt"):
+    for name in ("subset.txt", "extra.txt", "places.txt", "indoor.txt"):
         if (folder / name).exists():
             for line in (folder / name).read_text().splitlines():
-                image_id, category, split = line.split()
-                if split == "train" and (folder / f"{image_id}.jpg").exists():
+                if not line.strip():
+                    continue
+                image_id, category, row_split = line.split()
+                if row_split == split and (folder / f"{image_id}.jpg").exists():
                     rows[image_id] = category
     return sorted(rows.items())
 
@@ -81,21 +93,84 @@ def fit(x, scene, room):
     return dict(mean=mean, std=std, scene_w=scene_w, scene_b=scene_b, room_w=room_w, room_b=room_b)
 
 
+def embed_folder(backbone, folder, rows):
+    """-> (ids, categories, photos x versions x 576). The frozen network's answers are cached in
+    <folder>/scenesense_embeddings.npz, since they never change for the same photo."""
+    cache_path = folder / "scenesense_embeddings.npz"
+    cache = dict(np.load(cache_path)) if cache_path.exists() else {}
+    ids, cats, x, added = [], [], [], False
+    for image_id, category in rows:
+        if image_id not in cache:
+            bgr = cv2.imread(str(folder / f"{image_id}.jpg"))
+            if bgr is None:
+                continue
+            cache[image_id] = embed(backbone, np.stack([to_input(v) for v in versions(bgr)]))
+            added = True
+        x.append(cache[image_id])
+        ids.append(image_id)
+        cats.append(category)
+    if added:
+        np.savez(cache_path, **cache)
+    return ids, cats, x
+
+
+def rooms_only(args, backbone):
+    """Keep --base's inside/outside layer and normalisation; train only the room layer, on HOME_ROOMS."""
+    import torch
+    base = torch.load(args.base, map_location="cpu", weights_only=True)
+    mean, std = base["mean"].numpy(), base["std"].numpy()
+    ids, cats, x = [], [], []
+    for folder in args.folders:
+        rows = [r for r in load_rows(folder) if r[1] in HOME_ROOMS]
+        i, c, e = embed_folder(backbone, folder, rows)
+        ids += i
+        cats += c
+        x += e
+    x = (np.stack(x) - mean) / std                    # photos x versions x 576, in the base's scale
+    room = np.array([ROOM_OF.get(c, 3) for c in cats])
+    count = x.shape[1]
+    print(f"{len(ids)} house-room photos, {count} versions each; rooms {np.bincount(room).tolist()}")
+
+    fold = np.random.default_rng(0).permutation(len(ids)) % FOLDS
+    p_room = np.zeros((len(ids), count, len(ROOMS)))
+    for k in range(FOLDS):
+        train = fold != k
+        w, b = fit_softmax(x[train].reshape(-1, x.shape[2]), np.repeat(room[train], count), len(ROOMS), L2_ROOM)
+        for v in range(count):
+            p_room[~train, v] = softmax(x[~train, v] @ w + b)
+    for v, name in enumerate(("as is", "darker", "brighter", "tall crop")):
+        r = p_room[:, v]
+        sure = r.max(1) >= 0.6
+        print(f"{name:10} rooms: answered {sure.mean():.0%}, right when answered {(r.argmax(1) == room)[sure].mean():.1%}, "
+              "recall " + ", ".join(f"{n} {(r[room == c].argmax(1) == c).mean():.0%}" for c, n in enumerate(ROOMS)))
+
+    if args.save:
+        w, b = fit_softmax(x.reshape(-1, x.shape[2]), np.repeat(room, count), len(ROOMS), L2_ROOM)
+        state = dict(base)
+        state["room_w"], state["room_b"] = torch.from_numpy(w.astype(np.float32)), torch.from_numpy(b.astype(np.float32))
+        torch.save(state, args.out)
+        print(f"saved {args.out}: inside/outside from {args.base.name}, new room layer")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("folder", type=Path)
-    parser.add_argument("--save", action="store_true", help=f"write {CHECKPOINT.name}")
+    parser.add_argument("folders", type=Path, nargs="+")
+    parser.add_argument("--save", action="store_true", help="write the trained layers to --out")
+    parser.add_argument("--out", type=Path, required=True,
+                        help=f"where to save; pass a new name, not the app's {CHECKPOINT.name}")
+    parser.add_argument("--base", type=Path,
+                        help="keep this checkpoint's inside/outside layer; train only rooms, on HOME_ROOMS")
     args = parser.parse_args()
 
     backbone = build_backbone(pretrained=True)
+    if args.base:
+        return rooms_only(args, backbone)
     ids, cats, x = [], [], []
-    for image_id, category in load_rows(args.folder):
-        bgr = cv2.imread(str(args.folder / f"{image_id}.jpg"))
-        if bgr is None:
-            continue
-        x.append(embed(backbone, np.stack([to_input(v) for v in versions(bgr)])))
-        ids.append(image_id)
-        cats.append(category)
+    for folder in args.folders:
+        i, c, e = embed_folder(backbone, folder, load_rows(folder))
+        ids += i
+        cats += c
+        x += e
     x = np.stack(x)                                   # photos x versions x 576
     scene = np.array([c not in INTERIOR for c in cats], int)
     room = np.array([ROOM_OF.get(c, 3) if c in INTERIOR else -1 for c in cats])
@@ -119,7 +194,7 @@ def main():
               f"in->ext {(p[scene == 0] >= .8).mean():.1%}, ext->in {(p[scene == 1] <= .2).mean():.1%} | rooms: "
               f"answered {sure.mean():.0%}, right when answered {(r.argmax(1) == room[inside])[sure].mean():.1%}, recall "
               + ", ".join(f"{n} {(r[room[inside] == c].argmax(1) == c).mean():.0%}" for c, n in enumerate(ROOMS)))
-    np.savez(args.folder / "scenesense_cv.npz", ids=np.array(ids), exterior=p_scene, room=p_room, label=room)
+    np.savez(args.folders[0] / f"{args.out.stem}_cv.npz", ids=np.array(ids), exterior=p_scene, room=p_room, label=room)
 
     if args.save:
         import torch
@@ -127,8 +202,8 @@ def main():
         state = {k: torch.from_numpy(np.asarray(v, np.float32)) for k, v in head.items()}
         state["rooms"] = list(ROOMS)
         state["backbone"] = {k: v.half() if v.is_floating_point() else v for k, v in backbone.state_dict().items()}
-        torch.save(state, CHECKPOINT)
-        print(f"saved {CHECKPOINT} ({CHECKPOINT.stat().st_size / 1e6:.1f} MB)")
+        torch.save(state, args.out)
+        print(f"saved {args.out} ({args.out.stat().st_size / 1e6:.1f} MB)")
 
 
 if __name__ == "__main__":
