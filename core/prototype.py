@@ -57,6 +57,41 @@ def read_exif(path):
     return timestamp, number("EXIF ExposureTime"), number("EXIF FNumber"), number("EXIF ISOSpeedRatings")
 
 
+FULL_FRAME_DIAGONAL_MM = 43.267   # 36 x 24 mm film: what "35 mm equivalent" focal lengths refer to
+
+
+def read_focal_35mm(path):
+    """35 mm-equivalent focal length from EXIF (FocalLengthIn35mmFilm), or None if missing or implausible."""
+    try:
+        with open(path, "rb") as f:
+            tag = exifread.process_file(f, details=False).get("EXIF FocalLengthIn35mmFilm")
+        value = float(tag.values[0]) if tag else None
+    except (OSError, ValueError, TypeError, IndexError, ZeroDivisionError):
+        return None
+    return value if value and 8 <= value <= 600 else None
+
+
+WIDEST_SENSOR_ASPECT = 1.55      # 3:2 plus a little; frames wider than this are crops of the sensor
+CROPPED_FRAME_SENSOR_ASPECT = 4 / 3
+
+
+def focal_px(focal_35mm, width, height):
+    """Focal length in pixels of a frame decoded at width x height (before any crop).
+
+    "35 mm equivalent" means: the same angle of view across the sensor's diagonal as across
+    36 x 24 mm film. A frame up to 3:2 is the whole sensor, so its own diagonal is used. A wider
+    frame (16:9) is cut from the sensor keeping its long side; such sensors are 4:3 (phones,
+    compacts), so the sensor diagonal is 1.25 x the long side. Cropping after decoding keeps the
+    focal length in pixels; scaling (half size) is already in width and height.
+    """
+    if not focal_35mm:
+        return None
+    long_side, short_side = max(width, height), min(width, height)
+    if long_side / short_side > WIDEST_SENSOR_ASPECT:
+        short_side = long_side / CROPPED_FRAME_SENSOR_ASPECT
+    return focal_35mm / FULL_FRAME_DIAGONAL_MM * float(np.hypot(long_side, short_side))
+
+
 def read_bias(path):
     """EXIF exposure compensation in EV (e.g. 0, -2, +2 in an auto bracket), or None.
 
@@ -286,22 +321,51 @@ def align(images):
     return lumamerge.align_frames(images).images
 
 
-def prepare_frames(bracket, half_size, do_align, warnings=None):
-    """Decode and line up one bracket. Shared by the app and the batch tool.
+def _report(progress, step, status, note=""):
+    """Tell an optional listener which step is running. `progress` is None outside the app."""
+    if progress is not None:
+        progress(step, status, note)
+
+
+def prepare_frames(bracket, half_size, do_align, warnings=None, progress=None, info=None):
+    """Decode, line up and de-ghost one bracket. Shared by the app and the batch tool.
 
     Frames shot with another lens are left out. `warnings`, a list, receives text for the user.
+    `progress`, if given, is called as progress(step, status, note) as each step starts and
+    ends; it only reports, and the result is the same with or without it. `info`, a dict,
+    receives "focal_px": the lens's focal length in pixels from EXIF, or None if unknown.
     """
     warnings = [] if warnings is None else warnings
     warnings += bracket_warnings(bracket)
     kept, _others = one_lens(bracket)
-    images = [load_image(f["path"], half_size) for f in kept]
+    images = []
+    for n, f in enumerate(kept, 1):
+        _report(progress, "read", "running", f"frame {n} of {len(kept)}")
+        images.append(load_image(f["path"], half_size))
     if len({img.shape for img in images}) != 1:
         raise ValueError("frames have different sizes (from different cameras, lenses or zoom settings)")
+    height, width = images[0].shape[:2]
+    if info is not None:
+        info["focal_px"] = focal_px(read_focal_35mm(kept[0]["path"]), width, height)
+    _report(progress, "read", "done", f"{len(images)} frames, {width}×{height}")
     if do_align:
+        _report(progress, "align", "running")
         result = lumamerge.align_frames(images)
         images = result.images
         if result.note:
             warnings.append(result.note)
+        _report(progress, "align", "done", result.note or "frames line up")
+    else:
+        _report(progress, "align", "skipped", "off")
+    if lumamerge.DEGHOST and len(images) > 1:
+        _report(progress, "merge", "running", "checking for movement")
+        ghosts = lumamerge.remove_ghosts(images)
+        images = ghosts.images
+        if ghosts.note:
+            warnings.append(ghosts.note)
+        fixed = sum(f > 0 for f in ghosts.fractions)
+        _report(progress, "merge", "running",
+                f"movement fixed in {fixed} of {len(images)} frames" if fixed else "nothing moved")
     return images
 
 
@@ -335,24 +399,32 @@ def enhance(img, clahe_clip=CLAHE_CLIP, saturation=SATURATION):
     return img
 
 
-def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=None):
+def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=None, progress=None):
     """Decode, align, fuse and straighten one bracket, before any post-processing.
 
     Returns (RGB uint8 image, note about the perspective step or None). The image is
     what enhance_and_save() takes, so callers can keep it and re-apply contrast and
-    saturation without fusing again.
+    saturation without fusing again. `progress` is as in prepare_frames().
     """
-    images = prepare_frames(bracket, half_size, do_align, warnings)
+    info = {}
+    images = prepare_frames(bracket, half_size, do_align, warnings, progress, info)
+    _report(progress, "merge", "running", f"{len(images)} exposures")
     fused = cv2.createMergeMertens().process(images)
     out = np.clip(fused * 255, 0, 255).astype(np.uint8)
+    _report(progress, "merge", "done", f"{len(images)} exposures merged")
     note = None
     if do_perspective:
+        _report(progress, "straighten", "running")
         # truevertical only uses the image for grayscale edge detection and a
         # channel-agnostic warp, so it is happy with RGB. It declines images it
         # cannot correct and returns them unchanged; say so instead of going quiet.
-        out, diag = correct_perspective_with_diagnostics(out)
+        out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"))
         note = (f"perspective {diag['correction_deg']:.1f} deg"
                 if diag["applied"] else f"no perspective ({diag['reason']})")
+        _report(progress, "straighten", "done", note)
+    else:
+        _report(progress, "straighten", "skipped", "off")
+    _report(progress, "enhance", "running", "checking for a dark room")
     return brighten_if_dark_room(out), note
 
 

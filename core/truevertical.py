@@ -38,7 +38,9 @@ NO_WORSE_TOLERANCE_DEG = 0.1
 MIN_CORRECTION_DEG = 0.1      # below this, skip the warp to avoid resampling blur
 MIN_CROP_FRAC = 0.6           # refuse corrections that keep less of the image than this
 CROP_MARGIN_PX = 2            # keep bicubic interpolation away from the empty border
-DEFAULT_FOCAL_FRAC = 0.6      # focal length guess, as a fraction of the long side
+DEFAULT_FOCAL_FRAC = 0.6      # focal length guess, as a fraction of the long side; pass the real one if known
+STABILITY_CHECK = True        # apply only corrections that survive tiny changes to the picture
+AGREE_DEG = 1.0               # ... i.e. every re-estimate within this of the first (2x the 0.5 deg target)
 
 
 # --- line detection -------------------------------------------------------------
@@ -293,13 +295,49 @@ def _translation(tx, ty):
     return np.array([[1.0, 0, tx], [0, 1.0, ty], [0, 0, 1.0]])
 
 
+def _variants(image):
+    """Copies of the picture that differ in ways that say nothing about the building:
+    shifted half a pixel, 95% size, lightly blurred. -> [(image, scale)]"""
+    h, w = image.shape[:2]
+    shifted = cv2.warpAffine(image, np.float32([[1, 0, 0.5], [0, 1, 0.5]]), (w, h),
+                             flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    smaller = cv2.resize(image, None, fx=0.95, fy=0.95, interpolation=cv2.INTER_AREA)
+    blurred = cv2.GaussianBlur(image, (0, 0), 0.7)
+    return [(shifted, 1.0), (smaller, 0.95), (blurred, 1.0)]
+
+
 def estimate_correction(image, focal_px=None):
-    """Work out the correction without applying it. See module docstring for the method."""
+    """Work out the correction without applying it. See module docstring for the method.
+
+    With STABILITY_CHECK, the estimate is repeated on slightly altered copies (_variants) and
+    the correction is kept only if every copy also gets one within AGREE_DEG of it. With few
+    usable lines, one line found or missed can change the answer completely; such an answer
+    depends on luck, not on the building.
+    """
     h, w = image.shape[:2]
     focal_px = float(focal_px or DEFAULT_FOCAL_FRAC * max(h, w))
+    diag = _estimate_once(image, focal_px)
+    if not (STABILITY_CHECK and diag["applied"]):
+        return diag
+    angles = [diag["correction_deg"]]
+    for variant, scale in _variants(image):
+        again = _estimate_once(variant, focal_px * scale)
+        angles.append(again["correction_deg"] if again["applied"] else None)
+    diag["stability_deg"] = angles
+    if any(a is None for a in angles[1:]):
+        diag.update(applied=False, homography=None, output_size=None,
+                    reason=f"unstable: tiny changes to the picture lose the correction ({angles[0]:.1f} deg)")
+    elif max(angles) - min(angles) > AGREE_DEG:
+        diag.update(applied=False, homography=None, output_size=None,
+                    reason=f"unstable: tiny changes to the picture give {min(angles):.1f}-{max(angles):.1f} deg")
+    return diag
+
+
+def _estimate_once(image, focal_px):
+    h, w = image.shape[:2]
     diag = {"applied": False, "reason": None, "focal_px": focal_px, "candidate_lines": 0, "before": None,
             "inlier_lines": 0, "correction_deg": None, "homography": None, "output_size": None,
-            "crop_area_frac": None, "fit_residual_deg": None}
+            "crop_area_frac": None, "fit_residual_deg": None, "stability_deg": None}
 
     segs = detect_vertical_segments(image)
     diag["candidate_lines"] = len(segs)

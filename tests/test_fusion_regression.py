@@ -107,6 +107,35 @@ class FuseToImageTests(SingleThreaded):
         # 99.9999 for a source of exactly 100 becomes 99: the bound is one level, inclusive.
         self.assertLessEqual(float(np.abs(out1.astype(np.float32) - source).max()), 1.0)
 
+    def test_progress_reports_steps_without_changing_the_result(self):
+        """The app's pipeline view passes `progress`; the output must be byte-identical without it."""
+        img = gradient_scene()
+        reports = []
+        with tempfile.TemporaryDirectory() as d:
+            frames = self._write_bracket(Path(d), [img * 0.5, img, np.clip(img * 1.6, 0, 255)])
+            plain, plain_note = fuse_to_image(frames, half_size=False, do_align=True, do_perspective=True)
+            watched, watched_note = fuse_to_image(frames, half_size=False, do_align=True, do_perspective=True,
+                                                  progress=lambda *r: reports.append(r))
+        self.assertTrue(np.array_equal(plain, watched))
+        self.assertEqual(plain_note, watched_note)
+        # Every step starts before it ends, in pipeline order; enhance is left running for the caller.
+        order = [(step, status) for step, status, _note in reports]
+        self.assertEqual([s for s in order if s[1] != "running" or s[0] == "enhance"],
+                         [("read", "done"), ("align", "done"), ("merge", "done"), ("straighten", "done"),
+                          ("enhance", "running")])
+        self.assertEqual(order[:3], [("read", "running")] * 3)   # one report per frame
+        self.assertEqual(reports[3][2], "3 frames, 320×240")
+
+    def test_progress_marks_switched_off_steps_skipped(self):
+        img = gradient_scene()
+        reports = []
+        with tempfile.TemporaryDirectory() as d:
+            frames = self._write_bracket(Path(d), [img] * 3)
+            fuse_to_image(frames, half_size=False, do_align=False, do_perspective=False,
+                          progress=lambda *r: reports.append(r))
+        self.assertIn(("align", "skipped", "off"), reports)
+        self.assertIn(("straighten", "skipped", "off"), reports)
+
     def test_frames_of_different_sizes_are_rejected(self):
         img = gradient_scene()
         with tempfile.TemporaryDirectory() as d:

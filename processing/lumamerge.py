@@ -19,8 +19,24 @@ For every frame except the reference (the middle exposure):
      the user is warned instead of silently getting a ghosted photo.
 Finally all frames are cropped to the area every frame covers (no dark edge strips).
 
-This corrects camera movement only. Things that move in the scene need de-ghosting,
-which does not exist yet.
+This corrects camera movement only. Things that move in the scene (people, leaves,
+curtains, cars) are handled by de-ghosting:
+
+    remove_ghosts(images) -> GhostResult(images, fractions, skipped)
+
+For every frame except the reference (again the middle exposure):
+  1. Learn how the reference's brightness maps to this frame's, per colour channel, by
+     matching their brightness distributions (an intensity mapping function). Moving
+     things cover a small part of the frame, so they barely affect the mapping.
+  2. Predict this frame from the reference through that mapping. Where nothing moved,
+     prediction and frame agree up to noise.
+  3. Where they disagree by far more than the noise, something moved. Clipped values
+     (near black or white) can't show movement, so both are clipped to the same range
+     first. Thin lines (left by sub-pixel alignment) and specks (noise) are removed.
+  4. In those areas the frame's pixels are replaced by the prediction, blended softly,
+     so every frame shows the scene as the reference saw it and the merge can't ghost.
+     If too much of a frame differs, something else is wrong (alignment, a flash): the
+     frame is left alone and the user is told.
 """
 
 from dataclasses import dataclass, field
@@ -297,6 +313,162 @@ def align_frames(images, crop=True):
         if (bottom - top) * (right - left) >= (1 - MAX_CROP_LOSS) * height * width:
             out = [np.ascontiguousarray(img[top:bottom, left:right]) for img in out]
     return AlignResult(out, uncertain, methods)
+
+
+# ----------------------------------------------------------- de-ghosting
+
+DEGHOST = True
+GHOST_WORK_EDGE = 1200        # movement is found on copies this size at most
+GHOST_LOW, GHOST_HIGH = 8.0, 247.0   # of 255: values outside count as clipped and can't show movement
+GHOST_BLUR_SIGMA = 1.5        # px at work size, before comparing: noise is not movement
+GHOST_MIN_DIFF = 18.0         # of 255: smaller differences are never movement
+GHOST_NOISE_K = 5.0           # ... nor differences under this many times the frame's noise
+GHOST_MIN_AREA = 0.0005       # moving areas smaller than this fraction of the frame are specks
+GHOST_MAX_AREA = 0.25         # more than this changed: not movement, leave the frame alone
+GHOST_GROW = 0.004            # moving areas are grown by this fraction of the long edge ...
+GHOST_FEATHER = 0.004         # ... and their border softened over this much
+IMF_LEVELS = 1024             # quantiles used for the intensity mapping
+
+
+@dataclass
+class GhostResult:
+    images: list
+    fractions: list = field(default_factory=list)   # per frame: share replaced (reference: 0)
+    skipped: list = field(default_factory=list)     # indices of frames left alone (too much changed)
+
+    @property
+    def moved(self):
+        """Share of the frame where any frame had movement (largest single frame)."""
+        return max(self.fractions, default=0.0)
+
+    @property
+    def note(self):
+        """Warning for the user, or None."""
+        if not self.skipped:
+            return None
+        return (f"⚠ {len(self.skipped)} of {len(self.images)} frames changed too much to de-ghost: "
+                "check for ghosts")
+
+
+def intensity_mapping(source, target):
+    """-> (source levels, target levels): monotone mapping of one channel's brightness onto another's.
+
+    Matches the two brightness distributions quantile by quantile, so it needs no pixel
+    correspondence and moving objects barely change it. Use with np.interp.
+    """
+    q = np.linspace(0, 100, IMF_LEVELS)
+    src, dst = np.percentile(source, q), np.percentile(target, q)
+    src, keep = np.unique(src, return_index=True)            # np.interp needs increasing x
+    return src, np.maximum.accumulate(dst[keep])
+
+
+def _predict(reference, mappings):
+    return np.dstack([np.interp(reference[:, :, c], *mappings[c]) for c in range(3)]).astype(np.float32)
+
+
+def _clean(mask, min_area):
+    """Drop thin lines and specks; keep solid areas."""
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    big = np.zeros(count, bool)
+    big[1:] = stats[1:, cv2.CC_STAT_AREA] >= min_area
+    return big[labels].astype(np.uint8)
+
+
+
+# Independent noise shrinks by 1 / (2 sigma sqrt(pi)) under a 2-D Gaussian blur.
+_BLUR_NOISE_GAIN = 1.0 / (2.0 * GHOST_BLUR_SIGMA * np.sqrt(np.pi))
+_IMMERKAER = np.array([[1, -2, 1], [-2, 4, -2], [1, -2, 1]], np.float32)
+
+
+def _noise_sigma(image):
+    """Noise standard deviation of a float RGB image (largest colour channel).
+
+    Immerkaer (1996), "Fast noise variance estimation": the kernel cancels flat areas, ramps and
+    straight edges, so what's left is mostly noise. Clipped pixels have no noise and are skipped.
+    """
+    worst = 0.0
+    for c in range(image.shape[2]):
+        channel = image[:, :, c]
+        response = np.abs(cv2.filter2D(channel, -1, _IMMERKAER, borderType=cv2.BORDER_REFLECT))
+        usable = ((channel > GHOST_LOW) & (channel < GHOST_HIGH))[1:-1, 1:-1]
+        if usable.sum() < 100:
+            continue
+        # The kernel turns noise of std sigma into std 6 sigma; the median of |that| is 0.6745 * 6 sigma.
+        # (Median, not Immerkaer's mean, so real edges and texture barely move it.)
+        sigma = float(np.median(response[1:-1, 1:-1][usable])) / (6 * 0.6745)
+        worst = max(worst, sigma)
+    return worst
+
+
+def movement_mask(reference, frame):
+    """-> soft mask (float32, 0-1, frame size): where `frame` shows something the reference doesn't.
+
+    Both are float32 RGB 0-255 of one size, already aligned.
+    """
+    height, width = frame.shape[:2]
+    scale = min(1.0, GHOST_WORK_EDGE / max(height, width))
+    small = [cv2.resize(x, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) if scale < 1 else x
+             for x in (reference, frame)]
+    ref, frm = small
+    mappings = [intensity_mapping(ref[:, :, c], frm[:, :, c]) for c in range(3)]      # reference -> frame
+    back = [intensity_mapping(frm[:, :, c], ref[:, :, c]) for c in range(3)]          # frame -> reference
+    # Compared on the reference's brightness scale, so a dark frame's differences aren't tiny
+    # just because the frame is dark. Each colour separately: a purple coat on a grey wall can
+    # have the same average brightness as the wall.
+    in_ref = cv2.GaussianBlur(_predict(frm, back), (0, 0), GHOST_BLUR_SIGMA)
+    ref_blur = cv2.GaussianBlur(np.clip(ref, GHOST_LOW, GHOST_HIGH), (0, 0), GHOST_BLUR_SIGMA)
+    in_ref = np.clip(in_ref, GHOST_LOW, GHOST_HIGH)
+    diff = np.abs(in_ref - ref_blur).max(axis=2)
+    # Where the frame itself is clipped its brightness says nothing: no evidence either way.
+    clipped = ((frm <= GHOST_LOW) | (frm >= GHOST_HIGH)).all(axis=2)
+    diff[clipped] = 0
+    # Noise is measured in each picture on its own, never from the differences: if the whole
+    # frame changed, the differences' median would be huge and hide the change it should reveal.
+    noise = np.hypot(_noise_sigma(_predict(frm, back)), _noise_sigma(ref)) * _BLUR_NOISE_GAIN
+    mask = (diff > max(GHOST_MIN_DIFF, GHOST_NOISE_K * noise)).astype(np.uint8)
+    mask = _clean(mask, GHOST_MIN_AREA * mask.size)
+    long_edge = max(mask.shape)
+    grow = max(1, round(GHOST_GROW * long_edge))
+    mask = cv2.dilate(mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * grow + 1, 2 * grow + 1)))
+    soft = cv2.GaussianBlur(mask.astype(np.float32), (0, 0), max(0.5, GHOST_FEATHER * long_edge))
+    if scale < 1:
+        soft = cv2.resize(soft, (width, height), interpolation=cv2.INTER_LINEAR)
+    return np.clip(soft, 0, 1), mappings
+
+
+def remove_ghosts(images):
+    """Make every frame agree with the middle one where something moved. Float32 RGB 0-255, one size.
+
+    The reference frame is never changed, and neither is any pixel outside a moving area.
+    """
+    ref_index = len(images) // 2
+    out, fractions, skipped = [], [], []
+    for i, image in enumerate(images):
+        if i == ref_index:
+            out.append(image)
+            fractions.append(0.0)
+            continue
+        soft, mappings = movement_mask(images[ref_index], image)
+        fraction = float((soft > 0.5).mean())
+        if fraction > GHOST_MAX_AREA:
+            out.append(image)
+            fractions.append(0.0)
+            skipped.append(i)
+            continue
+        fractions.append(fraction)
+        if fraction == 0.0 and not soft.any():
+            out.append(image)
+            continue
+        rows = np.flatnonzero(soft.any(axis=1))                # predict only where it's needed
+        top, bottom = rows[0], rows[-1] + 1
+        band = _predict(images[ref_index][top:bottom], mappings)
+        blended = image.copy()
+        alpha = soft[top:bottom, :, None]
+        blended[top:bottom] = image[top:bottom] * (1 - alpha) + band * alpha
+        out.append(blended)
+    return GhostResult(out, fractions, skipped)
 
 
 # ----------------------------------------------------------- dark rooms

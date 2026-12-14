@@ -339,13 +339,14 @@ def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, satur
     web export note or None).
     Stopgap: keep in step with prototype.fuse_bracket until lumamerge replaces both.
     """
-    images = prepare_frames(bracket, half_size, do_align, warnings)
+    info = {}
+    images = prepare_frames(bracket, half_size, do_align, warnings, info=info)
     height, width = images[0].shape[:2]
     fused, tiles = mertens(images, tile_size, overlap)
     del images
     out = np.clip(fused * 255, 0, 255).astype(np.uint8)
     del fused
-    out, diag = correct_perspective_with_diagnostics(out)
+    out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"))
     note = (f"perspective {diag['correction_deg']:.1f} deg"
             if diag["applied"] else f"no perspective ({diag['reason']})")
     out = enhance(brighten_if_dark_room(out), clahe_clip, saturation)

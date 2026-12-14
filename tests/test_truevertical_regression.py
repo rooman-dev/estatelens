@@ -1,13 +1,14 @@
 """Perspective correction (TrueVertical, core/truevertical.py): known tilt in, known correction out.
 
 The keystoned inputs are made with the same camera model the module assumes
-(H = K R K^-1, focal length DEFAULT_FOCAL_FRAC x long side). So these tests check
-the geometry and the safety rules, not robustness to a wrong focal-length guess
-or to real clutter. That remains untested.
+(H = K R K^-1, focal length DEFAULT_FOCAL_FRAC x long side unless a test says otherwise).
+So these tests check the geometry and the safety rules, not robustness to real clutter.
+FocalLengthTests checks what a wrong focal-length guess does and that the real one fixes it.
 """
 
 import math
 import unittest
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -23,10 +24,10 @@ def pillars(width=1600, height=1200):
     return img
 
 
-def tilt(img, pitch_deg):
-    """Simulate pointing the camera up/down by pitch_deg."""
+def tilt(img, pitch_deg, focal_frac=None):
+    """Simulate pointing the camera up/down by pitch_deg (lens: focal_frac x long side)."""
     h, w = img.shape[:2]
-    f = tv.DEFAULT_FOCAL_FRAC * max(h, w)
+    f = (focal_frac or tv.DEFAULT_FOCAL_FRAC) * max(h, w)
     k = np.diag([f, f, 1.0])
     rotation, _ = cv2.Rodrigues(np.array([math.radians(pitch_deg), 0.0, 0.0]))
     homography = tv._translation(w / 2, h / 2) @ k @ rotation @ np.linalg.inv(k) @ tv._translation(-w / 2, -h / 2)
@@ -67,6 +68,51 @@ class KnownTiltTests(SingleThreaded):
         self.assertLess(ow, w)
         self.assertAlmostEqual(ow / oh, w / h, delta=0.01)
         self.assertGreaterEqual(diag["crop_area_frac"], tv.MIN_CROP_FRAC)
+
+
+class FocalLengthTests(SingleThreaded):
+    def test_true_focal_length_gives_the_true_tilt_and_the_guess_does_not(self):
+        """A 24 mm-equivalent phone lens is 0.693 x the long side, not the 0.6 guess."""
+        for pitch in (5, 9):
+            with self.subTest(pitch=pitch):
+                image = tilt(pillars(), pitch, focal_frac=0.693)
+                told = tv.estimate_correction(image, focal_px=0.693 * 1600)
+                guessed = tv.estimate_correction(image)
+                self.assertTrue(told["applied"], told["reason"])
+                self.assertAlmostEqual(told["correction_deg"], pitch, delta=0.1)
+                self.assertLess(guessed["correction_deg"], pitch - 0.4)   # the guess under-reports
+
+
+class StabilityTests(SingleThreaded):
+    def fake_estimates(self, angles):
+        """Make the first estimate and the re-estimates on the altered copies return these angles."""
+        answers = iter(angles)
+
+        def once(image, focal_px):
+            angle = next(answers)
+            return {"applied": angle is not None, "correction_deg": angle, "reason": None if angle else "x",
+                    "homography": np.eye(3), "output_size": (10, 10)}
+        return mock.patch.object(tv, "_estimate_once", side_effect=once)
+
+    def test_clear_lines_still_get_corrected(self):
+        diag = tv.estimate_correction(tilt(pillars(), 6))
+        self.assertTrue(diag["applied"], diag["reason"])
+        self.assertLessEqual(max(diag["stability_deg"]) - min(diag["stability_deg"]), 0.1)
+
+    def test_agreeing_estimates_are_applied(self):
+        with self.fake_estimates([5.0, 5.3, 4.8, 5.6]):
+            self.assertTrue(tv.estimate_correction(pillars())["applied"])
+
+    def test_disagreeing_estimates_are_declined(self):
+        with self.fake_estimates([5.0, 5.3, 6.2, 5.1]):
+            diag = tv.estimate_correction(pillars())
+        self.assertFalse(diag["applied"])
+        self.assertIsNone(diag["homography"])
+        self.assertIn("unstable", diag["reason"])
+
+    def test_a_copy_that_finds_no_correction_declines_it(self):
+        with self.fake_estimates([5.0, 5.1, None, 5.0]):
+            self.assertIn("unstable", tv.estimate_correction(pillars())["reason"])
 
 
 class DeclineTests(SingleThreaded):
