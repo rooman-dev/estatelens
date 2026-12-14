@@ -23,3 +23,10 @@ data/
 # Exceptions: UI assets and report figures are committed
 !ui/assets/**
 !eval/figures/**
+
+# Browser profiles left by page checks (can hold cookies and logins): never commit
+website/.taste-skill/
+.taste-skill/
+
+# Local editor and assistant settings
+.claude/

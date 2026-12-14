@@ -28,28 +28,33 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 - **Not supported:** `.cr3 .raf .rw2 .heic`.
 
 ## 2. LumaMerge: aligning and merging the bracket
-**Code:** alignment in `processing/lumamerge.py`; merging still in `core/prototype.py`
+**Code:** alignment and de-ghosting in `processing/lumamerge.py`; merging still in `core/prototype.py`
 
 - **Alignment** (new): hand-held shots move between frames. For each frame it tries three methods (feature matching with SIFT, OpenCV AlignMTB, and no movement) and keeps the one whose edges line up best with the middle frame. The score is independent of how each method works. A movement that a hand-held camera can't physically make (for example more than 6° of rotation) is rejected. The result is cropped to the area all frames share.
 - If it still isn't sure the frames line up, the row says "⚠ may not line up: check for double edges".
+- **De-ghosting** (new, on by default, `DEGHOST`): finds where each frame shows something the middle frame doesn't, and there replaces that frame with what the middle frame predicts at its brightness. The prediction uses a brightness curve learned by matching the two frames' brightness distributions (no pixel needs to line up). Differences are compared on the middle frame's brightness scale and per colour; clipped pixels count as no evidence; the threshold is 5 × the noise, measured in each picture on its own (Immerkær's method), and at least 18 levels; specks are removed and the edges feathered. A frame where more than 25% changed is left alone with "⚠ … frames changed too much to de-ghost". The middle frame and every unchanged pixel are never touched. Runs inside `prepare_frames()`, so the app and the batch tool both use it.
 - **Merging:** Mertens exposure fusion, then gentle local contrast (CLAHE) and +10% saturation.
-- **Limits:** no de-ghosting (moving people or curtains leave ghosts); strong parallax can't be fixed; dark rooms stay fairly dark (a brightening step exists but is off).
+- **Limits:** de-ghosted areas are a little noisier (only one exposure's information); strong parallax is only partly fixed; dark rooms stay fairly dark (a brightening step exists but is off).
 
 ## 3. TrueVertical: straightening vertical lines
 **Code:** `core/truevertical.py`
 
 - Finds near-vertical lines (door frames, wall edges), estimates how much the camera was tilted, and warps the image so they become vertical.
-- Declines when: the photo is already straight, there are too few lines, the correction would be over 15°, it would crop too much, or it would make the lines *less* vertical.
-- **Limits:** numerically fragile on cluttered scenes; the 15° limit and the focal-length guess (0.6 × long side) came from a small set of photos.
+- **Focal length** (new): read from EXIF (`FocalLengthIn35mmFilm`) and turned into pixels with the 35 mm diagonal (43.27 mm); a 16:9 photo counts as a crop of a 4:3 sensor. Without it the tilt in degrees is wrong (a 15° tilt read as 13°) and the 15° limit lets through up to ~17°. Photos without the tag use the old guess, 0.6 × the long side.
+- **Stability check** (new, `STABILITY_CHECK`): the estimate is repeated on three slightly altered copies (½-pixel shift, 95% size, light blur); the correction is applied only if all of them get one within 1° (`AGREE_DEG`), otherwise "unstable: …". About 4× the time of one estimate (0.1–0.3 s each at half size).
+- Declines when: the photo is already straight, there are too few lines, the correction would be over 15°, it would crop too much, it would make the lines *less* vertical, or it is unstable.
+- **Limits:** photos with few straight lines are often left uncorrected; the 15° limit came from a small set of photos. The 1° agreement limit was set to twice the 0.5° target before measuring, not tuned.
 
 ## 4. SceneSense: inside or outside, and which room
-**Code:** `processing/scenesense.py`, network in `models/scenesense_net.py`, weights `models/checkpoints/scenesense_v1.pt`
+**Code:** `processing/scenesense.py`, network in `models/scenesense_net.py`, weights `models/checkpoints/scenesense_v3.pt` (default since 15 Dec 2026; `scenesense_v1.pt` kept as a fallback)
 
 - A **pretrained image network** (MobileNetV3-Small, trained on ImageNet) turns the photo into 576 numbers describing what's in it. This part is **frozen**, not retrained. Two small layers on top were trained to answer "outdoors?" and "kitchen / bathroom / bedroom-living / other?".
-- Trained on 2,236 labelled ADE20K photos; tested once on 335 photos kept aside (see [TESTING.md](TESTING.md)).
+- **v3** (current): the inside/outside layer was trained on 2,236 ADE20K + 4,480 Places365 photos; the room layer on 7,122 photos of **house rooms only** (ADE20K, Places365, MIT Indoor-67; offices, shops, classrooms left out). v1 used ADE20K alone.
+- Compared with v1 on photos neither trained on: inside/outside mistakes on Places365 fell from 57 to 34 (a real difference, p = 0.0002); room type about the same (182 vs 176 right of 279, 6 vs 10 wrong; p = 0.42, not a proven difference); identical answers on our 17 brackets. Details in [TESTING.md](TESTING.md).
 - Answers only when confident: "inside" or "outside" needs ≥ 80% probability; a room name needs ≥ 60%. Otherwise it says **unsure** / **other**.
 - Missing or broken weights mean "unsure", never "outside".
-- Retrain: `python -m models.train_scenesense data/ade_subset --save`.
+- **Limits:** about 1 in 4 room photos still gets "other"; the frozen network learned objects (ImageNet), not scenes. A network pretrained on scenes (Places365) is the planned next experiment.
+- Retrain: see [SETUP_AND_RUN.md](SETUP_AND_RUN.md) ("Retraining SceneSense"); always save to a new file with `--out`.
 
 ## 5. AeroSwap: sky replacement
 **Code:** `processing/aeroswap.py`, model `models/aeroswap.py`, weights `models/checkpoints/aeroswap_ade_v2.pt`
@@ -88,4 +93,5 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 - Writes `web/*_web.jpg`: at most 2048 px, JPEG quality 85.
 - Copies only an allowed list of camera tags (make, model, lens, exposure, date…) using ExifTool, never GPS unless asked.
 - Then scans the output itself for any location data (EXIF GPS, XMP, other blocks); if any is found it writes a bare JPEG with no metadata.
-- **Not yet verified end to end:** ExifTool isn't installed on the test laptop, so currently no metadata is copied at all. Two GPS tests run automatically once ExifTool is installed.
+- **Verified by tests (10 Dec 2026, ExifTool 13.66):** the two GPS tests pass: fake GPS put into a test photo is gone from the web copy while the camera details stay, and with "keep GPS" on the GPS stays (so the removal really comes from the stripping step). **Real photo (15 Dec):** a Pixel 8 DNG with 16 location tags gave a web copy with 0 (checked with ExifTool, exifread and DataShield's own scan); make, model, lens, exposure and date kept; with "keep GPS" the 16 come back.
+- Without ExifTool the export still works, but the web copy has no metadata at all (safe, but camera details are lost).
