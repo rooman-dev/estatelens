@@ -1,0 +1,484 @@
+"""The redesigned window: it builds, the switches still behave as checkboxes, and the
+bracket-list delegate reads the row text MainWindow writes. Runs without a screen."""
+
+import os
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QThreadPool, QUrl  # noqa: E402
+from PySide6.QtGui import QDropEvent, QStandardItem, QStandardItemModel  # noqa: E402
+from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton  # noqa: E402
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+from PySide6.QtGui import QImage  # noqa: E402
+
+from PySide6.QtCore import QEvent  # noqa: E402
+from PySide6.QtGui import QFontDatabase, QKeyEvent, QMouseEvent  # noqa: E402
+
+from ui.compare import CompareCanvas, line_up, qimage_to_rgb, rgb_to_qimage  # noqa: E402
+from ui.main_window import MainWindow, load_thumbnail  # noqa: E402
+from ui.style import T, apply_theme  # noqa: E402
+from ui.widgets import (  # noqa: E402
+    PIPELINE_STEPS, STEPS_ROLE, AnimatedButton, BracketDelegate, BracketPreviewCard, FolderCard, ProgressBar, SegmentBar, count_photos,
+    describe_output, new_pipeline_record, pipeline_summary, update_pipeline_record,
+)
+
+app = QApplication.instance() or QApplication([])
+
+
+def parse(text, bracket):
+    model = QStandardItemModel()
+    item = QStandardItem(text)
+    if bracket is not None:
+        item.setData(bracket, Qt.UserRole)
+    model.appendRow(item)
+    return BracketDelegate()._parse(model.index(0, 0))
+
+
+class BracketRowTests(unittest.TestCase):
+    def test_header_states(self):
+        ready = parse("Bracket 2  (1/50 ISO97, 1/33 ISO667)", 1)
+        self.assertEqual((ready["kind"], ready["title"], ready["state"]), ("header", "Bracket 2", "ready"))
+        self.assertEqual(ready["sub"], "(1/50 ISO97, 1/33 ISO667)")
+        self.assertEqual(parse("Bracket 2  (1/50 ISO97)  — working…", 1)["state"], "working")
+        done = parse("Bracket 2  (1/50 ISO97)  — ✓ out_fused.jpg · web ✓", 1)
+        self.assertEqual((done["state"], done["detail"]), ("done", "out_fused.jpg · web ✓"))
+        failed = parse("Bracket 2  (1/50 ISO97)  — ✗ failed: disk full", 1)
+        self.assertEqual((failed["state"], failed["detail"]), ("failed", "failed: disk full"))
+
+    def test_other_rows(self):
+        self.assertEqual(parse("      IMG_0001.CR3", 0), {"kind": "file", "text": "IMG_0001.CR3"})
+        self.assertEqual(parse("⚠ no RAW or TIFF files found", None)["kind"], "warning")
+        self.assertEqual(parse("Error: folder is gone", None)["kind"], "error")
+
+
+class FolderCardTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name) / "house 1"
+        self.folder.mkdir()
+        for name in ("a.DNG", "b.dng", "c.jpg", "notes.txt"):
+            (self.folder / name).write_bytes(b"")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def drop(self, card, path):
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(path))])
+        card.dropEvent(QDropEvent(QPointF(5, 5), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier))
+
+    def test_counts_only_photo_files(self):
+        self.assertEqual(count_photos(self.folder, {".dng"}, {".tif"}, {".jpg"}), ("2 RAW · 1 JPEG files", True))
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        self.assertFalse(count_photos(empty, {".dng"}, {".tif"}, {".jpg"})[1])
+        self.assertEqual(describe_output(self.folder / "missing")[0], "Created when you press Process")
+        self.assertEqual(describe_output(self.folder)[0], "1 JPEG already here")
+
+    def test_card_is_the_path_label_and_a_drop_target(self):
+        card = FolderCard("Input folder", "folder", "Choose a shoot folder", "Drop it here")
+        self.assertEqual(card.text(), "")
+        card.setText(str(self.folder))
+        self.assertEqual(card.text(), str(self.folder))
+        dropped = []
+        card.folderDropped.connect(dropped.append)
+        self.drop(card, self.folder)                 # a folder: used as it is
+        self.drop(card, self.folder / "a.DNG")       # a file: its folder is used
+        self.assertEqual(dropped, [str(self.folder), str(self.folder)])
+
+    def test_open_button_is_not_a_click_on_the_card(self):
+        card = FolderCard("Input folder", "folder", "Choose a shoot folder", "Drop it here")
+        card.resize(300, card.HEIGHT)
+        card.setText(str(self.folder))
+        self.assertTrue(card.hitButton(QPoint(40, 40)))
+        self.assertFalse(card.hitButton(card._open_rect().center().toPoint()))
+
+
+class PipelineRecordTests(unittest.TestCase):
+    def test_record_follows_reports_and_row_summary(self):
+        record = new_pipeline_record(10.0)
+        self.assertEqual(set(record["steps"]), {sid for sid, _m, _n in PIPELINE_STEPS})
+        update_pipeline_record(record, "memory", "running", "", 10.0)
+        update_pipeline_record(record, "memory", "done", "half size", 10.5)
+        update_pipeline_record(record, "read", "running", "frame 2 of 3", 11.0)
+        self.assertAlmostEqual(record["steps"]["memory"]["secs"], 0.5)
+        statuses, text = pipeline_summary(record)
+        self.assertEqual(statuses[:3], ("done", "running", "pending"))
+        self.assertEqual(text, "Step 2 of 10 · ChromaRaw: Read RAW frames (frame 2 of 3)")
+        update_pipeline_record(record, "unknown-step", "done", "", 12.0)   # ignored, no error
+
+    def test_window_shows_a_live_run(self):
+        """Feed the window the same signals a FuseWorker sends; the row and the Pipeline tab follow."""
+        window = MainWindow()
+        try:
+            window.brackets = [[{}], [{}]]
+            window.bracket_items = [window.add_item("Bracket 1  (1/50)", index=0),
+                                    window.add_item("Bracket 2  (1/50)", index=1)]
+            window.on_pipeline_run_queued([0, 1])
+            self.assertEqual(window.right_stack.currentIndex(), 1)       # switched to Pipeline
+            window.on_pipeline_started(0)
+            window.on_step_changed(0, "straighten", "done", "perspective 2.5 deg")
+            window.on_step_changed(0, "sky", "running", "looking for real sky")
+            statuses, text = window.bracket_items[0].data(STEPS_ROLE)
+            self.assertEqual(window._pipeline[0]["steps"]["straighten"]["note"], "straightened 2.5°")
+            self.assertTrue(text.startswith("Step 8 of 10 · AeroSwap"))
+            self.assertIsNone(window.bracket_items[1].data(STEPS_ROLE)[1] or None)   # queued: no step yet
+            window.on_pipeline_bracket_done(0, True, "", None, None)
+            window.on_pipeline_run_finished()                             # bracket 2 never started
+            self.assertNotIn(1, window._pipeline)
+            self.assertIsNone(window.bracket_items[1].data(STEPS_ROLE))
+        finally:
+            window.close()
+
+
+class WindowTests(unittest.TestCase):
+    def test_window_builds_with_theme(self):
+        apply_theme(app)
+        window = MainWindow()
+        try:
+            # The options are still checkboxes to the rest of the code.
+            for toggle in (window.half_size, window.align, window.straighten,
+                           window.replace_skies, window.web_export, window.tone_sync):
+                self.assertIsInstance(toggle, QCheckBox)
+            self.assertTrue(window.half_size.isChecked())
+            self.assertFalse(window.tone_sync.isChecked())
+            window.tone_sync.setChecked(True)
+            self.assertTrue(window.tone_sync.isChecked())
+            self.assertFalse(window.process_button.isEnabled())   # nothing to process yet
+        finally:
+            window.close()
+
+    def test_progress_label_only_after_a_range_is_set(self):
+        bar = ProgressBar()
+        bar.setFormat("%v / %m brackets")
+        self.assertEqual(bar.label_text(), "")
+        bar.setMaximum(5)
+        bar.setValue(2)
+        self.assertEqual(bar.label_text(), "2 / 5 brackets")
+
+
+def contrast(a, b):
+    """WCAG 2 contrast ratio of two hex colours."""
+    def lum(h):
+        c = [int(h.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+        c = [x / 12.92 if x <= 0.03928 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    hi, lo = sorted((lum(a), lum(b)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+class ThemeTests(unittest.TestCase):
+    def test_text_colours_meet_wcag_aa(self):
+        # Every text colour on every ground it is drawn on reaches 4.5:1. TEXT_OFF is only
+        # used for disabled controls, which WCAG leaves out.
+        pairs = [(T.TEXT, T.PANEL), (T.TEXT_2, T.PANEL), (T.TEXT_3, T.PANEL), (T.TEXT_3, T.APP),
+                 (T.TEXT_3, T.RAISED), (T.TEXT_2, T.HOVER), (T.TEXT_2, T.ACCENT_SOFT),
+                 (T.ACCENT_TEXT, T.PANEL), (T.ACCENT_TEXT, T.ACCENT_SOFT),
+                 (T.ACCENT_INK, T.ACCENT), (T.ACCENT_INK, T.ACCENT_PRESSED), ("#FFFFFF", T.DANGER_SOLID),
+                 (T.SUCCESS, T.SUCCESS_SOFT), (T.WARNING, T.WARNING_SOFT), (T.DANGER, T.DANGER_SOFT)]
+        for fg, bg in pairs:
+            with self.subTest(fg=fg, bg=bg):
+                self.assertGreaterEqual(contrast(fg, bg), 4.5)
+
+
+class MotionWidgetTests(unittest.TestCase):
+    def test_animated_button_is_still_a_push_button(self):
+        button = AnimatedButton("Process", variant="primary")
+        clicks = []
+        button.clicked.connect(lambda: clicks.append(1))
+        self.assertIsInstance(button, QPushButton)
+        button.click()
+        self.assertEqual(clicks, [1])
+        # Room for the whole label, so it is never cut to "Proc…".
+        self.assertGreaterEqual(button.sizeHint().width(),
+                                button.fontMetrics().horizontalAdvance("Process") + 2 * button.PAD["primary"])
+        button.setProperty("danger", True)
+        self.assertTrue(button.property("danger"))
+        button.setEnabled(False)
+        self.assertFalse(button.isEnabled())
+
+    def test_segment_bar_pill_follows_the_checked_button(self):
+        bar = SegmentBar()
+        first, second = QPushButton("Settings"), QPushButton("Pipeline")
+        for b in (first, second):
+            b.setCheckable(True)
+            bar.add_button(b)
+        first.setChecked(True)
+        self.assertEqual(bar._pos.value, 0.0)
+        second.setChecked(True)               # hidden widget: jumps straight there
+        self.assertEqual(bar._pos.value, 1.0)
+
+    def test_progress_bar_value_is_unchanged_by_the_animation(self):
+        bar = ProgressBar()
+        bar.setMaximum(4)
+        bar.setValue(3)
+        self.assertEqual(bar.value(), 3)
+        bar.setValue(0)                       # a new run starts from empty at once
+        self.assertEqual(bar._shown.value, 0.0)
+
+    def test_run_toast_says_how_the_run_went(self):
+        window = MainWindow()
+        try:
+            window._run_started = None
+            window.show_run_toast(5, 0, False)
+            self.assertEqual(window.toast._text, "5 brackets processed")
+            window.show_run_toast(1, 1, False)
+            self.assertEqual((window.toast._text, window.toast._kind), ("1 bracket processed, 1 failed", "warning"))
+            window.show_run_toast(2, 0, True)
+            self.assertEqual(window.toast._kind, "warning")
+        finally:
+            window.close()
+
+
+class NowProcessingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_thumbnail_is_small_and_keeps_orientation(self):
+        portrait = self.dir / "frame.jpg"
+        cv2.imwrite(str(portrait), np.full((2000, 1200, 3), 128, np.uint8))
+        image = load_thumbnail(portrait)
+        self.assertIsInstance(image, QImage)
+        self.assertLessEqual(max(image.width(), image.height()), 720)
+        self.assertGreater(image.height(), image.width())
+
+    def test_card_states(self):
+        card = BracketPreviewCard()
+        self.assertFalse(card.isVisibleTo(None) and card.isVisible())
+        card.set_bracket("Bracket 1 of 3", "a.dng", None, "loading", live=True)
+        self.assertEqual(card.state(), "loading")
+        card.set_bracket("Bracket 1 of 3", "a.dng", QImage(40, 30, QImage.Format_RGB888), "ready", live=True)
+        self.assertEqual(card.state(), "ready")
+        card.clear()
+        self.assertEqual(card.state(), "empty")
+
+    def test_window_shows_the_bracket_being_processed(self):
+        frames = []
+        for n in range(3):
+            path = self.dir / f"f{n}.jpg"
+            cv2.imwrite(str(path), np.full((60, 80, 3), 40 * (n + 1), np.uint8))
+            frames.append({"path": path})
+        window = MainWindow()
+        try:
+            window.brackets = [frames]
+            window.bracket_items = []
+            window.on_pipeline_run_queued([0])
+            window.on_pipeline_started(0)
+            card = window.bracket_card
+            self.assertIn(card.state(), ("loading", "ready"))   # loads off the GUI thread
+            self.assertTrue(card._live)
+            self.assertEqual(card._file, "f1.jpg")              # the middle frame, as the worker uses
+            for _ in range(200):                                 # let the pool thread deliver the picture
+                app.processEvents()
+                if card.state() == "ready":
+                    break
+                QThreadPool.globalInstance().waitForDone(20)
+            self.assertEqual(card.state(), "ready")
+            window.on_pipeline_reset()                           # a new folder: the card goes away
+            self.assertEqual(card.state(), "empty")
+        finally:
+            window.close()
+
+    def test_process_button_arrow_only_when_idle(self):
+        window = MainWindow()
+        try:
+            self.assertEqual(window.process_button._trailing, "arrow")
+            window.set_busy(True, processing=True)
+            self.assertIsNone(window.process_button._trailing)
+            self.assertEqual(window.process_button.text(), "Cancel")
+            window.set_busy(False)
+            self.assertEqual(window.process_button._trailing, "arrow")
+        finally:
+            window.close()
+
+
+def move_mouse(widget, x, y):
+    """A plain hover move, no button held (QTest.mouseMove only moves the cursor)."""
+    event = QMouseEvent(QEvent.MouseMove, QPointF(x, y), widget.mapToGlobal(QPointF(x, y)),
+                        Qt.NoButton, Qt.NoButton, Qt.NoModifier)
+    QApplication.sendEvent(widget, event)
+
+
+class CompareTests(unittest.TestCase):
+    def canvas(self):
+        canvas = CompareCanvas()
+        canvas.resize(600, 400)
+        before = QImage(300, 200, QImage.Format_RGB888)
+        before.fill(Qt.black)
+        after = QImage(300, 200, QImage.Format_RGB888)
+        after.fill(Qt.white)
+        canvas.set_images(before, after)
+        return canvas
+
+    def test_divider_follows_the_mouse_without_a_click(self):
+        canvas = self.canvas()
+        frame = canvas.frame()
+        self.assertAlmostEqual(canvas.split(), 0.5)
+        move_mouse(canvas, frame.left() + frame.width() * 0.25, frame.center().y())
+        self.assertAlmostEqual(canvas.split(), 0.25, places=2)
+        move_mouse(canvas, frame.right() + 50, frame.center().y())   # past the edge: clamps
+        self.assertEqual(canvas.split(), 1.0)
+
+    def test_before_is_left_of_the_divider_after_is_right(self):
+        canvas = self.canvas()
+        canvas.set_split(0.5)
+        picture = canvas.grab().toImage()
+        frame = canvas.frame()
+        ratio = picture.devicePixelRatio()
+        y = int(frame.center().y() * ratio) + int(40 * ratio)          # below the handle
+        left = picture.pixelColor(int((frame.left() + frame.width() * 0.25) * ratio), y)
+        right = picture.pixelColor(int((frame.left() + frame.width() * 0.75) * ratio), y)
+        self.assertLess(left.lightness(), 30)                          # before (black)
+        self.assertGreater(right.lightness(), 225)                     # after (white)
+
+    def test_arrow_keys_move_the_divider(self):
+        canvas = self.canvas()
+
+        def settle():                                   # the divider glides there in about 280 ms
+            deadline = time.monotonic() + 2
+            while canvas._split.running() and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+
+        QApplication.sendEvent(canvas, QKeyEvent(QEvent.KeyPress, Qt.Key_End, Qt.NoModifier))
+        settle()
+        self.assertEqual(canvas.split(), 1.0)
+        QApplication.sendEvent(canvas, QKeyEvent(QEvent.KeyPress, Qt.Key_Home, Qt.NoModifier))
+        settle()
+        self.assertEqual(canvas.split(), 0.0)
+
+    def test_compare_button_only_on_finished_rows(self):
+        model = QStandardItemModel()
+        for text in ("Bracket 1  (1/50 ISO97)  — ✓ out_fused.jpg", "Bracket 2  (1/50 ISO97)"):
+            item = QStandardItem(text)
+            item.setData(len(model.findItems("*", Qt.MatchWildcard)), Qt.UserRole)
+            model.appendRow(item)
+        delegate = BracketDelegate()
+        from PySide6.QtCore import QRect
+        done = delegate.compare_rect_for(QRect(0, 0, 300, 90), model.index(0, 0))
+        ready = delegate.compare_rect_for(QRect(0, 0, 300, 70), model.index(1, 0))
+        self.assertFalse(done.isNull())
+        self.assertTrue(ready.isNull())
+
+    def test_window_opens_and_closes_the_popup(self):
+        window = MainWindow()
+        try:
+            window.open_compare(0)                 # nothing processed yet
+            self.assertIsNone(window._compare)
+            image = QImage(80, 60, QImage.Format_RGB888)
+            image.fill(Qt.gray)
+            window.results[0] = (Path("a.dng"), Path("a_fused.jpg"))
+            window._preview_cache[0] = (image, image, ((80, 60), (80, 60)))
+            window.open_compare(0)
+            dialog = window._compare
+            self.assertIsNotNone(dialog)
+            self.assertFalse(dialog.canvas.has_images())   # "Lining up the two photos…" first
+            for _ in range(200):
+                QThreadPool.globalInstance().waitForDone(10)
+                app.processEvents()
+                if dialog.canvas.has_images():
+                    break
+            self.assertTrue(dialog.canvas.has_images())    # a flat grey photo can't be lined up:
+            self.assertFalse(dialog.lined_up())            # both shown whole instead
+            self.assertIn("Couldn't line", dialog.hint_label.text())
+            self.assertTrue(dialog.isModal())
+            QApplication.sendEvent(dialog, QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
+            deadline = time.monotonic() + 3            # the popup fades out in about 280 ms
+            while window._compare is not None and time.monotonic() < deadline:
+                app.processEvents()
+                time.sleep(0.01)
+            self.assertIsNone(window._compare)
+        finally:
+            window.close()
+
+
+def textured_scene(w=640, h=480, seed=3):
+    """A made-up 'room': random boxes, circles and lines, enough corners for SIFT."""
+    rng = np.random.default_rng(seed)
+    img = np.full((h, w, 3), 90, np.uint8)
+    for _ in range(120):
+        colour = [int(c) for c in rng.integers(0, 255, 3)]
+        x, y = int(rng.integers(0, w)), int(rng.integers(0, h))
+        kind = rng.integers(0, 3)
+        if kind == 0:
+            cv2.rectangle(img, (x, y), (x + int(rng.integers(10, 80)), y + int(rng.integers(10, 80))), colour, -1)
+        elif kind == 1:
+            cv2.circle(img, (x, y), int(rng.integers(5, 40)), colour, -1)
+        else:
+            cv2.line(img, (x, y), (int(rng.integers(0, w)), int(rng.integers(0, h))), colour, 3)
+    return img
+
+
+class LineUpTests(unittest.TestCase):
+    def test_recovers_a_rotated_cropped_brighter_result(self):
+        before = textured_scene()
+        h, w = before.shape[:2]
+        # The 'result': rotated 2 degrees, zoomed in 8% (a straighten-and-crop), and brighter.
+        warp = cv2.getRotationMatrix2D((w / 2, h / 2), 2.0, 1.08)
+        after = cv2.warpAffine(before, warp, (w, h))
+        after = np.clip(after.astype(np.int16) + 40, 0, 255).astype(np.uint8)
+        lined, agree = line_up(rgb_to_qimage(before), rgb_to_qimage(after))
+        self.assertIsNotNone(lined)
+        self.assertGreater(agree, 50)
+        self.assertEqual((lined.width(), lined.height()), (w, h))
+        got = qimage_to_rgb(lined).astype(np.int16) + 40
+        inner = (slice(40, h - 40), slice(40, w - 40))
+        # Unaligned, the two differ a lot; lined up, almost every pixel matches.
+        unaligned = np.abs(before.astype(np.int16) + 40 - after)[inner].mean()
+        aligned = np.abs(np.clip(got, 0, 255) - after)[inner].mean()
+        self.assertGreater(unaligned, 30)
+        self.assertLess(aligned, 6)
+
+    def test_gives_up_on_a_photo_with_nothing_to_match(self):
+        flat = np.full((300, 400, 3), 128, np.uint8)
+        lined, _ = line_up(rgb_to_qimage(flat), rgb_to_qimage(flat))
+        self.assertIsNone(lined)
+
+    def test_gives_up_on_two_different_scenes(self):
+        lined, _ = line_up(rgb_to_qimage(textured_scene(seed=1)), rgb_to_qimage(textured_scene(seed=2)))
+        self.assertIsNone(lined)
+
+    def test_canvas_never_zooms_the_before_photo(self):
+        canvas = CompareCanvas()
+        canvas.resize(600, 400)
+        before = QImage(200, 200, QImage.Format_RGB888)          # square, unlike the 3:2 result
+        before.fill(Qt.black)
+        after = QImage(300, 200, QImage.Format_RGB888)
+        after.fill(Qt.white)
+        canvas.set_images(before, after)
+        canvas.set_split(1.0)                                    # all before
+        picture = canvas.grab().toImage()
+        frame = canvas.frame()
+        ratio = picture.devicePixelRatio()
+        y = int(frame.center().y() * ratio) + int(40 * ratio)
+        # Whole and centred: the square leaves bands at the sides instead of being blown up.
+        edge = picture.pixelColor(int((frame.left() + 6) * ratio), y)
+        middle = picture.pixelColor(int((frame.center().x() - 60) * ratio), y)
+        self.assertLess(middle.lightness(), 30)
+        self.assertNotEqual(edge.name(), middle.name())
+
+
+class FontTests(unittest.TestCase):
+    def test_reference_fonts_ship_and_load(self):
+        fonts = Path(__file__).resolve().parents[1] / "ui" / "assets" / "fonts"
+        self.assertTrue((fonts / "PlusJakartaSans[wght].ttf").is_file())
+        self.assertTrue((fonts / "ArchivoNarrow[wght].ttf").is_file())
+        self.assertTrue((fonts / "OFL-PlusJakartaSans.txt").is_file())        # the licence travels with them
+        apply_theme(app)
+        families = QFontDatabase.families()
+        self.assertIn("Plus Jakarta Sans", families)
+        self.assertIn("Archivo Narrow", families)
+
+
+if __name__ == "__main__":
+    unittest.main()
