@@ -44,8 +44,10 @@ real Pixel 8 photo (15 Dec).
 | TrueVertical tilt on a simulated 15° tilt (24 mm lens) | read as 13.05° | **15.00°** (EXIF focal length) |
 | TrueVertical decision flips under 4 tiny changes, 17 merges × 4 | 8 of 68 | **3 of 68**; photos corrected 9 → 6 (colour-order test: 2 → 3 flips, see TESTING) |
 | Older 16 brackets (3 cameras), first run of the new code | | De-ghosting: no frame skipped, wind-blown leaves fixed. TrueVertical corrections 12 → 5 (estimate only); in the app the check costs 4, of which one (10.3°) looked wrong anyway. Olympus files have no 35 mm focal tag → old guess |
+| AeroSwap on 13 public house exteriors (masks drafted by rules, checked by AI; hard cases left out) | not measured | v2 sky IoU **0.74** (v1 0.30, brightness rule 0.28); app replaced 5 of 7 real skies, **0 of 6** sky-less photos |
+| ToneSync on house 1 interiors (9 photos), yardsticks it doesn't use | not measured | first version (over-cap photos skipped): 5 of 9 corrected, ΔE00 between photos −13%, brightness spread −7%. **Capped move (16 Dec): 9 of 9, ΔE00 −75%, brightness spread −79%**, colour cast −47%; contrast and clipping unchanged |
 | DataShield on a real Pixel 8 photo with GPS (16 location tags) | not checked | **0 location tags** in the web copy (ExifTool, exifread and DataShield's own scan agree); camera details kept; 16 back with "keep GPS" |
-| Automated tests | 134 | **234: all pass, none skipped** (1 deliberate expected failure; run 15 Dec with ExifTool 13.66) |
+| Automated tests | 134 | **235: all pass, none skipped** (1 deliberate expected failure; run 16 Dec with ExifTool 13.66) |
 
 Details and how each number was checked: [TESTING.md](TESTING.md).
 
@@ -56,7 +58,7 @@ Details and how each number was checked: [TESTING.md](TESTING.md).
 - **EchoLearn** works in tests but has never been used by a real user over time.
 - **Dark rooms** stay dark: a brightening step exists but is switched off until tested on more photos.
 - **De-ghosting is new and lightly tested:** checked on one synthetic scene and our 17 brackets (no ground truth for those, judged by eye). Replaced areas are a little noisier (they come from one exposure), parts of a moving TV picture that by chance matched aren't caught, and near objects that shift against far ones (parallax) are only partly fixed.
-- **Skies behind trees or in haze** are often left unreplaced (safe, but missed).
+- **Skies behind trees, in haze, or in small patches between buildings** are often left unreplaced (safe, but missed): 2 of 7 skies on the public exterior test, which left the hardest cases out.
 - **SceneSense room type:** about 1 in 4 room photos gets "other" (no answer). More data (v3) didn't change that; the frozen network learned objects (ImageNet), not scenes.
 - **Public datasets overlap:** 109 test photos turned up as copies of training photos across ADE20K, Places365 and Indoor-67. They are left out of all SceneSense scores, but any number from before 15 Dec that mixed these sets would have been too kind.
 - **Licence:** SceneSense (ADE20K, Places365, MIT Indoor-67) and AeroSwap v2 (ADE20K) were trained on data that allows research use only. Fine for the FYP; a commercial product would need other training data.
@@ -67,7 +69,7 @@ Details and how each number was checked: [TESTING.md](TESTING.md).
 - SceneSense section: it now uses a network; the old rule-based results no longer apply.
 - AeroSwap: the "sky brighter than the scene (1.1×)" rule was removed; skies now depend on SceneSense. It has now been tested on real exteriors (3 skies replaced on the Pixel 8 set).
 - LumaMerge: alignment is new and lives in `processing/lumamerge.py`.
-- Test counts: 234, not 134.
+- Test counts: 235, not 134.
 - LumaMerge now de-ghosts; TrueVertical uses EXIF focal length and a stability check.
 - SceneSense held-out score: v1's 331 right included one photo that was also in training (fair: 330); the app now uses v3 (see Results).
 
@@ -80,8 +82,8 @@ Details and how each number was checked: [TESTING.md](TESTING.md).
 | Run the desktop app by hand on the Pixel 8 shoots with every option on | Arham |
 | Shoot 2–3 new houses following [SHOOTING_GUIDE.md](SHOOTING_GUIDE.md); keep one as a locked final test | Arham |
 | Move RAW loading and fusion out of `core/prototype.py` into `processing/chromaraw.py` and `processing/lumamerge.py` | Hadeed |
-| Resume inside the desktop app | Rooman |
-| Paint sky masks for the 30 exteriors in `data\exteriors\photos` (GIMP), then score AeroSwap v2 on them; decide on the AeroSwap v3 Colab run from where it fails | Arham |
+| Resume inside the desktop app. Agreed design (16 Dec): offer "N of M done, continue or start again?" only when the last run on that folder never finished (app closed mid-run, power off, crash); after a normal finish or **Cancel**, start fresh; warn if settings changed; always redo the interrupted bracket; reuse IronCore's queue in data/estatelens.db | Rooman (with Arham) |
+| AeroSwap: glance-approve the 13 masks in `data\exteriors\APPROVE_ME.jpg`; judge on the new house exteriors before any v3 Colab run | Arham |
 | SceneSense experiment: network pretrained on scenes (Places365 ResNet-18), with an ImageNet ResNet-18 as control; judge on the new houses | Arham |
 | Update the test report with the new numbers after the new houses | Arham |
 | Usability test (5 people, SUS questionnaire) | Arham |

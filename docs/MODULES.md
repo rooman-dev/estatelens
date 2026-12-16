@@ -69,8 +69,10 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 
 - Optional ("Match tone", off by default). Measures the brightness and colour of every photo in the shoot and moves each one 70% of the way toward the group's average.
 - Interiors and exteriors are matched separately; photos SceneSense is unsure about are left out of matching.
-- Needs at least 3 photos in a group; skips any photo that would need a change larger than 12 lightness units.
+- Needs at least 3 photos in a group (with 2 there is no majority to tell which photo is off; tried and dropped on 16 Dec).
+- No photo is changed by more than 12 lightness units or 8 colour units. A photo further from the group is moved that safe maximum toward it, and its row says "tone matched partly (capped)". Until 16 Dec such photos were skipped.
 - Keeps the version before as `*_untoned.jpg`; running it twice gives the same result.
+- **Measured (16 Dec, house 1 interiors, 9 photos):** with the capped move, all 9 corrected; the colour difference between photos (CIEDE2000) drops 75% and the brightness spread 79%, with contrast and clipping unchanged. (When over-cap photos were skipped: 5 of 9 corrected, −13% and about −7%.) Groups of fewer than 3, common for exteriors on small shoots, are not matched.
 
 ## 7. EchoLearn: learning the user's slider preferences
 **Code:** `core/echolearn.py`

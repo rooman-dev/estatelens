@@ -15,9 +15,12 @@ Method, per group:
                   saturated objects (a red sofa) fall outside it.
   2. Target = per-channel median of the group's stats. A median, so one very dark
      or very bright room can't drag the rest.
-  3. Needed correction: dL = target_L - L, dab = |target_ab - ab|. An image that
-     needs more than MAX_DL or MAX_DAB is skipped and reported, not corrected.
-  4. Everything else moves `strength` of the way to the target:
+  3. Needed correction: dL = target_L - L, dab = |target_ab - ab|.
+  4. Each image moves `strength` of the way to the target, but the APPLIED change
+     is capped at MAX_DL (brightness) and MAX_DAB (colour shift length). An image
+     further away is moved the capped amount and the cap is noted in its reason.
+     (Until 16 Dec such images were skipped, which left the most different photos
+     unmatched.) The correction itself:
      L:   power curve L' = 100 (L/100)^g, chosen so the median lands on the new
           value. Black stays 0 and white stays 100, so nothing clips.
      a/b: constant shift, tapered to zero in the top and bottom SHIFT_TAPER_L of L
@@ -25,8 +28,10 @@ Method, per group:
 
 Groups: pass groups={name: label} to sync interiors and exteriors (or floors,
 times of day) against separate targets. The caller decides; nothing is inferred
-from content. Default: one group. A group smaller than MIN_GROUP_SIZE has no
-meaningful median, so its images are skipped and reported.
+from content. Default: one group. A group smaller than MIN_GROUP_SIZE (3) is skipped
+and reported. Groups of 2 were tried on 16 Dec: with no majority, both photos are
+pulled toward their average even when one is simply a different view (house 1's
+garden and sky-over-rooftops pair moved apart by whole-image brightness).
 
 Every threshold below is an untuned first guess.
 
@@ -64,7 +69,7 @@ NEUTRAL_RADIUS = 12.0             # a/b distance from the cluster centre that st
 NEUTRAL_ITERATIONS = 3
 MIN_NEUTRAL_FRACTION = 0.05       # of valid pixels; below this no cast is measured (colour left alone)
 
-MIN_GROUP_SIZE = 3
+MIN_GROUP_SIZE = 3                # with 2 the median is just their average: no majority to tell which is off
 DEFAULT_STRENGTH = 0.7            # fraction of the gap to the target that is closed
 MAX_DL = 12.0                     # L units (0-100)
 MAX_DAB = 8.0                     # a/b distance
@@ -277,19 +282,24 @@ def _correct_one(name, group, image, s, target, strength, max_dL, max_dab, resul
     if colour_measured:
         report.needed_dab = math.hypot(target["a"] - s.a, target["b"] - s.b)
 
-    over = []
-    if abs(report.needed_dL) > max_dL:
-        over.append(f"dL={report.needed_dL:+.1f} (cap {max_dL:g})")
-    if colour_measured and report.needed_dab > max_dab:
-        over.append(f"dab={report.needed_dab:.1f} (cap {max_dab:g})")
-    if over:
-        report.reason = "needs " + ", ".join(over)
-        return report
-
+    # Move `strength` of the way, but never more than the cap. A photo far from the group is
+    # moved the safe maximum toward it rather than left out: the cap limits the risk, and
+    # skipping left exactly the most different photos unmatched (house 1, 16 Dec).
+    notes = []
     wanted_dL = strength * report.needed_dL
+    if abs(wanted_dL) > max_dL:
+        wanted_dL = math.copysign(max_dL, wanted_dL)
+        notes.append(f"capped: needed dL={report.needed_dL:+.1f}, moved {wanted_dL:+g}")
     if colour_measured:
-        report.applied_da = strength * (target["a"] - s.a)
-        report.applied_db = strength * (target["b"] - s.b)
+        da = strength * (target["a"] - s.a)
+        db = strength * (target["b"] - s.b)
+        shift = math.hypot(da, db)
+        if shift > max_dab:
+            da, db = da * max_dab / shift, db * max_dab / shift
+            notes.append(f"capped: needed dab={report.needed_dab:.1f}, moved {max_dab:g}")
+        report.applied_da, report.applied_db = da, db
+    else:
+        notes.append("no neutral pixels found; brightness only")
     curve_L = _curve_target(image, s.L, s.L + wanted_dL, report.applied_da, report.applied_db)
     corrected = apply_correction(image, s.L, curve_L, report.applied_da, report.applied_db)
     result.corrected[name] = corrected
@@ -297,8 +307,7 @@ def _correct_one(name, group, image, s, target, strength, max_dL, max_dab, resul
     achieved = measure(corrected).L
     report.applied_dL = wanted_dL if achieved is None else achieved - s.L
     report.status = "corrected"
-    if not colour_measured:
-        report.reason = "no neutral pixels found; brightness only"
+    report.reason = "; ".join(notes) or None
     return report
 
 
@@ -469,13 +478,13 @@ def _replace_output(out_path, corrected_bgr, quality):
 def short_note(status, reason, applied_dL):
     """A few words for a list row."""
     if status == "corrected":
+        if reason and "capped" in reason:
+            return f"tone matched partly ({applied_dL:+.1f} L, capped)"
         return f"tone matched ({applied_dL:+.1f} L)"
     if reason and "unsure" in reason:
         return "tone kept (scene unsure)"
-    if reason and "needs" in reason and "group" not in reason:
-        return "tone kept (too different)"
     if reason and "group" in reason:
-        return "tone kept (fewer than 3 photos)"
+        return f"tone kept (fewer than {MIN_GROUP_SIZE} photos)"
     return "tone kept"
 
 

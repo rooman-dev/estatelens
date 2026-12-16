@@ -51,15 +51,36 @@ class SyncTests(unittest.TestCase):
             self.assertAlmostEqual(change, 0.0, delta=0.05)
 
     def test_small_group_is_skipped_with_reason(self):
+        """A pair has no majority to say which photo is off, so it is left alone."""
         result = T.sync_gallery({"a": room(0.6), "b": room(0.8)}, db_path=None)
         self.assertEqual({r.status for r in result.reports}, {"skipped"})
         self.assertIn("needs 3", result.reports[0].reason)
+        self.assertEqual(result.corrected, {})
 
-    def test_image_needing_more_than_the_cap_is_skipped(self):
+    def test_image_needing_more_than_the_cap_moves_exactly_the_cap(self):
         result = T.sync_gallery({"a": room(0.5), "b": room(0.55), "c": room(1.6)}, db_path=None)
-        outlier = next(r for r in result.reports if r.name == "c")
-        self.assertEqual(outlier.status, "skipped")
-        self.assertIn("needs dL=", outlier.reason)
+        change, outlier = achieved(result, "c")
+        self.assertGreater(abs(T.DEFAULT_STRENGTH * outlier.needed_dL), T.MAX_DL)   # really over the cap
+        self.assertEqual(outlier.status, "corrected")
+        self.assertIn("capped", outlier.reason)
+        self.assertAlmostEqual(change, -T.MAX_DL, delta=0.3)
+        self.assertIn("capped", T.short_note(outlier.status, outlier.reason, outlier.applied_dL))
+
+    def test_applied_change_never_exceeds_the_caps(self):
+        rng = np.random.default_rng(7)
+        for trial in range(5):
+            levels = rng.uniform(0.3, 1.8, size=4)
+            casts = rng.uniform(-0.25, 0.25, size=(4, 3))
+            images = {}
+            for k, (level, cast) in enumerate(zip(levels, casts)):
+                img = room(level, seed=k).astype(np.float32) / 255
+                images[str(k)] = np.clip(img * (1 + cast), 0, 1)
+            result = T.sync_gallery(images, db_path=None)
+            for r in result.reports:
+                with self.subTest(trial=trial, image=r.name):
+                    self.assertEqual(r.status, "corrected")
+                    self.assertLessEqual(abs(r.applied_dL), T.MAX_DL + 0.3)
+                    self.assertLessEqual(np.hypot(r.applied_da, r.applied_db), T.MAX_DAB + 1e-9)
 
     def test_groups_get_separate_targets(self):
         images = {"i1": room(0.5), "i2": room(0.52), "i3": room(0.55),
@@ -134,7 +155,8 @@ class ToneStepTests(unittest.TestCase):
 
     def test_row_notes(self):
         self.assertEqual(T.short_note("corrected", None, -2.34), "tone matched (-2.3 L)")
-        self.assertEqual(T.short_note("skipped", "needs dL=-13.7 (cap 12)", 0.0), "tone kept (too different)")
+        self.assertEqual(T.short_note("corrected", "capped: needed dL=-23.0, moved -12", -12.0),
+                         "tone matched partly (-12.0 L, capped)")
         self.assertEqual(T.short_note("skipped", "group 'exterior' has 2 images, needs 3", 0.0),
                          "tone kept (fewer than 3 photos)")
 

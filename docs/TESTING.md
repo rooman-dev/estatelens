@@ -11,7 +11,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 
 ## 1. Automated tests
 
-`python -m unittest discover -s tests`: **234 tests, all pass, none skipped** (15 December 2026, with ExifTool 13.66 installed; about 4½ minutes).
+`python -m unittest discover -s tests`: **235 tests, all pass, none skipped** (16 December 2026, with ExifTool 13.66 installed; about 6 minutes).
 
 - The 2 GPS removal tests need ExifTool; without it they are skipped.
 - 1 expected failure, deliberate: fusing in tiles is not byte-identical to fusing the whole image (tiling is off by default).
@@ -24,7 +24,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 | TrueVertical | A known tilt is recovered within 0.1°; too-large or harmful corrections declined; with the true focal length a tilt made with a 0.693 lens reads true and the 0.6 guess under-reads it; EXIF focal length to pixels (a 36 mm lens on full frame = image width; a 16:9 crop gives the same as the 4:3 frame; missing/0/absurd tags ignored); stability check: clear lines still corrected, disagreeing or lost re-estimates declined as "unstable" |
 | SceneSense | Decision rules on chosen probabilities; broken weights mean "unsure"; ADE20K held-out accuracy (when the photos are present); the default is v3 and v1 still loads; every indoor name from Places365 and Indoor-67 is taught as indoor (a missing one would silently count as outdoor); offices and classrooms stay out of the room layer; retraining only the room layer leaves the inside/outside layer bit-identical |
 | AeroSwap | No sky change unless SceneSense is confident it's outside; night skies left alone; training options: haze and sky swap never change the mask, sky swap leaves non-sky pixels untouched, mistakes near the sky edge cost more with edge weighting and the loss is unchanged with it off, one training step runs with every option; scoring: a perfect prediction scores Boundary IoU 1.0 when photos share a camera number (the old code gave 0.61) |
-| ToneSync | Correction lands where aimed and is logged truthfully; re-running gives the same result |
+| ToneSync | Correction lands where aimed and is logged truthfully; re-running gives the same result; a photo over the cap moves exactly the cap (12 L); across random galleries the applied change never exceeds either cap (both caps reached in the test); groups of 2 are left alone |
 | EchoLearn | Defaults match hand calculations |
 | IronCore | Queue, resume, same output as the app |
 | DataShield | Size, quality, allowed tags only, location-data scan |
@@ -118,6 +118,36 @@ works; they don't prove the same accuracy on house photos.
 [test_report_2026-11-28.md](test_report_2026-11-28.md).
 
 Synthetic alignment test: 79 of 80 generated brackets realigned within 3 px.
+
+### AeroSwap on public house exteriors (15 Dec)
+
+30 random Places365 exteriors (13 house-related categories, seed 2026; AeroSwap never trained on Places365). 2 were 3D renderings and were dropped. Draft masks came from simple rules (`eval/draft_sky_masks.py`: smooth, bright, bluish or pale, touching the top edge; no trained network). **Every draft was then checked by an AI assistant (Claude), not painted by a person**, and Arham was asked to approve the result sheet. 13 masks were kept (7 with sky, 6 without); 15 photos where the sky could not be marked reliably (pale sky through bare branches, tiny patches, a night shot) were set aside, **so the hardest cases are missing and the numbers below are on the kind side.**
+
+| | Sky IoU | Boundary IoU | mIoU |
+|---|---|---|---|
+| **AeroSwap v2** (default) | **0.74** | **0.44** | 0.85 |
+| AeroSwap v1 (SkyFinder) | 0.30 | 0.18 | 0.51 |
+| Brightness baseline | 0.28 | 0.12 | 0.50 |
+
+**What the app does** (SceneSense + AeroSwap's safety rules): of the 7 photos with sky, 5 replaced and 2 left alone (sky in a corner, 4.8% found; sky between tall buildings, 2.7% found); of the 6 without sky, **0 replaced**, although v2's mask marked 4–12% "sky" on 4 of them (stopped by "sky does not reach the top edge", "SceneSense not sure it's outdoors" and "mask is unsure").
+
+Decision: the AeroSwap v3 Colab run (haze, softer edges) is not started; both misses were small, broken-up skies, not haze. Wait for the new house shoots.
+
+### ToneSync on a real shoot (16 Dec)
+
+`python -m eval.tonesync_check "data/shoots/house 1/raw" data/tone_check/house1 --half-size`: photos made as the app makes them, grouped as the app groups them (SceneSense; unsure left alone), measured with yardsticks ToneSync does not use (its own are median L of unclipped pixels and the near-neutral a/b cluster). Colour differences use CIEDE2000, checked against Sharma, Wu & Dalal (2005), pair 1 (2.0425).
+
+House 1 interiors, 9 photos. First version: 5 corrected, 4 skipped as beyond the 12-unit brightness cap (needed +23, +18.5, −13.4, −13.9). Capped move (same day, output `data/tone_check/house1_v2`): all 9 corrected; 02 and 09 moved the capped +12, the two needing −13 fit under the cap after the 70% step.
+
+| Spread across the 9 photos (smaller = more alike) | Before | Skip over cap | Capped move |
+|---|---|---|---|
+| Grey-world colour cast (mean distance to group) | 1.49 | 0.73 (−51%) | 0.78 (−47%) |
+| CIEDE2000 between photos' mean colours (mean of pairs) | 10.5 | 9.1 (−13%) | **2.6 (−75%)** |
+| Mean L / 25th pct / 75th pct (std) | 8.9 / 11.7 / 9.1 | 8.3 / 11.1 / 8.2 | **1.9 / 5.2 / 1.6** (−79 / −56 / −83%) |
+
+No harm found: contrast (std of L) 22.0 → 22.1, clipped pixels 0.33% → 0.33%. Largest change to one photo ΔE00 9.2 (photo 02, +12 L; mean 5.4, was 6.0 / 1.7). Checked by eye: the brightened wood-ceiling room and kitchen look natural, nothing washed out.
+
+**Groups of 2, tried and dropped.** House 1's only pair (exteriors: a garden view and a photo that is mostly sky over rooftops) was matched with a 2-photo minimum. By ToneSync's own measure the pair got closer (median-L gap 11 → 3.5), but by whole-image brightness it moved apart (spread 2.1 → 5.3, ΔE00 4.2 → 10.3): photo 12's median ignores its 20% near-black foreground. By eye the sky got gloomier and the garden no better. With two photos there is no majority to say which one is off, so the minimum stays 3. Uni groups (2 each) are therefore still not matched. These are development photos; the new houses are the fair test.
 
 ### DataShield on a real photo (15 Dec)
 
