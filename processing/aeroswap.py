@@ -34,6 +34,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from core.image_io import imread_any, imwrite_any
+
 CHECKPOINTS = Path(__file__).resolve().parents[1] / "models" / "checkpoints"
 V1_CHECKPOINT = CHECKPOINTS / "aeroswap_skyfinder_v1.ts"   # SkyFinder only (TorchScript)
 V2_CHECKPOINT = CHECKPOINTS / "aeroswap_ade_v2.pt"         # v1 fine-tuned on ADE20K (plain weights)
@@ -293,7 +295,7 @@ def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIG
 # ---------------------------------------------------------------- saving
 
 def _read_rgb(path):
-    bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    bgr = imread_any(path, cv2.IMREAD_COLOR)
     if bgr is None:
         raise OSError(f"could not read image: {path}")
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -326,7 +328,7 @@ def save_sky_version(fused_path, output_path, exterior, sky_path=None, prob=None
     temporary = output_path.with_name(output_path.stem + ".tmp" + output_path.suffix)
     options = [cv2.IMWRITE_JPEG_QUALITY, 95] if output_path.suffix.lower() in (".jpg", ".jpeg") else []
     try:
-        if not cv2.imwrite(str(temporary), cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR), options):
+        if not imwrite_any(temporary, cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR), options):
             raise OSError(f"could not write sky version: {temporary}")
         os.replace(temporary, output_path)
     finally:
@@ -383,7 +385,7 @@ def sky_step(rgb, out_path, exterior=_ASK_SCENESENSE, prob=None, model=None, qua
         return result
     temporary = out_path.with_name(out_path.stem + ".sky.tmp" + out_path.suffix)
     try:
-        if not cv2.imwrite(str(temporary), cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR),
+        if not imwrite_any(temporary, cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR),
                            [cv2.IMWRITE_JPEG_QUALITY, quality]):
             raise OSError(f"could not write sky version: {temporary}")
         os.replace(out_path, nosky)        # keep the untouched output

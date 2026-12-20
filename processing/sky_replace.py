@@ -11,6 +11,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from core.image_io import imread_any, imwrite_any
+
 
 MASK_SIZE = (512, 512)
 
@@ -61,7 +63,7 @@ def composite_sky(fused_rgb, sky_rgb, probability, strip_height=512):
 
 
 def read_rgb(path):
-    image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    image = imread_any(path, cv2.IMREAD_COLOR)
     if image is None:
         raise OSError(f"could not read image: {path}")
     return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
@@ -81,7 +83,7 @@ def save_sky_version(fused_path, sky_path, probability, output_path):
     temporary = output_path.with_name(output_path.stem + ".tmp" + output_path.suffix)
     options = [cv2.IMWRITE_JPEG_QUALITY, 95] if output_path.suffix.lower() in (".jpg", ".jpeg") else []
     try:
-        if not cv2.imwrite(str(temporary), cv2.cvtColor(composed, cv2.COLOR_RGB2BGR), options):
+        if not imwrite_any(temporary, cv2.cvtColor(composed, cv2.COLOR_RGB2BGR), options):
             raise OSError(f"could not write sky version: {temporary}")
         os.replace(temporary, output_path)
     finally:

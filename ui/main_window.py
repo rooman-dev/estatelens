@@ -14,10 +14,14 @@ cached image, on a third thread. A bracket is re-fused only when its cached imag
 or was fused with different upstream options (half size, align, straighten).
 
 EchoLearn: each fused bracket is classified by SceneSense on the worker thread.
-Selecting a classified bracket sets the sliders to echolearn.get_defaults(scene),
-without re-running post-processing; releasing a slider logs the value against
-the global default. Brackets that aren't classified (not fused yet, or
-classification failed) leave the sliders alone and log nothing.
+Selecting a classified bracket shows what echolearn.get_defaults(scene) suggests, with an
+Apply button; nothing moves on its own. Releasing a slider logs the value against the
+global default. Brackets that aren't classified (not fused yet, or classification
+failed) get no suggestion and log nothing.
+
+The sliders edit one of two things. With a finished bracket selected they show and change
+that bracket's own values (_bracket_sliders). Otherwise they show and change the batch
+values (_batch_sliders), which the next Process uses for every bracket.
 
 AeroSwap sky replacement (processing/aeroswap.py) is part of Process when
 "Replace skies" is ticked (the default): after each output is written, a photo
@@ -33,6 +37,7 @@ redoes the replacement at full resolution into a separate file. Neither preview
 nor save modifies the original fused JPEG.
 """
 
+import os
 import sys
 import time
 from collections import OrderedDict
@@ -45,12 +50,13 @@ import rawpy
 from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThread, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow,
+    QApplication, QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMessageBox,
     QButtonGroup, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 
 from core import echolearn
+from core.image_io import imread_any
 from core.memory_guard import choose_half_size
 from core.prototype import (
     BRACKET_SIZE, CLAHE_CLIP, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
@@ -79,6 +85,9 @@ SLIDER_SCALE = 100          # QSlider holds ints; value 150 means 1.50
 CONTRAST_RANGE = (1.0, 3.0, 0.1)    # min, max, step
 SATURATION_RANGE = (1.0, 2.0, 0.05)
 SLIDER_SETTLE_MS = 300      # merges bursts of wheel/arrow-key steps into one run
+RUN_CLICK_GUARD_S = 0.6     # Process turns into Cancel: ignore the second click of a double-click
+SCENE_WORDS = {"kitchen": "kitchens", "bathroom": "bathrooms", "bedroom-living": "bedrooms and living rooms",
+               "exterior": "exteriors", "other": "other photos"}
 
 
 @dataclass
@@ -123,7 +132,7 @@ def load_before_image(path, half_size=True):
     # TIFF and JPEG are already developed, so they need no rendering decisions:
     # what is in the file is what the camera (or the previous tool) produced.
     if path.suffix.lower() in TIFF_EXTS | JPEG_EXTS:
-        img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        img = imread_any(path, cv2.IMREAD_UNCHANGED)
         if img is None:
             raise ValueError(f"could not read {path.name}")
         if img.dtype != np.uint8:  # same rescale as the prototype; these are already sRGB
@@ -147,7 +156,7 @@ def load_thumbnail(path, long_edge=THUMB_LONG_EDGE):
     suffix = path.suffix.lower()
     if suffix in TIFF_EXTS | JPEG_EXTS:
         # IMREAD_COLOR gives 8-bit and applies the EXIF rotation; JPEGs decode at 1/4 size directly.
-        img = cv2.imread(str(path), cv2.IMREAD_REDUCED_COLOR_4 if suffix in JPEG_EXTS else cv2.IMREAD_COLOR)
+        img = imread_any(path, cv2.IMREAD_REDUCED_COLOR_4 if suffix in JPEG_EXTS else cv2.IMREAD_COLOR)
         if img is None:
             raise ValueError(f"could not read {path.name}")
         return to_qimage(downscale(cv2.cvtColor(img, cv2.COLOR_BGR2RGB), long_edge))
@@ -320,7 +329,7 @@ class PreviewWorker(QObject):
         try:
             before_img, before_size = load_before_image(self.before_path)
             before = to_qimage(downscale(before_img))
-            fused = cv2.imread(str(self.after_path), cv2.IMREAD_COLOR)
+            fused = imread_any(self.after_path, cv2.IMREAD_COLOR)
             if fused is None:
                 raise ValueError(f"could not read {self.after_path.name}")
             # Measure the fused file as written, before any preview downscaling.
@@ -347,7 +356,7 @@ class SkyPreviewWorker(QObject):
     @Slot()
     def run(self):
         try:
-            fused = cv2.imread(str(self.after_path), cv2.IMREAD_COLOR)
+            fused = imread_any(self.after_path, cv2.IMREAD_COLOR)
             if fused is None:
                 raise ValueError(f"could not read {self.after_path.name}")
             small = downscale(fused)
@@ -697,6 +706,14 @@ def make_slider(value_range, value):
     return slider
 
 
+def same_folder(a, b):
+    """True if two paths are the same folder, however they are written."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:                     # one of them doesn't exist yet
+        return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -749,7 +766,13 @@ class MainWindow(QMainWindow):
         self._fused_cache = OrderedDict()  # bracket index -> (FuseSettings, RGB uint8)
         self._post_thread = None
         self._post_worker = None
-        self._post_pending = None    # bracket to post-process again once the running pass ends
+        self._post_queue = []        # brackets whose sliders moved and that still need post-processing
+        self._batch_sliders = (round(CLAHE_CLIP * SLIDER_SCALE), round(SATURATION * SLIDER_SCALE))
+        self._bracket_sliders = {}   # finished bracket index -> its own (contrast, saturation) slider values
+        self._slider_target = None   # bracket the sliders show, or None for the batch values
+        self._suggestion = None      # EchoLearn's (contrast, saturation) slider values for that bracket
+        self._ignore_clicks_until = 0.0
+        self._refusing_one = False   # the current FuseWorker re-makes one bracket after a slider move
         self._post_timer = QTimer(self)
         self._post_timer.setSingleShot(True)
         self._post_timer.setInterval(SLIDER_SETTLE_MS)
@@ -816,10 +839,10 @@ class MainWindow(QMainWindow):
                                   "a shared brightness and colour (interiors and exteriors separately, at "
                                   "least 3 of each). The version before is kept as *_untoned.jpg.")
         self.contrast = make_slider(CONTRAST_RANGE, CLAHE_CLIP)
-        self.contrast.setToolTip("Local contrast. Applies to the selected bracket when released, "
-                                 "and to every bracket on the next Process.")
+        self.contrast.setToolTip("Local contrast. With a finished bracket selected, changes only that photo; "
+                                 "otherwise it is used for every bracket on the next Process.")
         self.saturation = make_slider(SATURATION_RANGE, SATURATION)
-        self.saturation.setToolTip("Colour strength. Applies like Contrast.")
+        self.saturation.setToolTip("Colour strength. Works like Contrast.")
         for slider, name in ((self.contrast, "Contrast"), (self.saturation, "Saturation")):
             slider.setMinimumWidth(120)            # make_slider fixes 140 px; the inspector is wider
             slider.setMaximumWidth(16777215)
@@ -830,6 +853,15 @@ class MainWindow(QMainWindow):
             label.setObjectName("ValueLabel")
             label.setMinimumWidth(32)
             label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        # Which photos the sliders change, and the way back to the batch values.
+        self.slider_scope = help_text("")
+        self.edit_all_button = AnimatedButton("Edit all", variant="ghost")
+        self.edit_all_button.setToolTip("Go back to the values used for every bracket on the next Process.")
+        self.edit_all_button.clicked.connect(self.edit_batch_values)
+        self.suggestion_label = help_text("")
+        self.suggestion_button = AnimatedButton("Apply")
+        self.suggestion_button.setToolTip("Set the sliders to the suggested values for the selected bracket.")
+        self.suggestion_button.clicked.connect(self.apply_suggestion)
         self.update_slider_labels()
         self.process_button = AnimatedButton("Process", variant="primary", trailing="arrow")
         self.process_button.setObjectName("PrimaryButton")
@@ -998,8 +1030,13 @@ class MainWindow(QMainWindow):
             inspect.addLayout(row)
             inspect.addWidget(slider)
             inspect.addSpacing(6)
-        inspect.addWidget(help_text("Applies to the selected photo when you let go, "
-                                    "and to every bracket on the next Process."))
+        for label, button in ((self.slider_scope, self.edit_all_button),
+                              (self.suggestion_label, self.suggestion_button)):
+            row = QHBoxLayout()
+            row.addWidget(label, 1)
+            row.addWidget(button)
+            inspect.addLayout(row)
+            inspect.addSpacing(6)
         inspect.addStretch(1)
         inspector = QScrollArea()
         inspector.setObjectName("Inspector")
@@ -1128,6 +1165,7 @@ class MainWindow(QMainWindow):
                 lambda value, s=slider, step=round(value_range[2] * SLIDER_SCALE): self.on_slider_changed(s, value, step))
             slider.sliderReleased.connect(self._post_timer.start)
             slider.sliderReleased.connect(lambda s=slider: self.on_slider_released(s))
+        self.sync_sliders()
 
     # --- folder selection and scanning ---------------------------------------
 
@@ -1161,11 +1199,15 @@ class MainWindow(QMainWindow):
     def choose_output(self):
         folder = QFileDialog.getExistingDirectory(self, "Choose output folder")
         if folder:
-            self.output_dir = Path(folder)
-            self.output_label.setText(folder)
+            self.use_output_folder(folder)
 
     def use_output_folder(self, folder):
-        """A folder dropped on the output card: the same two steps choose_output takes."""
+        """Use a chosen or dropped output folder, unless it is the input folder."""
+        if self.input_dir is not None and same_folder(folder, self.input_dir):
+            text = "The output folder can't be the input folder. Choose another one."
+            self.status.setText(text)
+            self.toast.show_message(text, "warning")
+            return
         self.output_dir = Path(folder)
         self.output_label.setText(folder)
 
@@ -1207,6 +1249,8 @@ class MainWindow(QMainWindow):
     # --- processing ------------------------------------------------------------
 
     def process_or_cancel(self):
+        if time.perf_counter() < self._ignore_clicks_until:
+            return  # the second click of a double-click on Process must not cancel the run
         if self._busy:
             self._worker.cancel()
             self.process_button.setEnabled(False)
@@ -1216,6 +1260,7 @@ class MainWindow(QMainWindow):
             item.setText(item.text().split("  —")[0])
             item.setForeground(self.list.palette().text().color())
         self.clear_previews()  # these outputs are about to be overwritten
+        self._refusing_one = False
         self.progress.setMaximum(len(self.brackets))
         self.progress.setValue(0)
         self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
@@ -1227,9 +1272,10 @@ class MainWindow(QMainWindow):
     def fuse_settings(self):
         return FuseSettings(self.half_size.isChecked(), self.align.isChecked(), self.straighten.isChecked())
 
-    def post_settings(self):
-        """(clahe_clip, saturation) from the sliders."""
-        return self.contrast.value() / SLIDER_SCALE, self.saturation.value() / SLIDER_SCALE
+    def post_settings(self, index=None):
+        """(clahe_clip, saturation): bracket `index`'s own values, or the batch values."""
+        contrast, saturation = self._bracket_sliders.get(index, self._batch_sliders)
+        return contrast / SLIDER_SCALE, saturation / SLIDER_SCALE
 
     @Slot(int)
     def on_bracket_started(self, i):
@@ -1277,7 +1323,12 @@ class MainWindow(QMainWindow):
             self._sky_display_mode = None
         if ok:
             self.results[i] = (before_path, after_path)
-            self.show_preview(i)
+            self._bracket_sliders.setdefault(i, self._batch_sliders)   # what it was just made with
+            if i == self.selected_index():
+                self.sync_sliders()
+            # Re-fused after a slider move, but the user has gone on to another bracket: keep that one on screen.
+            if not self._refusing_one or i == self.selected_index():
+                self.show_preview(i)
         else:
             self._fused_cache.pop(i, None)
         self.update_sky_buttons()
@@ -1285,9 +1336,28 @@ class MainWindow(QMainWindow):
     # --- contrast / saturation -----------------------------------------------------
 
     def update_slider_labels(self):
-        clahe_clip, saturation = self.post_settings()
-        self.contrast_value.setText(f"{clahe_clip:.1f}")
-        self.saturation_value.setText(f"{saturation:.2f}")
+        self.contrast_value.setText(f"{self.contrast.value() / SLIDER_SCALE:.1f}")
+        self.saturation_value.setText(f"{self.saturation.value() / SLIDER_SCALE:.2f}")
+
+    def sync_sliders(self):
+        """Show the selected finished bracket's own values, or the batch values if there is none."""
+        index = self.selected_index()
+        self._slider_target = index if index in self.results else None
+        values = self._bracket_sliders.get(self._slider_target, self._batch_sliders)
+        for slider, value in zip((self.contrast, self.saturation), values):
+            slider.blockSignals(True)     # showing a value is not the user changing it
+            slider.setValue(value)
+            slider.blockSignals(False)
+        self.update_slider_labels()
+        if self._slider_target is None:
+            self.slider_scope.setText("Used for every bracket on the next Process.")
+        else:
+            self.slider_scope.setText(f"Changes bracket {self._slider_target + 1} only, when you let go.")
+        self.edit_all_button.setVisible(self._slider_target is not None)
+        self.update_suggestion()
+
+    def edit_batch_values(self):
+        self.list.setCurrentItem(None)    # on_list_selection then shows the batch values
 
     def on_slider_changed(self, slider, value, step):
         # A mouse drag lands on any integer; snap to the step. setValue re-enters this
@@ -1297,6 +1367,14 @@ class MainWindow(QMainWindow):
             slider.setValue(snapped)
             return
         self.update_slider_labels()  # cheap, so live while dragging
+        # Recorded now, under the bracket being edited: the selection may change before the timer fires.
+        values = (self.contrast.value(), self.saturation.value())
+        if self._slider_target is None:
+            self._batch_sliders = values
+        else:
+            self._bracket_sliders[self._slider_target] = values
+            self.queue_post(self._slider_target)
+        self.update_suggestion_button()
         # While dragging, wait for sliderReleased. Keyboard, wheel and track clicks
         # never press the handle, so they only arrive here; the timer merges bursts.
         if not slider.isSliderDown():
@@ -1315,7 +1393,10 @@ class MainWindow(QMainWindow):
         self._scene_types[index] = label
 
     def on_slider_released(self, slider):
-        index = self.selected_index()
+        index = self._slider_target
+        if index is None:
+            return
+        self.queue_post(index)
         scene = self._scene_types.get(index)
         if scene is None:
             return
@@ -1324,21 +1405,52 @@ class MainWindow(QMainWindow):
                 # Measured from the global default, the same base get_defaults adds to.
                 echolearn.log_adjustment(scene, param, echolearn.GLOBAL_DEFAULTS[param],
                                          slider.value() / SLIDER_SCALE)
+        self.update_suggestion()
 
-    def apply_learned_defaults(self, index):
-        """Set the sliders to EchoLearn's defaults for bracket `index`'s scene, clamped and snapped."""
+    def suggested_values(self, index):
+        """EchoLearn's (contrast, saturation) slider values for a bracket, clamped and snapped.
+
+        None if the bracket isn't classified or nothing different from the defaults was learned.
+        """
         scene = self._scene_types.get(index)
         if scene is None:
+            return None
+        learned = echolearn.get_defaults(scene)
+        if learned == echolearn.GLOBAL_DEFAULTS:
+            return None
+        values = []
+        for _slider, (low, high, step), param in self.learned_sliders():
+            value = min(max(learned[param], low), high)
+            values.append(round((low + round((value - low) / step) * step) * SLIDER_SCALE))
+        return tuple(values)
+
+    def update_suggestion(self):
+        """Show EchoLearn's suggestion for the bracket being edited. It never moves the sliders."""
+        index = self._slider_target
+        self._suggestion = None if index is None else self.suggested_values(index)
+        shown = self._suggestion is not None
+        if shown:
+            scene = self._scene_types[index]
+            contrast, saturation = (v / SLIDER_SCALE for v in self._suggestion)
+            self.suggestion_label.setText(f"EchoLearn suggests contrast {contrast:.1f} and saturation "
+                                          f"{saturation:.2f} for {SCENE_WORDS.get(scene, scene)}.")
+        self.suggestion_label.setVisible(shown)
+        self.suggestion_button.setVisible(shown)
+        self.update_suggestion_button()
+
+    def update_suggestion_button(self):
+        """Apply is off while the sliders are locked, or when they already show the suggestion."""
+        self.suggestion_button.setEnabled(
+            self._suggestion is not None and self.contrast.isEnabled()
+            and self._suggestion != (self.contrast.value(), self.saturation.value()))
+
+    def apply_suggestion(self):
+        """Set the sliders to the suggestion. Not logged: EchoLearn must not learn from itself."""
+        if self._suggestion is None:
             return
-        defaults = echolearn.get_defaults(scene)
-        for slider, (low, high, step), param in self.learned_sliders():
-            value = min(max(defaults[param], low), high)
-            value = low + round((value - low) / step) * step
-            # Blocked so selecting a bracket doesn't rewrite its JPEG or trigger a re-fuse.
-            slider.blockSignals(True)
-            slider.setValue(round(value * SLIDER_SCALE))
-            slider.blockSignals(False)
-        self.update_slider_labels()
+        contrast, saturation = self._suggestion
+        self.contrast.setValue(contrast)        # each goes through on_slider_changed, like a user's move
+        self.saturation.setValue(saturation)
 
     def selected_index(self):
         item = self.list.currentItem()
@@ -1346,33 +1458,38 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def reprocess_selected(self):
-        index = self.selected_index()
-        if index is None or index not in self.results:
+        """The sliders have settled: rewrite the brackets they were moved for."""
+        if not self._post_queue:
             self.status.setText("Contrast and saturation will apply to the next Process.")
             return
-        self.reprocess(index)
+        self.run_post_queue()
+
+    def queue_post(self, index):
+        if index not in self._post_queue:
+            self._post_queue.append(index)
+
+    def run_post_queue(self):
+        """Start on the next waiting bracket, unless something is still running or the sliders are moving."""
+        if (self._post_queue and not self._busy and self._thread is None and self._post_thread is None
+                and self._sky_thread is None and not self._post_timer.isActive()):
+            self.reprocess(self._post_queue.pop(0))
 
     def reprocess(self, index):
-        """Apply the sliders to bracket `index`: post-process only if its cached image is still valid."""
-        if self._busy:
-            return  # a fuse is running; it already reads the sliders for brackets it hasn't written
-        if self._post_thread is not None:
-            # Don't start a second writer on the same JPEG; run once more with the latest values.
-            self._post_pending = index
-            return
+        """Apply bracket `index`'s own slider values: post-process only if its cached image is still valid."""
         cached = self._fused_cache.get(index)
         if cached is None or cached[0] != self.fuse_settings():
             reason = "not in memory" if cached is None else "options changed since it was fused"
             self.status.setText(f"Re-fusing bracket {index + 1} ({reason})…")
+            self._refusing_one = True
             self.progress.setMaximum(1)
             self.progress.setValue(0)
             self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
-                                         *self.post_settings(), indices=[index],
+                                         *self.post_settings(index), indices=[index],
                                          replace_sky=self.replace_skies.isChecked(),
                                          web_export=self.web_export.isChecked()))
             return
         self._fused_cache.move_to_end(index)
-        clahe_clip, saturation = self.post_settings()
+        clahe_clip, saturation = self.post_settings(index)
         worker = PostWorker(index, cached[1], clahe_clip, saturation, self.results[index][1],
                             source_path=self.results[index][0],
                             replace_sky=self.replace_skies.isChecked(),
@@ -1416,9 +1533,7 @@ class MainWindow(QMainWindow):
         if self._close_pending:
             self.close()
             return
-        pending, self._post_pending = self._post_pending, None
-        if pending is not None:
-            self.reprocess(pending)
+        self.run_post_queue()
 
     # --- sky-mask review -------------------------------------------------------
 
@@ -1594,14 +1709,15 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def on_list_selection(self):
+        self.sync_sliders()
         item = self.list.currentItem()
         if item is None:
+            self.update_sky_buttons()
             return
         index = item.data(Qt.UserRole)
         if index is not None:
             self._sky_display_index = None
             self._sky_display_mode = None
-            self.apply_learned_defaults(index)
             self.show_preview(index)
         else:
             self._sky_display_index = None
@@ -1861,7 +1977,9 @@ class MainWindow(QMainWindow):
         self._preview_cache = {}
         self._fused_cache = OrderedDict()
         self._preview_wanted = self._preview_pending = None
-        self._post_pending = None
+        self._post_timer.stop()
+        self._post_queue = []
+        self._bracket_sliders = {}
         self._results_half_size = {}
         self._scene_types = {}
         self._sky_cache = {}
@@ -1873,6 +1991,7 @@ class MainWindow(QMainWindow):
         self.before_caption.setText("Before")
         self.after_caption.setText("After")
         self.preview_status.setText("Fuse a bracket, or click one that is already done.")
+        self.sync_sliders()
         self.update_sky_buttons()
 
     @Slot()
@@ -1924,6 +2043,8 @@ class MainWindow(QMainWindow):
         # Keep Python references, or the garbage collector deletes them mid-run.
         self._thread, self._worker = thread, worker
         self.set_busy(True, processing=isinstance(worker, FuseWorker))
+        if isinstance(worker, FuseWorker):
+            self._ignore_clicks_until = time.perf_counter() + RUN_CLICK_GUARD_S
         thread.start()
 
     @Slot()
@@ -1935,6 +2056,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def on_thread_finished(self):
         self._thread = self._worker = None
+        self.run_post_queue()
 
     def set_busy(self, busy, processing=False):
         self._busy = busy
@@ -1952,6 +2074,8 @@ class MainWindow(QMainWindow):
         self.tone_sync.setEnabled(not locked)
         self.contrast.setEnabled(not locked)
         self.saturation.setEnabled(not locked)
+        self.edit_all_button.setEnabled(not locked)
+        self.update_suggestion_button()
         self.process_button.setText("Cancel" if processing else "Process")
         # Look only: Cancel is drawn red with a stop icon, Process blue with a play icon.
         self.process_button.setIcon(icon("stop", "#FFFFFF") if processing else QIcon())
@@ -1977,9 +2101,22 @@ class MainWindow(QMainWindow):
             text, kind = f"{fused} {plural} processed{took}", "success"
         self.toast.show_message(text, kind)
 
+    def confirm_stop(self):
+        """Ask before closing ends a run. True means stop and close."""
+        answer = QMessageBox.question(
+            self, "EstateLens", "Stop processing and close?\n\nThe current bracket will be finished. "
+            "Brackets that haven't started won't be processed.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        return answer == QMessageBox.Yes
+
     def closeEvent(self, event):
+        if self._busy and isinstance(self._worker, FuseWorker) and not self._close_pending:
+            if not self.confirm_stop():
+                event.ignore()
+                return
+            # The run may have ended while the question was open; the checks below look again.
         self._post_timer.stop()
-        self._post_pending = None
+        self._post_queue = []
         if self._sky_thread is not None:
             self._close_pending = True
             self.status.setText("Closing after sky preview finishes…")

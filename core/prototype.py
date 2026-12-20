@@ -20,12 +20,15 @@ import exifread
 import numpy as np
 import rawpy
 
+from core.image_io import imread_any, imwrite_any
 from core.truevertical import correct_perspective_with_diagnostics
 from processing import lumamerge
 
 RAW_EXTS = {".cr2", ".nef", ".arw", ".dng", ".orf", ".srw"}
 TIFF_EXTS = {".tif", ".tiff"}  # synthetic test brackets; rawpy cannot read these
 JPEG_EXTS = {".jpg", ".jpeg"}  # already-developed frames; read with OpenCV, not rawpy
+# Endings of the JPEGs EstateLens writes itself. They are results, never source frames.
+OWN_OUTPUT_ENDINGS = ("_fused", "_web", "_nosky", "_untoned")
 BRACKET_SIZE = 3
 # Frames this close together belong to one bracket. Commercial HDR systems allow
 # up to 90s; 3s used to split tripod brackets shot at a slower pace.
@@ -160,9 +163,14 @@ def exposure_order(frame):
     return brightness(frame), frame["path"].name
 
 
+def is_own_output(path):
+    """True for a JPEG named like one EstateLens wrote (*_fused.jpg, *_nosky.jpg...)."""
+    return path.suffix.lower() in JPEG_EXTS and path.stem.lower().endswith(OWN_OUTPUT_ENDINGS)
+
+
 def find_frames(folder):
     frames = []
-    paths = sorted(path for path in folder.iterdir() if path.is_file())
+    paths = sorted(path for path in folder.iterdir() if path.is_file() and not is_own_output(path))
     raws = [path for path in paths if path.suffix.lower() in RAW_EXTS]
     raw_stems = {pair_stem(path) for path in raws}
     raw_times = {read_shot(path)[0] for path in raws} - {None}
@@ -300,7 +308,7 @@ def group_brackets(frames, frames_per_bracket=BRACKET_SIZE):
 def load_image(path, half_size):
     """Return an RGB float32 image scaled to 0-255, the range MergeMertens expects."""
     if path.suffix.lower() in TIFF_EXTS | JPEG_EXTS:
-        img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        img = imread_any(path, cv2.IMREAD_UNCHANGED)
         if img is None:
             raise ValueError("OpenCV could not read the file")
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -434,7 +442,7 @@ def enhance_and_save(img, out_path, clahe_clip=CLAHE_CLIP, saturation=SATURATION
     `img` is not modified. Returns the enhanced RGB image that was written.
     """
     out = enhance(img, clahe_clip, saturation)
-    if not cv2.imwrite(str(out_path), cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
+    if not imwrite_any(out_path, cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
                        [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]):
         raise OSError(f"could not write {out_path}")
     return out

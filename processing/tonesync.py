@@ -57,6 +57,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from core.image_io import imread_any, imwrite_any
+
 log = logging.getLogger(__name__)
 
 DEFAULT_DB = Path("data/estatelens.db")
@@ -418,7 +420,7 @@ def tone_step(items, web_export=False, strength=DEFAULT_STRENGTH, db_path=None, 
 
     stats = {}
     for item in items:
-        image = cv2.imread(str(item["out_path"]), cv2.IMREAD_COLOR)
+        image = imread_any(item["out_path"], cv2.IMREAD_COLOR)
         if image is None:
             raise OSError(f"could not read {item['out_path']}")
         stats[item["name"]] = measure(image)
@@ -444,14 +446,14 @@ def tone_step(items, web_export=False, strength=DEFAULT_STRENGTH, db_path=None, 
             target = group_target(stats[item["name"]] for item in group_items)
             for item in group_items:
                 result = SyncResult()
-                image = cv2.imread(str(item["out_path"]), cv2.IMREAD_COLOR)
+                image = imread_any(item["out_path"], cv2.IMREAD_COLOR)
                 report = _correct_one(item["name"], group, image, stats[item["name"]], target,
                                       strength, MAX_DL, MAX_DAB, result)
                 reports.append(report)
                 if report.status == "corrected":
                     _replace_output(item["out_path"], result.corrected.pop(item["name"]), quality)
                     if web_export:
-                        corrected = cv2.imread(str(item["out_path"]), cv2.IMREAD_COLOR)
+                        corrected = imread_any(item["out_path"], cv2.IMREAD_COLOR)
                         datashield.web_step(cv2.cvtColor(corrected, cv2.COLOR_BGR2RGB),
                                             item["source_path"], item["out_path"])
         for item, report in zip(group_items, reports):
@@ -467,7 +469,7 @@ def _replace_output(out_path, corrected_bgr, quality):
     out_path = Path(out_path)
     temporary = out_path.with_name(out_path.stem + ".tone.tmp" + out_path.suffix)
     try:
-        if not cv2.imwrite(str(temporary), corrected_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality]):
+        if not imwrite_any(temporary, corrected_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality]):
             raise OSError(f"could not write {temporary}")
         Path(out_path).replace(untoned_path(out_path))
         temporary.replace(out_path)
