@@ -37,13 +37,14 @@ redoes the replacement at full resolution into a separate file. Neither preview
 nor save modifies the original fused JPEG.
 """
 
+import json
 import os
 import sys
 import tempfile
 import time
 import weakref
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import cv2
@@ -57,7 +58,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from core import echolearn
+from core import desktop_jobs, echolearn, scheduler
 from core.image_io import WriteError, imread_any, writing
 from core.memory_guard import choose_half_size
 from core.preflight import bracket_bytes, check_output
@@ -538,6 +539,7 @@ class SkySaveWorker(QObject):
 class ScanWorker(QObject):
     """Finds files and groups them into brackets."""
 
+    recovery = Signal(object)
     finished = Signal(object, object, str)  # brackets, warnings, error message ("" if none)
 
     def __init__(self, folder, frames_per_bracket=BRACKET_SIZE):
@@ -554,6 +556,15 @@ class ScanWorker(QObject):
             if not frames:
                 self.finished.emit([], skipped + ["No RAW, TIFF or JPEG photos found"], "")
                 return
+            rows = desktop_jobs.lookup(self.folder)
+            if rows:
+                count = json.loads(rows[0]["settings"])["frames_per_bracket"]
+                saved_brackets, saved_warnings = group_brackets(frames, count)
+                saved = desktop_jobs.match(rows, saved_brackets)
+                if saved:
+                    self.recovery.emit(saved)
+                    self.finished.emit(saved_brackets, skipped + saved_warnings, "")
+                    return
             brackets, warnings = group_brackets(frames, self.frames_per_bracket)
             self.finished.emit(brackets, skipped + warnings, "")
         except Exception as e:
@@ -621,7 +632,8 @@ class FuseWorker(QObject):
     step_changed = Signal(int, str, str, str)
 
     def __init__(self, brackets, out_dir, settings, clahe_clip, saturation, indices=None,
-                 replace_sky=True, web_export=True, tone_sync=False):
+                 replace_sky=True, web_export=True, tone_sync=False, *, saved=None,
+                 frames_per_bracket=BRACKET_SIZE, track=True):
         super().__init__()
         self.brackets = brackets
         self.out_dir = out_dir
@@ -631,6 +643,11 @@ class FuseWorker(QObject):
         self.replace_sky = replace_sky
         self.web_export = web_export
         self.tone_sync = tone_sync
+        self.saved = saved
+        self.track = track
+        self.options = dict(asdict(settings), clahe_clip=clahe_clip, saturation=saturation,
+                            replace_sky=replace_sky, web_export=web_export, tone_sync=tone_sync,
+                            frames_per_bracket=frames_per_bracket)
         self.indices = list(range(len(brackets))) if indices is None else list(indices)
         self._cancelled = False
         self._running_step = None   # (index, step) last reported as running, to mark failed on an error
@@ -647,16 +664,39 @@ class FuseWorker(QObject):
 
     @Slot()
     def run(self):
-        fused = failed = 0
-        stop = None       # why the run can't go on, in plain words
-        tone_items = []   # written outputs, for the whole-shoot tone step at the end
+        conn = None
+        self.processed = self.failed = 0
         try:
             check_output(self.out_dir, self.space_needed())
+            if self.track:
+                conn = scheduler.connect(scheduler.DEFAULT_DB)
+                self.ids = desktop_jobs.queue(conn, self.brackets, self.indices, self.out_dir,
+                                              self.options, self.saved)
+            self.run_checked.emit()
+            self.process_jobs(conn)
         except Exception as e:
             self.stopped.emit(plain_error(e))
-            self.finished.emit(0, 0, False)
-            return
-        self.run_checked.emit()
+        finally:
+            if conn is not None:
+                conn.close()
+            self.finished.emit(self.processed, self.failed, self._cancelled)
+
+    def destination(self, i):
+        if self.saved:
+            return Path(self.saved.rows[i]["output_path"])
+        return desktop_jobs.output_path(self.out_dir, self.brackets[i])
+
+    def process_jobs(self, conn):
+        stop = None
+        tone_items = []
+        if self.saved and self.tone_sync:
+            for i in self.saved.done:
+                row = self.saved.rows[i]
+                paths = json.loads(row["bracket_files"])
+                out = self.destination(i)
+                tone_items.append({"name": out.stem, "out_path": out, "index": i,
+                                   "source_path": Path(paths[len(paths)//2]),
+                                   "group": json.loads(row["settings"])["group"]})
 
         for i in self.indices:
             bracket = self.brackets[i]
@@ -668,7 +708,9 @@ class FuseWorker(QObject):
             # Only here is the bracket in exposure order, so only here do we know
             # which frame is the normal exposure. Tell the UI rather than let it guess.
             middle_path = bracket[len(bracket) // 2]["path"]
-            out_path = self.out_dir / f"{bracket[0]['path'].stem}_fused.jpg"
+            out_path = self.destination(i)
+            if conn:
+                scheduler.set_status(conn, self.ids[i], "running")
             self.bracket_started.emit(i)
             try:
                 # Never start a fusion that won't fit in free memory: fall back to half size.
@@ -699,11 +741,14 @@ class FuseWorker(QObject):
                 reason = plain_error(e)
                 if self._running_step is not None and self._running_step[0] == i:
                     self.report(i, self._running_step[1], "failed", reason)
-                failed += 1
+                if conn:
+                    scheduler.set_status(conn, self.ids[i], "failed", error=reason)
+                self.failed += 1
                 self.bracket_done.emit(i, False, reason, None, None)
                 if isinstance(e, WriteError):
                     stop = reason
             else:
+                label = None
                 group = tonesync.UNSURE_GROUP   # ToneSync group; unclassified brackets are left alone
                 self.report(i, "scene", "running")
                 try:
@@ -729,7 +774,11 @@ class FuseWorker(QObject):
                 if memory_note:
                     warnings.append(memory_note)
                 prefix = "".join(f"⚠ {plain_warning(w).lstrip('⚠ ')} · " for w in warnings)
-                fused += 1
+                if conn:
+                    # All requested JPEGs have been published before we mark this complete.
+                    desktop_jobs.record_result(conn, self.ids[i], group, label, half_size, memory_note,
+                                               prefix, plain_error(errors[0]) if errors else None)
+                self.processed += 1
                 tone_items.append({"name": out_path.stem, "out_path": out_path, "source_path": middle_path,
                                    "group": group, "index": i})
                 self.bracket_done.emit(i, True, prefix + out_path.name + note, middle_path, out_path)
@@ -739,7 +788,19 @@ class FuseWorker(QObject):
         if self.tone_sync and not self._cancelled and not stop and tone_items:
             for item in tone_items:
                 self.report(item["index"], "tone", "running", "whole shoot")
+            # A crash during ToneSync can leave a mixture of original and corrected JPEGs.
+            # Measure the same originals, in the same order, as an uninterrupted run.
+            tone_items.sort(key=lambda item: item["index"])
+            if self.saved:
+                for item in tone_items:
+                    original = tonesync.untoned_path(item["out_path"])
+                    if original.exists():
+                        original.replace(item["out_path"])
             notes, error = self.run_tone_step(tone_items)
+            if conn and not error:
+                with conn:
+                    conn.executemany("UPDATE jobs SET tone_result = ? WHERE job_id = ?",
+                                     [(note, self.ids[i]) for i, note in notes.items()])
             for index, row_note in notes.items():
                 self.report(index, "tone", "failed" if error else "done", row_note)
             self.tone_done.emit(notes)
@@ -753,14 +814,13 @@ class FuseWorker(QObject):
                 self.report(item["index"], "tone", "skipped", "the run stopped early" if stop else "cancelled")
         if stop:
             self.stopped.emit(stop)
-        self.finished.emit(fused, failed, self._cancelled)
 
     def space_needed(self):
         """Estimated bytes this run adds to the disk. Files from an earlier run are overwritten."""
         needed = 0
         for i in self.indices:
             bracket = self.brackets[i]
-            out = self.out_dir / f"{bracket[0]['path'].stem}_fused.jpg"
+            out = self.destination(i)
             needed += bracket_bytes(bracket, 1 + self.replace_sky + self.tone_sync, self.web_export,
                                     self.settings.half_size)
             for old in (out, aeroswap.nosky_path(out), tonesync.untoned_path(out), datashield.web_path(out)):
@@ -937,6 +997,9 @@ class MainWindow(QMainWindow):
         self._worker = None
         self._busy = False
         self._close_pending = False
+        self._recovery = None
+        self._resuming = None
+        self._cancelled_run = False
         # Pipeline view (display only): what each bracket went through in this session.
         self._pipeline = {}           # bracket index -> record from new_pipeline_record()
         self._pipeline_focus = None   # bracket the Pipeline tab shows
@@ -1420,6 +1483,9 @@ class MainWindow(QMainWindow):
         self.brackets = []
         self.clear_previews()
         self.reset_quality()
+        self._recovery = None
+        self._resuming = None
+        self._cancelled_run = False
         self.status.setText("Scanning…")
         self.start_worker(ScanWorker(self.input_dir, self.frames_per_bracket.value()))
 
@@ -1505,6 +1571,7 @@ class MainWindow(QMainWindow):
             usable = len(self.processable())
             self.status.setText(f"{usable} bracket(s) ready." if usable else "No bracket can be processed.")
             self.set_busy(self._busy)             # Process may be enabled now
+            self.offer_resume()
 
     def rejected(self, index):
         return self._quality.get(index, {}).get("verdict") == "reject"
@@ -1548,20 +1615,77 @@ class MainWindow(QMainWindow):
         if self._busy:
             self._worker.cancel()
             self.process_button.setEnabled(False)
-            self.status.setText("Cancelling after the current bracket…")
+            self.status.setText("Cancelling after the current bracket. You can resume later.")
             return
-        indices = self.processable()
-        if not indices:
+        if self._cancelled_run:
+            self.scan()
+            return
+        self.start_batch()
+
+    @Slot(object)
+    def remember_run(self, saved):
+        self._recovery = saved
+
+    def ask_resume(self, saved):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Unfinished run")
+        dialog.setText(f"Last run stopped after {len(saved.done)} of {len(saved.rows)} brackets.")
+        dialog.setInformativeText("Resume uses the settings saved with the last run.")
+        resume = dialog.addButton("Resume", QMessageBox.AcceptRole)
+        restart = dialog.addButton("Start over", QMessageBox.DestructiveRole)
+        dialog.setDefaultButton(resume)
+        dialog.exec()
+        if dialog.clickedButton() == resume:
+            return "resume"
+        if dialog.clickedButton() == restart:
+            return "restart"
+        return None
+
+    def offer_resume(self):
+        # Neither scanner nor quality worker can still be updating the list.
+        if not self._recovery or self._thread is not None or self._checks_left or self._close_pending:
+            return
+        saved, self._recovery = self._recovery, None
+        choice = self.ask_resume(saved)
+        if not choice:
+            self._cancelled_run = True
+            return
+        options = saved.settings
+        self.frames_per_bracket.blockSignals(True)
+        self.frames_per_bracket.setValue(options["frames_per_bracket"])
+        self.frames_per_bracket.blockSignals(False)
+        if choice == "restart":
+            self.start_batch()
+            return
+        if any(self.rejected(i) for i in saved.pending):
+            self.status.setText("An unfinished bracket failed the quality check. Check the source photos.")
+            return
+        for switch, name in ((self.half_size, "half_size"), (self.align, "align"),
+                             (self.straighten, "straighten"), (self.replace_skies, "replace_sky"),
+                             (self.web_export, "web_export"), (self.tone_sync, "tone_sync")):
+            switch.setChecked(options[name])
+        self._batch_sliders = tuple(round(options[k] * SLIDER_SCALE) for k in ("clahe_clip", "saturation"))
+        self.sync_sliders()
+        self.output_dir = Path(next(iter(saved.rows.values()))["output_path"]).parent
+        self.output_label.setText(str(self.output_dir))
+        self.toast.show_message("Resuming with the settings saved with the last run.", "success")
+        self.start_batch(saved)
+
+    def start_batch(self, saved=None):
+        self._resuming = saved
+        indices = saved.pending if saved else self.processable()
+        if not indices and not saved:
             return
         self._refusing_one = False
         self.status.setText("Checking the output folder…")
-        self.progress.setMaximum(len(indices))
+        self.progress.setMaximum(len(saved.rows) if saved else len(indices))
         self.progress.setValue(0)
         self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
                                      *self.post_settings(), indices=indices,
                                      replace_sky=self.replace_skies.isChecked(),
                                      web_export=self.web_export.isChecked(),
-                                     tone_sync=self.tone_sync.isChecked()))
+                                     tone_sync=self.tone_sync.isChecked(), saved=saved,
+                                     frames_per_bracket=self.frames_per_bracket.value()))
 
     @Slot()
     def on_run_checked(self):
@@ -1574,6 +1698,23 @@ class MainWindow(QMainWindow):
             item.setText(item.text().split("  —")[0])
             item.setForeground(self.list.palette().text().color())
         self.clear_previews()
+        if self._resuming:
+            for i in sorted(self._resuming.done):
+                row = self._resuming.rows[i]
+                paths = json.loads(row["bracket_files"])
+                settings = json.loads(row["settings"])
+                self._results_half_size[i] = settings["actual_half"]
+                if settings["scene"]:
+                    self._scene_types[i] = settings["scene"]
+                out = Path(row["output_path"])
+                self.results[i] = (Path(paths[len(paths)//2]), out)
+                self._bracket_sliders[i] = self._batch_sliders
+                item = self.bracket_items[i]
+                item.setText(f"{item.text().split('  —')[0]}  — ✓ {row['warnings'] or ''}{out.name}")
+                item.setForeground(OK_COLOR)
+            self.progress.setValue(len(self._resuming.done))
+            if self._resuming.done:
+                self.show_preview(max(self._resuming.done))
 
     @Slot(int)
     def on_problem_found(self, i):
@@ -1820,7 +1961,7 @@ class MainWindow(QMainWindow):
             self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
                                          *self.post_settings(index), indices=[index],
                                          replace_sky=self.replace_skies.isChecked(),
-                                         web_export=self.web_export.isChecked()))
+                                         web_export=self.web_export.isChecked(), track=False))
             return
         self._fused_cache.move_to_end(index)
         clahe_clip, saturation = self.post_settings(index)
@@ -2426,6 +2567,10 @@ class MainWindow(QMainWindow):
         skipped = 0 if self._refusing_one else len(self.brackets) - len(self.processable())
         problems, reason = len(self._problems), self._stop_reason
         left = len(self._run_indices) - fused - failed if reason else 0
+        if self._resuming and not self._refusing_one:
+            fused += len(self._resuming.done)
+            self._resuming = None
+        self._cancelled_run = cancelled and not self._refusing_one
         if not fused and not cancelled:
             reason = reason or (self._fail_reasons[0] if self._fail_reasons else "No bracket could be used.")
             self.status.setText(f"Nothing was processed: {reason}")
@@ -2433,7 +2578,7 @@ class MainWindow(QMainWindow):
             summary = run_summary(fused - problems, problems, failed)
             summary += f", {left} not processed" if left else ""
             summary += f", {skipped} rejected and skipped" if skipped else ""
-            self.status.setText(f"Cancelled: {summary}." if cancelled else
+            self.status.setText(f"Cancelled: {summary}. You can resume later." if cancelled else
                                 f"Stopped: {reason} {summary}." if reason else
                                 f"Done: {summary}. Output in {self.output_dir}")
         if left and (fused or failed):
@@ -2458,6 +2603,7 @@ class MainWindow(QMainWindow):
         thread.finished.connect(self.on_thread_finished)
 
         if isinstance(worker, ScanWorker):
+            worker.recovery.connect(self.remember_run)
             worker.finished.connect(self.on_pipeline_reset)
             worker.finished.connect(self.on_scan_finished)
         else:
@@ -2497,6 +2643,7 @@ class MainWindow(QMainWindow):
     @Slot()
     def on_thread_finished(self):
         self._thread = self._worker = None
+        self.offer_resume()
         self.run_post_queue()
 
     def set_busy(self, busy, processing=False):
@@ -2535,7 +2682,7 @@ class MainWindow(QMainWindow):
         took = f" in {time.perf_counter() - started:.0f} s" if started is not None else ""
         plural = "bracket" if fused == 1 else "brackets"
         if cancelled:
-            text, kind = f"Cancelled · {fused} {plural} finished{took}", "warning"
+            text, kind = f"Cancelled · {fused} {plural} finished{took}. You can resume later.", "warning"
         elif not fused or reason:
             text = (f"Stopped: {reason} {run_summary(fused - problems, problems, failed)}"
                     + (f", {left} not processed" if left else "") if fused else f"Nothing was processed: {reason}")
@@ -2553,7 +2700,7 @@ class MainWindow(QMainWindow):
         """Ask before closing ends a run. True means stop and close."""
         answer = QMessageBox.question(
             self, "EstateLens", "Stop processing and close?\n\nThe current bracket will be finished. "
-            "Brackets that haven't started won't be processed.",
+            "Finished photos will be kept. You can resume later.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         return answer == QMessageBox.Yes
 

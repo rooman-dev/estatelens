@@ -13,6 +13,8 @@ are the same as for cv2.imread and cv2.imwrite.
 
 from contextlib import contextmanager
 from pathlib import Path
+import os
+import tempfile
 
 import cv2
 import numpy as np
@@ -48,14 +50,20 @@ def write_image(path, image, params=()):
     ok, data = cv2.imencode(Path(path).suffix, image, list(params))
     if not ok:
         raise ValueError(f"could not encode {Path(path).name}")
-    with writing(path), open(path, "wb") as f:      # not tofile(): that hides the cause of an error
-        try:
-            f.write(data)
-            f.flush()
-        except OSError:                             # disk full: don't leave half a photo behind
-            f.close()
-            Path(path).unlink(missing_ok=True)
-            raise
+    path = Path(path)
+    with writing(path):
+        # Same directory keeps the rename atomic, including on a different output drive.
+        with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as f:
+            temporary = Path(f.name)
+            try:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+                f.close()
+                os.replace(temporary, path)
+            finally:
+                f.close()
+                temporary.unlink(missing_ok=True)
 
 
 def imwrite_any(path, image, params=()):

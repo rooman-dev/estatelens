@@ -1,6 +1,8 @@
 """Failures are reported as they are: amber rows, checks before a run, plain messages, Urdu paths."""
 
 import errno
+import json
+from contextlib import closing
 import os
 import shutil
 import subprocess
@@ -17,7 +19,7 @@ import cv2
 import numpy as np
 from PySide6.QtWidgets import QApplication
 
-from core import memory_guard, preflight
+from core import memory_guard, preflight, scheduler
 from core.image_io import WriteError, imwrite_any, write_image
 from core.prototype import NO_EXIF_WARNING, unsupported_warning
 from processing import datashield
@@ -62,6 +64,7 @@ class RunTests(TempFolder):
         self.web = self.patch("ui.main_window.datashield.web_step", return_value=SimpleNamespace(exif_copied=True))
         self.tone = self.patch("ui.main_window.tonesync.tone_step", side_effect=lambda items, web_export: {
             item["name"]: ("skipped", "group", None) for item in items})
+        self.patch("core.scheduler.DEFAULT_DB", new=self.dir / "jobs.db")
         self.window = MainWindow()
         self.addCleanup(self.window.close)
 
@@ -88,6 +91,85 @@ class RunTests(TempFolder):
     def state(self, i):
         item = self.window.bracket_items[i]
         return self.window.list.itemDelegate()._parse(self.window.list.indexFromItem(item))["state"]
+
+    def jobs(self):
+        with closing(scheduler.connect(scheduler.DEFAULT_DB)) as conn:
+            return conn.execute("SELECT * FROM jobs ORDER BY job_id").fetchall()
+
+    def cancel_after_one(self):
+        self.scan(3)
+        self.window.use_output_folder(str(self.dir / "custom"))
+        self.window.contrast.setValue(210)
+        self.window.tone_sync.setChecked(True)
+
+        def stop(*args):
+            self.window._worker.cancel()
+            return self.sky.return_value
+        self.sky.side_effect = stop
+        self.assertEqual(self.process(), ["done", "ready", "ready"])
+        self.sky.side_effect = None
+        self.assertIn("You can resume later", self.window.status.text())
+        rows = self.jobs()
+        self.assertEqual([r["status"] for r in rows], ["complete", "pending", "pending"])
+        return rows
+
+    def reopen(self, choice):
+        self.window.close()
+        self.window = MainWindow()
+        self.addCleanup(self.window.close)
+        with mock.patch.object(self.window, "ask_resume", return_value=choice) as prompt:
+            self.window.set_input(self.dir)
+            self.wait()
+        prompt.assert_called_once()
+        self.assertEqual(prompt.call_args.args[0].done, {0})
+        self.assertEqual([self.state(i) for i in range(3)], ["done"] * 3)
+        self.assertEqual(self.window.progress.value(), 3)
+
+    def test_resume_after_cancel_uses_original_settings_and_finished_rows(self):
+        rows = self.cancel_after_one()
+        first = Path(rows[0]["output_path"])
+        before = first.stat().st_mtime_ns
+        self.reopen("resume")
+        self.assertEqual(first.stat().st_mtime_ns, before)
+        self.assertEqual(self.sky.call_count, 3)
+        self.assertFalse(self.window.align.isChecked())
+        self.assertEqual(self.window.post_settings(), (2.1, 1.1))
+        self.assertEqual(self.window.output_dir, first.parent)
+        self.assertEqual([item["index"] for item in self.tone.call_args.args[0]], [0, 1, 2])
+        self.assertEqual([r["status"] for r in self.jobs()], ["complete"] * 3)
+
+    def test_resume_after_crash_retries_running_even_if_output_exists(self):
+        rows = self.cancel_after_one()
+        with closing(scheduler.connect(scheduler.DEFAULT_DB)) as conn:
+            scheduler.set_status(conn, rows[1]["job_id"], "running")
+        stale = Path(rows[1]["output_path"])
+        stale.write_bytes(b"interrupted")
+        self.reopen("resume")
+        self.assertTrue(stale.read_bytes().startswith(b"\xff\xd8"))
+        with closing(scheduler.connect(scheduler.DEFAULT_DB)) as conn:
+            states = conn.execute("SELECT new_status FROM runs WHERE job_id=? ORDER BY run_id",
+                                  (rows[1]["job_id"],)).fetchall()
+        self.assertEqual([r[0] for r in states], ["pending", "running", "pending", "running", "complete"])
+
+    def test_start_over_resets_same_ids_and_processes_every_bracket(self):
+        rows = self.cancel_after_one()
+        self.reopen("restart")
+        new = self.jobs()
+        self.assertEqual([r["job_id"] for r in rows], [r["job_id"] for r in new])
+        self.assertEqual([r["status"] for r in new], ["complete"] * 3)
+        self.assertEqual(self.sky.call_count, 4)
+        self.assertTrue(json.loads(new[0]["settings"])["align"])
+
+    def test_failed_rename_keeps_previous_jpeg_and_records_failure(self):
+        self.scan(1)
+        out = self.dir / "fused" / "f00_fused.jpg"
+        out.parent.mkdir(exist_ok=True)
+        out.write_bytes(b"previous")
+        with mock.patch("core.image_io.os.replace", side_effect=FULL):
+            self.assertEqual(self.process(), ["failed"])
+        self.assertEqual(out.read_bytes(), b"previous")
+        self.assertEqual(self.jobs()[0]["status"], "failed")
+        self.assertEqual(list(out.parent.glob("*.tmp")), [])
 
     def test_mixed_shoot_single_skips_fusion_and_uses_output_steps(self):
         imwrite_any(self.dir / "solo.jpg", photo())

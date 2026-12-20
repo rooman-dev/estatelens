@@ -136,17 +136,26 @@ def connect(db_path):
 
 def set_status(conn, job_id, new_status, **fields):
     """Change a job's status and log the transition, in one transaction."""
-    with conn:  # commits on success, rolls back on error
-        old_status = conn.execute("SELECT status FROM jobs WHERE job_id = ?", (job_id,)).fetchone()["status"]
-        columns = ", ".join(f"{name} = ?" for name in ["status", *fields])
-        conn.execute(f"UPDATE jobs SET {columns} WHERE job_id = ?", (new_status, *fields.values(), job_id))
-        conn.execute("INSERT INTO runs (job_id, old_status, new_status, timestamp) VALUES (?, ?, ?, ?)",
-                     (job_id, old_status, new_status, now()))
+    with conn:
+        transition(conn, job_id, new_status, **fields)
+
+
+def transition(conn, job_id, new_status, **fields):
+    """Log a transition inside the caller's transaction, e.g. when resetting a whole shoot."""
+    old_status = conn.execute("SELECT status FROM jobs WHERE job_id = ?", (job_id,)).fetchone()["status"]
+    columns = ", ".join(f"{name} = ?" for name in ["status", *fields])
+    conn.execute(f"UPDATE jobs SET {columns} WHERE job_id = ?", (new_status, *fields.values(), job_id))
+    conn.execute("INSERT INTO runs (job_id, old_status, new_status, timestamp) VALUES (?, ?, ?, ?)",
+                 (job_id, old_status, new_status, now()))
+
+
+# Desktop jobs need the desktop settings and shoot-wide finishing step.
+CLI_JOB = "json_extract(settings, '$.desktop_run') IS NULL"
 
 
 def recover_interrupted(conn):
     """A job still 'running' at launch can only mean the last run crashed mid-job."""
-    rows = conn.execute("SELECT job_id FROM jobs WHERE status = 'running'").fetchall()
+    rows = conn.execute(f"SELECT job_id FROM jobs WHERE status = 'running' AND {CLI_JOB}").fetchall()
     for row in rows:
         set_status(conn, row["job_id"], "pending")
     if rows:
@@ -154,7 +163,7 @@ def recover_interrupted(conn):
 
 
 def retry_failed(conn):
-    rows = conn.execute("SELECT job_id FROM jobs WHERE status = 'failed'").fetchall()
+    rows = conn.execute(f"SELECT job_id FROM jobs WHERE status = 'failed' AND {CLI_JOB}").fetchall()
     for row in rows:
         set_status(conn, row["job_id"], "pending", error=None)
     print(f"requeued {len(rows)} failed job(s)")
@@ -444,7 +453,8 @@ def run_job(conn, job):
 
 def process_pending(conn):
     while True:
-        job = conn.execute("SELECT * FROM jobs WHERE status = 'pending' ORDER BY job_id LIMIT 1").fetchone()
+        job = conn.execute(f"SELECT * FROM jobs WHERE status = 'pending' AND {CLI_JOB} "
+                           "ORDER BY job_id LIMIT 1").fetchone()
         if job is None:
             break
         run_job(conn, job)
@@ -535,7 +545,7 @@ def tone_sync_completed(conn, web_export):
 
     items, restored = [], set()
     for row in conn.execute("SELECT job_id, bracket_files, output_path FROM jobs "
-                            "WHERE status = 'complete' ORDER BY job_id"):
+                            f"WHERE status = 'complete' AND {CLI_JOB} ORDER BY job_id"):
         out = Path(row["output_path"])
         # A second run starts again from the version before tone matching, never on top of it.
         untoned = tonesync.untoned_path(out)
