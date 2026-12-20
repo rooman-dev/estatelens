@@ -87,7 +87,7 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 - Puts every bracket into a SQLite job queue (`data/estatelens.db`). If the laptop switches off, running it again continues from the unfinished job.
 - Records the outcome of every step (sky, web, memory fallback, tone, warnings) for each job.
 - Gives the same images as the desktop app.
-- The **memory guard** (`core/memory_guard.py`) switches a bracket to half size when full size won't fit in free memory, and refuses it with a clear message when half size won't fit either.
+- The **memory guard** (`core/memory_guard.py`) tries whole-image fusion first. When memory is low it chooses the largest full-resolution tile that fits, with 256 px overlap and a 1/8-scale guide. If even the smallest tile is too large, the bracket fails with a retry message. Half size is an explicit quick-preview option, off by default.
 - In the app, `core/preflight.py` checks before a run that the output folder can be written to and has enough free space. A write error during the run stops it with one reason.
 
 ## 9. DataShield: web export and privacy

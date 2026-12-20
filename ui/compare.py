@@ -119,9 +119,8 @@ class LineUpTask(QRunnable):
 class CompareCanvas(QWidget):
     """Before and after in the same place, split by a divider that follows the mouse.
 
-    The frame takes the processed photo's shape. Each photo is drawn whole, fitted into the
-    frame and never zoomed. Given a lined-up before photo (same size as after, from
-    line_up()) the two match pixel for pixel.
+    Both photos share the same zoom and pan in the processed photo's frame.
+    At fit, both are shown whole. The readout uses the processed photo's native size.
     """
 
     splitChanged = Signal(float)
@@ -178,7 +177,8 @@ class CompareCanvas(QWidget):
         w, h = self._after.width(), self._after.height()
         scale = min(area.width() / w, area.height() / h)
         fw, fh = w * scale, h * scale
-        return QRectF(area.center().x() - fw / 2, area.center().y() - fh / 2, fw, fh)
+        frame = QRectF(area.center().x() - fw / 2, area.center().y() - fh / 2, fw, fh)
+        return self.zoom.limit_fit(self, frame)
 
     # --- input ---
     def _follow(self, x):
@@ -300,6 +300,7 @@ class CompareCanvas(QWidget):
             p.setPen(QPen(QColor(T.TEXT), 2))
             p.setBrush(Qt.NoBrush)
             p.drawEllipse(c, r + 4, r + 4)
+        self.zoom.paint_percent(p, self)
 
 
 class _Card(QWidget):

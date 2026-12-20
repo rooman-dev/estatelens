@@ -60,7 +60,7 @@ from PySide6.QtWidgets import (
 
 from core import desktop_jobs, echolearn, scheduler
 from core.image_io import WriteError, imread_any, writing
-from core.memory_guard import choose_half_size
+from core.memory_guard import TILED_NOTE, choose_tile_size
 from core.preflight import bracket_bytes, check_output
 from core.prototype import (
     BRACKET_SIZE, CLAHE_CLIP, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
@@ -328,8 +328,9 @@ class ImagePane(QLabel):
         if self._image is None:
             return QRectF()
         size = self._image.size().scaled(self.size(), Qt.KeepAspectRatio)
-        return QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
-                      size.width(), size.height())
+        frame = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
+                       size.width(), size.height())
+        return self.zoom.limit_fit(self, frame) if self.zoom else frame
 
     def set_frames(self, frames):
         self.clear_image()
@@ -379,6 +380,7 @@ class ImagePane(QLabel):
         if self.zoom and self.zoom.factor != 1:
             image = self.zoom.full[self.zoom.views.index(self)] if self.zoom.full else self._image
             painter.drawImage(self.zoom.target(self.frame()), image)
+            self.zoom.paint_percent(painter, self)
             return
         t = self._fade.value
         if self._old is not None and t < 1.0:
@@ -389,6 +391,8 @@ class ImagePane(QLabel):
             self._draw_centred(painter, self._scaled, 0.985 + 0.015 * t)
         if t >= 1.0:
             self._old = None
+        if self.zoom:
+            self.zoom.paint_percent(painter, self)
 
     def _draw_centred(self, painter, pixmap, scale):
         ratio = pixmap.devicePixelRatio() or 1.0
@@ -401,7 +405,7 @@ class ImagePane(QLabel):
             return
         ratio = self.devicePixelRatioF()
         scaled = QPixmap.fromImage(self._image).scaled(
-            self.size() * ratio, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+            (self.frame().size() * ratio).toSize(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
         scaled.setDevicePixelRatio(ratio)
         self._scaled = scaled
         self.update()
@@ -620,7 +624,7 @@ class FuseWorker(QObject):
     fused_ready = Signal(int, object, object)
     # index, success, output name or error, middle-exposure path, output path
     bracket_done = Signal(int, bool, str, object, object)
-    fused_size_mode = Signal(int, bool)  # index, half size actually used (the memory guard may switch it)
+    fused_size_mode = Signal(int, bool)  # index, requested output resolution
     scene_ready = Signal(int, str)     # index, SceneSense label
     run_checked = Signal()               # the output folder is fine: processing starts now
     problem_found = Signal(int)          # index; an optional step failed, the photo itself is saved
@@ -713,9 +717,10 @@ class FuseWorker(QObject):
                 scheduler.set_status(conn, self.ids[i], "running")
             self.bracket_started.emit(i)
             try:
-                # Never start a fusion that won't fit in free memory: fall back to half size.
                 self.report(i, "memory", "running")
-                half_size, memory_note = choose_half_size(bracket, self.settings.half_size)
+                half_size = self.settings.half_size
+                tile_size = choose_tile_size(bracket, half_size)
+                memory_note = TILED_NOTE if tile_size else None
                 self.report(i, "memory", "done", memory_note or ("half size" if half_size else "full size fits"))
                 warnings = []
 
@@ -724,6 +729,10 @@ class FuseWorker(QObject):
 
                 if len(bracket) == 1:
                     image, perspective_note = prepare_single(middle_path, half_size, self.settings.straighten, progress)
+                elif tile_size:
+                    image, perspective_note, _, _ = scheduler.fuse_tiled_to_image(
+                        bracket, half_size, self.settings.align, tile_size,
+                        do_perspective=self.settings.straighten, warnings=warnings, progress=progress)
                 else:
                     image, perspective_note = fuse_to_image(
                         bracket, half_size, self.settings.align, self.settings.straighten, warnings,
@@ -772,7 +781,7 @@ class FuseWorker(QObject):
                     self.report(i, "tone", "skipped", "off")
                 note = f" · {straighten_note(perspective_note)}" + note if self.settings.straighten else note
                 if memory_note:
-                    warnings.append(memory_note)
+                    warnings.insert(0, memory_note)
                 prefix = "".join(f"⚠ {plain_warning(w).lstrip('⚠ ')} · " for w in warnings)
                 if conn:
                     # All requested JPEGs have been published before we mark this complete.
@@ -1099,13 +1108,9 @@ class MainWindow(QMainWindow):
         self.quality_summary = help_text("")
         self.quality_summary.setVisible(False)
         self.half_size = ToggleSwitch("Half size")
-        # On by default: full size needs ~3.6 GB for a 3 x 20 MP bracket, and half size is
-        # still larger than the 2048 px web copy. Unticked, the memory guard still falls back
-        # to half size for any bracket that would not fit in free memory.
-        self.half_size.setChecked(True)
-        self.half_size.setToolTip("Decode at half resolution. Untick for full-size outputs; brackets "
-                                  "that would not fit in free memory are still made at half size, "
-                                  "and their row says so.")
+        self.half_size.setChecked(False)
+        self.half_size.setToolTip("Use half resolution for a quick preview. Leave off for full-size output. "
+                                  "Large brackets use tiles when memory is low.")
         self.align = ToggleSwitch("Align frames")
         self.align.setToolTip("Line up the exposures before merging, in case the camera moved slightly "
                               "between shots. Leave on unless shooting from a fixed tripod.")
@@ -1301,7 +1306,7 @@ class MainWindow(QMainWindow):
         inspect.setSpacing(2)
         inspect.addWidget(section_title("Processing"))
         inspect.addSpacing(6)
-        for toggle, note in ((self.half_size, "Faster, and uses far less memory."),
+        for toggle, note in ((self.half_size, "Quick preview at half resolution."),
                              (self.align, "Corrects small camera movement between shots."),
                              (self.straighten, "Makes walls and door frames vertical."),
                              (self.replace_skies, "A clear blue sky where real sky shows."),
@@ -1766,8 +1771,7 @@ class MainWindow(QMainWindow):
 
     @Slot(int, bool)
     def on_fused_size_mode(self, i, half_size):
-        """The size the output was really made at, for the preview caption (the guard may override
-        the requested size, so this, not the FuseSettings, is the record)."""
+        """Record the output resolution for the caption even if the switch changes later."""
         self._results_half_size[i] = half_size
 
     @Slot(int, object, object)

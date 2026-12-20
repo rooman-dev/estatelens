@@ -1,23 +1,11 @@
-"""Memory guard: never start a fusion that won't fit in free memory.
+"""Plan fusion at the requested resolution before decoding the bracket.
 
-    choose_half_size(bracket, want_half) -> (half_size, note or None)
-
-Before each bracket is fused, its memory need is estimated from the frame count
-and pixel count. If full size was asked for but won't fit in the memory that is
-actually free right now, that bracket is fused at half size instead and the note
-says why. A bracket that doesn't fit at half size either is refused (NotEnoughMemory).
-Running out of RAM on Windows means heavy swapping (the app freezes for
-minutes) or a crash; a half-size result is the better outcome.
-
-Half size loses nothing for the web copy: a 20 MP camera at half size is about
-2,600 px on the long edge, above DataShield's 2,048 px.
-
-The estimate is linear in pixels x frames (decoding and Mertens fusion both are).
-Measured 28 Nov 2026 on 4 real brackets (3-5 frames, 3 cameras), whole-image
-fusion + straightening + enhancement at half size: 58.5-66.8 MB of extra memory
-per frame per output megapixel, i.e. about 60 bytes per pixel per frame.
+Whole-image measurements on three cameras ranged from 58.5 to 66.8 MB per
+frame per megapixel. Tiling reduces Mertens scratch space, but decoding,
+registration, de-ghosting and the blend buffers still span the whole image.
 """
 
+from math import isqrt
 from pathlib import Path
 
 import cv2
@@ -31,8 +19,15 @@ SAFETY_FACTOR = 1.3             # covers the measured spread and other apps chan
 RESERVE_MB = 300                # left free for the app's own windows and the system
 
 
+# Keep both the planner and IronCore on the same blending and guide geometry.
+OVERLAP = 256
+GUIDE_FACTOR = 8
+TILED_NOTE = "full size (tiled, low memory)"
+TILES_TOO_LARGE = "Not enough memory even in tiles: close other apps and retry"
+
+
 class NotEnoughMemory(Exception):
-    """A bracket doesn't fit in memory even at half size. The message is written for the user."""
+    """The requested resolution does not fit. The message is written for the user."""
 
 
 def _header_size(path):
@@ -65,33 +60,56 @@ def frame_megapixels(path, half_size):
     return pixels / (4 if half_size else 1) / 1e6
 
 
+def _largest_frame_mp(bracket, half_size):
+    # A phone may switch lenses mid-bracket, and the sizes then differ.
+    return max(frame_megapixels(f["path"], half_size) for f in bracket)
+
+
 def estimate_mb(bracket, half_size):
-    """Extra memory (MB) the fusion of `bracket` needs, before the safety factor."""
-    # The largest frame decides: a phone may switch lens mid-bracket, and the sizes then differ.
-    megapixels = max(frame_megapixels(f["path"], half_size) for f in bracket)
-    return MB_PER_FRAME_MEGAPIXEL * megapixels * len(bracket)
+    """Whole-image fusion memory in MB before the safety factor."""
+    return MB_PER_FRAME_MEGAPIXEL * _largest_frame_mp(bracket, half_size) * len(bracket)
 
 
 def free_mb():
     return psutil.virtual_memory().available / 2**20
 
 
-def choose_half_size(bracket, want_half, available_mb=None):
-    """-> (half_size to use, note for the user or None).
-
-    Full size requested: used only if the estimate (with safety factor) fits in free
-    memory minus a reserve; otherwise half size, with a note giving the numbers.
-    Half size, requested or not, must fit too: if it doesn't, NotEnoughMemory is raised.
+def estimate_tiled_mb(megapixels, frames, tile_size):
+    """Peak before the safety factor. Float RGB frames cost 12 bytes/pixel each,
+    plus 16 for the RGB accumulator and feather weights. Allow 100 MB per frame
+    per tile MP for copies, pyramids, the guide and OpenCV work space. At 2048px
+    this predicts 1,684 and 3,138 MB vs 1,680 and 3,105 MB peak commit in the
+    local 3-frame IronCore benchmarks (8.2 and 36.2 MP).
     """
-    need = estimate_mb(bracket, half_size=False) * SAFETY_FACTOR
+    return (12 * frames + 16) * megapixels + 100 * frames * tile_size**2 / 1e6
+
+
+def choose_tile_size(bracket, want_half, available_mb=None, *, overlap=OVERLAP):
+    """Return 0 for whole-image fusion or the largest safe guide-aligned tile edge."""
+    frames = len(bracket)
+    megapixels = _largest_frame_mp(bracket, want_half)
+    need = MB_PER_FRAME_MEGAPIXEL * megapixels * frames
     free = (free_mb() if available_mb is None else available_mb) - RESERVE_MB
-    if not want_half and need <= free:
-        return False, None
-    if need / 4 > free:                 # half size has a quarter of the pixels
-        raise NotEnoughMemory(f"Not enough free memory: this bracket needs about {need / 4 / 1024:.1f} GB "
+    budget = free / SAFETY_FACTOR
+    if need <= budget:
+        return 0
+    if want_half:
+        raise NotEnoughMemory(f"Not enough free memory: this bracket needs about {need * SAFETY_FACTOR / 1024:.1f} GB "
                               f"even at half size, and {max(free, 0) / 1024:.1f} GB is free. "
                               "Close other programs and try again.")
-    if want_half:
-        return True, None
-    return True, (f"full size needs ~{need / 1024:.1f} GB, {max(free, 0) / 1024:.1f} GB free: "
-                  f"used half size")
+    if frames == 1:
+        raise NotEnoughMemory("Not enough memory for a full-size photo: close other apps and retry")
+
+    # Search in guide pixels. The two feather ramps must not overlap.
+    low = 0
+    high = isqrt(int(megapixels * 1e6)) // GUIDE_FACTOR
+    while low < high:
+        mid = (low + high + 1) // 2
+        if estimate_tiled_mb(megapixels, frames, mid * GUIDE_FACTOR) <= budget:
+            low = mid
+        else:
+            high = mid - 1
+    edge = low * GUIDE_FACTOR
+    if edge < 2 * overlap:
+        raise NotEnoughMemory(TILES_TOO_LARGE)
+    return edge

@@ -210,19 +210,47 @@ class RunTests(TempFolder):
         self.assertEqual(self.process(), ["problem", "problem"])
         self.assertIn("0 processed, 2 with problems", self.window.status.text())
 
+    def test_low_memory_desktop_matches_whole_within_tiled_tolerance(self):
+        from processing import lumamerge
+
+        self.addCleanup(cv2.setNumThreads, cv2.getNumThreads())
+        cv2.setNumThreads(1)
+        scene = cv2.resize(photo(), (1200, 900), interpolation=cv2.INTER_CUBIC)
+        scene[100:400, 500:850] = [240, 230, 200]
+        for n, level in enumerate((0.5, 1., 1.5)):
+            frame = np.clip(scene * level, 0, 255).astype(np.uint8)
+            imwrite_any(self.dir / f"f{n}.jpg", frame)
+        self.window.set_input(self.dir)
+        self.wait()
+        self.window.straighten.setChecked(False)
+        free = self.patch("core.memory_guard.free_mb", return_value=10000)
+        self.assertEqual(self.process(), ["done"])
+        output = self.window.results[0][1]
+        whole = cv2.imread(str(output))
+        free.return_value = memory_guard.RESERVE_MB + 180
+        align = self.patch("processing.lumamerge.align_frames", wraps=lumamerge.align_frames)
+        deghost = self.patch("processing.lumamerge.remove_ghosts", wraps=lumamerge.remove_ghosts)
+        merge = self.patch("core.scheduler.mertens", wraps=scheduler.mertens)
+        self.assertEqual(self.process(), ["done"])
+        align.assert_called_once()
+        deghost.assert_called_once()
+        merge.assert_called_once()
+        self.assertGreaterEqual(merge.call_args.args[1], 2 * scheduler.OVERLAP)
+        self.assertIn(memory_guard.TILED_NOTE, self.window.bracket_items[0].text())
+        tiled = cv2.imread(str(output))
+        self.assertEqual(tiled.shape, whole.shape)
+        # Same level tolerances as test_tiled_fusion, here after enhancement and JPEG encoding.
+        diff = cv2.absdiff(tiled, whole)
+        self.assertLess(float(diff.mean()), 8.)
+        self.assertLess(float(np.percentile(diff, 95)), 20.)
+
     def test_a_failed_bracket_does_not_stop_the_run(self):
         self.scan(3)
-        real = memory_guard.choose_half_size
-        calls = iter([None, memory_guard.NotEnoughMemory("Not enough free memory: x."), None])
-
-        def choose(bracket, want):
-            error = next(calls)
-            if error:
-                raise error
-            return real(bracket, want)
-        self.patch("ui.main_window.choose_half_size", side_effect=choose)
+        self.patch("core.memory_guard.free_mb", side_effect=[10000, memory_guard.RESERVE_MB, 10000])
         self.assertEqual(self.process(), ["done", "failed", "done"])
         self.assertIn("Done: 2 processed, 1 failed.", self.window.status.text())
+        self.assertIn(memory_guard.TILES_TOO_LARGE, self.window.bracket_items[1].text())
+        self.assertEqual(self.jobs()[1]["error"], memory_guard.TILES_TOO_LARGE)
 
     def test_write_error_stops_the_run_with_one_reason(self):
         self.scan(3)

@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication
 
 from core import echolearn
 from core.image_io import imread_any, imwrite_any
-from core.memory_guard import choose_half_size
+from core.memory_guard import choose_tile_size
 from core.prototype import enhance_and_save, find_frames, fuse_to_image, group_brackets
 from processing import aeroswap, tonesync
 from processing.sky_replace import read_rgb
@@ -55,7 +55,7 @@ class UrduPathTests(unittest.TestCase):
         for n, level in enumerate((0.5, 1.0, 1.5)):
             self.assertTrue(imwrite_any(self.dir / f"f{n}.jpg", photo(level)))
         (bracket,), _warnings = group_brackets(find_frames(self.dir))
-        self.assertEqual(choose_half_size(bracket, False, available_mb=100_000), (False, None))
+        self.assertEqual(choose_tile_size(bracket, False, available_mb=100_000), 0)
         out = self.dir / "fused" / "f0_fused.jpg"
         out.parent.mkdir()
         image, _note = fuse_to_image(bracket, False, True)

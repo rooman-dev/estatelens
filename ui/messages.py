@@ -10,6 +10,7 @@ import logging
 import re
 
 from core.image_io import WriteError
+from core.memory_guard import NotEnoughMemory
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +70,8 @@ def plain_error(error):
     text = str(error).strip()
     name = type(error).__name__
     log.warning("%s: %s", name, text)
+    if isinstance(error, NotEnoughMemory):
+        return text
     if isinstance(error, MemoryError):
         return _NO_MEMORY
     if isinstance(error, OSError):

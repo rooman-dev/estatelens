@@ -1,6 +1,9 @@
 """Cursor-anchored zoom shared by one or more preview widgets."""
 
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, Signal
+from PySide6.QtGui import QColor
+
+MAX_SCALE = 2.0
 
 
 class Zoom(QObject):
@@ -16,7 +19,7 @@ class Zoom(QObject):
 
     def reset(self, sizes=()):
         self.sizes = sizes
-        self.factor = 1.0
+        self._factor = 1.0
         self.offset = QPointF()
         self.drag = None
         self.full = None
@@ -25,9 +28,59 @@ class Zoom(QObject):
         for view in self.views:
             view.update()
 
+    def fit_scale(self, view):
+        """Physical screen pixels per native image pixel at fit."""
+        width = self.sizes[self.views.index(view)][0]
+        return view.frame().width() * view.devicePixelRatioF() / width
+
+    def limit_fit(self, view, frame):
+        """Even a tiny image in a large window must stay at or below 200%."""
+        if self.sizes:
+            maximum = MAX_SCALE * self.sizes[self.views.index(view)][0] / view.devicePixelRatioF()
+            if frame.width() > maximum:
+                centre = frame.center()
+                frame.setSize(frame.size() * (maximum / frame.width()))
+                frame.moveCenter(centre)
+        return frame
+
+    def max_factor(self):
+        # Cropping or half-size output can make the two native resolutions different.
+        scale = max(self.fit_scale(view) for view in self.views)
+        return max(1., MAX_SCALE / scale) if scale else 1.
+
+    @property
+    def factor(self):
+        # Re-evaluate after resizing the panes or moving to a higher-DPI display.
+        return min(self._factor, self.max_factor()) if self.sizes else 1.
+
+    def percent(self, view):
+        return round(100 * self.factor * self.fit_scale(view))
+
+    def paint_percent(self, painter, view):
+        if not self.sizes:
+            return
+        painter.save()
+        painter.setOpacity(1)
+        font = view.font()
+        font.setPixelSize(12)
+        font.setBold(True)
+        painter.setFont(font)
+        box = QRectF(view.width() - 68, view.height() - 34, 58, 24)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(12, 18, 25, 205))
+        painter.drawRoundedRect(box, 6, 6)
+        painter.setPen(Qt.white)
+        painter.drawText(box, Qt.AlignCenter, f"{self.percent(view)}%")
+        painter.restore()
+
+    def bounded_offset(self):
+        bound = max(0., (self.factor - 1) / 2)
+        return QPointF(*(min(bound, max(-bound, v)) for v in (self.offset.x(), self.offset.y())))
+
     def target(self, frame):
         size = frame.size() * self.factor
-        centre = frame.center() + QPointF(self.offset.x() * frame.width(), self.offset.y() * frame.height())
+        offset = self.bounded_offset()
+        centre = frame.center() + QPointF(offset.x() * frame.width(), offset.y() * frame.height())
         return QRectF(centre.x() - size.width()/2, centre.y() - size.height()/2, size.width(), size.height())
 
     def eventFilter(self, view, event):
@@ -41,17 +94,17 @@ class Zoom(QObject):
         pos = event.position()
         if kind in (QEvent.Wheel, QEvent.MouseButtonDblClick):
             if kind == QEvent.Wheel:
-                factor = max(1., min(64., self.factor * 1.25 ** (event.angleDelta().y() / 120)))
+                factor = max(1., self.factor * 1.25 ** (event.angleDelta().y() / 120))
             else:
-                width = self.sizes[self.views.index(view)][0]
-                factor = width / (frame.width() * view.devicePixelRatioF()) if self.factor == 1 else 1.
+                factor = 1 / self.fit_scale(view) if self.factor == 1 else 1.
+            factor = min(factor, self.max_factor())
             if factor == 1:
                 self.reset(self.sizes)
                 return True
             delta = pos - frame.center()
             anchor = QPointF(delta.x() / frame.width(), delta.y() / frame.height())
             self.offset = anchor + (self.offset - anchor) * (factor / self.factor)
-            self.factor = factor
+            self._factor = factor
             if factor > 1 and self.full is None and not self.loading:
                 self.requested.emit()
         elif kind == QEvent.MouseButtonPress and event.button() == Qt.LeftButton and self.factor > 1:
@@ -65,8 +118,7 @@ class Zoom(QObject):
             if kind == QEvent.MouseButtonRelease:
                 self.drag = None
             return False
-        bound = max(0., (self.factor - 1) / 2)
-        self.offset = QPointF(*(min(bound, max(-bound, v)) for v in (self.offset.x(), self.offset.y())))
+        self.offset = self.bounded_offset()
         for widget in self.views:
             widget.update()
         return True

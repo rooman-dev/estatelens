@@ -150,7 +150,7 @@ class WindowTests(unittest.TestCase):
             for toggle in (window.half_size, window.align, window.straighten,
                            window.replace_skies, window.web_export, window.tone_sync):
                 self.assertIsInstance(toggle, QCheckBox)
-            self.assertTrue(window.half_size.isChecked())
+            self.assertFalse(window.half_size.isChecked())
             self.assertFalse(window.tone_sync.isChecked())
             window.tone_sync.setChecked(True)
             self.assertTrue(window.tone_sync.isChecked())
@@ -324,6 +324,16 @@ class CompareTests(unittest.TestCase):
         canvas.set_images(before, after)
         return canvas
 
+    def test_zoom_cap_tracks_native_pixels_when_resized(self):
+        canvas = self.canvas()
+        canvas.zoom.reset(((1200, 800),))
+        canvas.zoom._factor = 10
+        canvas.resize(900, 600)
+        self.assertAlmostEqual(canvas.zoom.target(canvas.frame()).width() * canvas.devicePixelRatioF(), 2400)
+        canvas.zoom.reset(((60, 40),))
+        self.assertAlmostEqual(canvas.frame().width() * canvas.devicePixelRatioF(), 120)
+        self.assertEqual(canvas.zoom.percent(canvas), 200)
+
     def test_divider_follows_the_mouse_without_a_click(self):
         canvas = self.canvas()
         frame = canvas.frame()
@@ -397,6 +407,12 @@ class CompareTests(unittest.TestCase):
             app.processEvents()
             self.assertEqual([image.width() for image in window.zoom.full], [2000, 2000])
             self.assertEqual(window._preview_cache[0][0].width(), 1200)
+            for _ in range(30):
+                QApplication.sendEvent(pane, wheel)
+            self.assertEqual(max(window.zoom.percent(view) for view in window.zoom.views), 200)
+            for view in window.zoom.views:
+                self.assertLessEqual(window.zoom.percent(view), 200)
+                view.grab()  # exercise the corner labels
             window.open_compare(0)
             self.assertIsNone(window.zoom.full)
             canvas = window._compare.canvas
@@ -411,6 +427,11 @@ class CompareTests(unittest.TestCase):
             self.assertTrue(window._detail_pool.waitForDone(5000))
             app.processEvents()
             self.assertEqual(canvas.zoom.full[1].width(), 2000)
+            self.assertEqual(canvas.zoom.percent(canvas), 100)
+            for _ in range(10):
+                QApplication.sendEvent(canvas, wheel)
+            self.assertEqual(canvas.zoom.percent(canvas), 200)
+            canvas.grab()
             QApplication.sendEvent(canvas, double)
             self.assertIsNone(canvas.zoom.full)
             window._compare.close()

@@ -49,27 +49,15 @@ from core.prototype import (CLAHE_CLIP, JPEG_ONLY_WARNING, JPEG_QUALITY, SATURAT
                             brighten_if_dark_room,
                             enhance, find_frames, group_brackets, is_jpeg_only, prepare_frames,
                             read_bias, read_exif, read_shot)
-from core.memory_guard import choose_half_size
+from core.memory_guard import GUIDE_FACTOR, OVERLAP, TILED_NOTE, choose_tile_size
 from core.truevertical import correct_perspective_with_diagnostics
 
 DEFAULT_DB = Path("data/estatelens.db")
 MEMORY_SAMPLE_SECONDS = 0.02
 # Tile edge in pixels; 0 disables tiling. An image that fits in one tile is fused whole.
 TILE_SIZE = 2048
-# Jobs fuse whole images by default, exactly like the desktop app. Measured 28 Nov 2026 on a
-# 3 x 20 MP bracket at half size: tiling saved 60 MB of 1157 MB (5%), took 2.3x longer
-# (25.0 s vs 10.8 s) and made the image ~7.8 levels brighter than the app's. Memory is
-# handled by the memory guard (half size when full size won't fit); --tile-size still
-# turns tiling on for very large images.
+# Zero lets the memory guard choose. An explicit CLI tile size limits the tile edge.
 DEFAULT_JOB_TILE_SIZE = 0
-# Large overlap because Mertens' coarse pyramid levels see far beyond a tile's edge,
-# so neighbouring tiles differ in low-frequency brightness near their borders.
-OVERLAP = 256
-# Tiles take their broad tone from a whole-image Mertens run at 1/GUIDE_FACTOR size.
-# Fused alone, each tile weights exposures by its own content (all sky vs. mostly
-# ground), which left a visible band in the Ladakh Valley sky that feathering
-# could not hide. At 1/8 the guide added ~93 MB transiently on a 36 MP bracket.
-GUIDE_FACTOR = 8
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS jobs (
@@ -84,7 +72,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     peak_memory_mb REAL,
     sky_result     TEXT,                   -- 'replaced', or why AeroSwap left the sky; NULL if not run
     web_result     TEXT,                   -- DataShield web export summary; NULL if not run
-    memory_note    TEXT,                   -- set when the memory guard fused at half size instead
+    memory_note    TEXT,                   -- set when memory pressure required tiled fusion
     tone_result    TEXT,                   -- ToneSync outcome when run with --tone-sync; NULL otherwise
     warnings       TEXT                    -- alignment, lens or exposure warnings for the user; NULL if none
 );
@@ -336,6 +324,33 @@ def mertens(images, tile_size, overlap, guide_factor=GUIDE_FACTOR):
     return accum, len(ys) * len(xs)
 
 
+def fuse_tiled_to_image(bracket, half_size, do_align, tile_size, overlap=OVERLAP, *,
+                        do_perspective=True, warnings=None, progress=None):
+    """Shared desktop and IronCore path. Only Mertens runs in overlapping tiles."""
+    info = {}
+    images = prepare_frames(bracket, half_size, do_align, warnings, progress, info)
+    height, width = images[0].shape[:2]
+    if progress:
+        progress("merge", "running", f"fusing in {tile_size} px tiles")
+    fused, tiles = mertens(images, tile_size, overlap)
+    del images
+    out = np.clip(fused * 255, 0, 255).astype(np.uint8)
+    del fused
+    if progress:
+        progress("merge", "done", f"{tiles} tiles merged")
+    note = None
+    if do_perspective:
+        if progress:
+            progress("straighten", "running", "")
+        out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"))
+        note = (f"perspective {diag['correction_deg']:.1f} deg"
+                if diag["applied"] else f"no perspective ({diag['reason']})")
+    if progress:
+        progress("straighten", "done" if do_perspective else "skipped", note or "off")
+        progress("enhance", "running", "checking for a dark room")
+    return brighten_if_dark_room(out), note, (width, height), tiles
+
+
 def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, saturation, tile_size, overlap,
                        replace_sky=False, web_export=False, warnings=None):
     """prototype.fuse_bracket with tiled Mertens; every other step is the same and runs on the whole image.
@@ -361,19 +376,10 @@ def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, satur
         out, note = prepare_single(path, half_size)
         height, width = out.shape[:2]
         tiles = 0
-        out = enhance(out, clahe_clip, saturation)
     else:
-        info = {}
-        images = prepare_frames(bracket, half_size, do_align, warnings, info=info)
-        height, width = images[0].shape[:2]
-        fused, tiles = mertens(images, tile_size, overlap)
-        del images
-        out = np.clip(fused * 255, 0, 255).astype(np.uint8)
-        del fused
-        out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"))
-        note = (f"perspective {diag['correction_deg']:.1f} deg"
-                if diag["applied"] else f"no perspective ({diag['reason']})")
-        out = enhance(brighten_if_dark_room(out), clahe_clip, saturation)
+        out, note, (width, height), tiles = fuse_tiled_to_image(
+            bracket, half_size, do_align, tile_size, overlap, warnings=warnings)
+    out = enhance(out, clahe_clip, saturation)
     if not cv2.imwrite(str(out_path), cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
                        [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]):
         raise OSError(f"could not write {out_path}")
@@ -410,19 +416,23 @@ def run_job(conn, job):
             raise FileNotFoundError(f"missing file(s): {', '.join(missing)}")
         bracket = [frame_from_path(p) for p in files]
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        # Never start a fusion that won't fit in free memory: fall back to half size.
-        half_size, memory_note = choose_half_size(bracket, settings["half_size"])
+        half_size = settings["half_size"]
+        overlap = settings.get("overlap", OVERLAP)
+        tile_size = settings.get("tile_size", 0)
+        automatic = choose_tile_size(bracket, half_size, overlap=overlap)
+        memory_note = TILED_NOTE if automatic else None
+        if automatic:
+            tile_size = min(tile_size or automatic, automatic)
         if memory_note:
             print(f"[job {job_id}] {memory_note}")
         warnings = []
         with memory:
-            # Jobs queued before tiling existed have no tile settings: fuse them whole, as queued.
             # Jobs queued before sky replacement existed have no replace_sky setting: run them as queued.
             # Likewise for replace_sky and web_export: older jobs run without those steps.
             _, _, tiles, sky, web = fuse_bracket_tiled(
                 bracket, output_path, half_size, settings["align"],
                 settings["clahe_clip"], settings["saturation"],
-                settings.get("tile_size", 0), settings.get("overlap", OVERLAP),
+                tile_size, overlap,
                 replace_sky=settings.get("replace_sky", False), web_export=settings.get("web_export", False),
                 warnings=warnings)
             if not settings.get("replace_sky", False):
@@ -611,8 +621,7 @@ def main():
     parser.add_argument("--clahe-clip", type=float, default=CLAHE_CLIP)
     parser.add_argument("--saturation", type=float, default=SATURATION)
     parser.add_argument("--tile-size", type=int, default=DEFAULT_JOB_TILE_SIZE,
-                        help=f"tile edge in pixels; default 0 fuses whole images like the desktop app. "
-                             f"Try {TILE_SIZE} only for very large images (saves little memory, slower)")
+                        help="maximum tile edge in pixels, or 0 to tile only when memory is low")
     parser.add_argument("--overlap", type=int, default=OVERLAP, help=f"tile overlap in pixels (default {OVERLAP})")
     parser.add_argument("--no-sky", action="store_true",
                         help="don't replace skies (by default AeroSwap replaces real sky with a clear blue "
