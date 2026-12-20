@@ -34,7 +34,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from core.image_io import imread_any, imwrite_any
+from core.image_io import imread_any, imwrite_any, write_image, writing
 
 CHECKPOINTS = Path(__file__).resolve().parents[1] / "models" / "checkpoints"
 V1_CHECKPOINT = CHECKPOINTS / "aeroswap_skyfinder_v1.ts"   # SkyFinder only (TorchScript)
@@ -381,15 +381,16 @@ def sky_step(rgb, out_path, exterior=_ASK_SCENESENSE, prob=None, model=None, qua
         exterior = scene_verdict(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
     result = replace_sky(rgb, exterior, prob=prob, model=model)
     if not result.applied:
-        nosky.unlink(missing_ok=True)
+        with writing(nosky):
+            nosky.unlink(missing_ok=True)
         return result
     temporary = out_path.with_name(out_path.stem + ".sky.tmp" + out_path.suffix)
     try:
-        if not imwrite_any(temporary, cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR),
-                           [cv2.IMWRITE_JPEG_QUALITY, quality]):
-            raise OSError(f"could not write sky version: {temporary}")
-        os.replace(out_path, nosky)        # keep the untouched output
-        os.replace(temporary, out_path)    # the main output now has the new sky
+        write_image(temporary, cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR),
+                    [cv2.IMWRITE_JPEG_QUALITY, quality])
+        with writing(out_path):
+            os.replace(out_path, nosky)        # keep the untouched output
+            os.replace(temporary, out_path)    # the main output now has the new sky
     finally:
         temporary.unlink(missing_ok=True)
     return result

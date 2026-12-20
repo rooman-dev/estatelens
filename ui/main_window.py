@@ -56,11 +56,13 @@ from PySide6.QtWidgets import (
 )
 
 from core import echolearn
-from core.image_io import imread_any
+from core.image_io import WriteError, imread_any, writing
 from core.memory_guard import choose_half_size
+from core.preflight import bracket_bytes, check_output
 from core.prototype import (
     BRACKET_SIZE, CLAHE_CLIP, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
     bracket_warnings, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
+    unsupported_warning,
 )
 from processing import aeroswap, datashield, tonesync
 from processing.quality_gate import check_bracket, flag_missing_exposure, plain_reasons
@@ -68,6 +70,7 @@ from processing.scenesense import classify_scene, is_exterior
 from processing.sky_replace import read_rgb
 from ui import motion
 from ui.compare import CompareDialog
+from ui.messages import plain_error, plain_warning, run_summary
 from ui.motion import Toast, Tween, fade_in, fade_window_in
 from ui.style import T, apply_theme
 from ui.widgets import (
@@ -338,7 +341,7 @@ class PreviewWorker(QObject):
             after = to_qimage(downscale(cv2.cvtColor(fused, cv2.COLOR_BGR2RGB)))
             self.ready.emit(self.index, before, after, (before_size, after_size), "")
         except Exception as e:
-            self.ready.emit(self.index, None, None, None, str(e))
+            self.ready.emit(self.index, None, None, None, plain_error(e))
         finally:
             self.finished.emit()
 
@@ -372,7 +375,7 @@ class SkyPreviewWorker(QObject):
             self.ready.emit(self.index, SkyPreview(verdict, probability, overlay, preview,
                                                    result.sky_fraction, result.reason), "")
         except Exception as e:
-            self.ready.emit(self.index, None, str(e))
+            self.ready.emit(self.index, None, plain_error(e))
         finally:
             self.finished.emit()
 
@@ -401,7 +404,7 @@ class SkyCompositeWorker(QObject):
                 raise ValueError(result.reason)
             self.ready.emit(self.index, to_qimage(result.image), self.sky_path, "")
         except Exception as e:
-            self.ready.emit(self.index, None, self.sky_path, str(e))
+            self.ready.emit(self.index, None, self.sky_path, plain_error(e))
         finally:
             self.finished.emit()
 
@@ -427,7 +430,7 @@ class SkySaveWorker(QObject):
                                       sky_path=self.sky_path)
             self.done.emit(self.index, self.output_path, "")
         except Exception as e:
-            self.done.emit(self.index, self.output_path, str(e))
+            self.done.emit(self.index, self.output_path, plain_error(e))
         finally:
             self.finished.emit()
 
@@ -445,14 +448,16 @@ class ScanWorker(QObject):
     @Slot()
     def run(self):
         try:
+            unsupported = unsupported_warning(self.folder)
+            skipped = [unsupported] if unsupported else []
             frames = find_frames(self.folder)
             if not frames:
-                self.finished.emit([], ["no RAW or TIFF files found"], "")
+                self.finished.emit([], skipped + ["No RAW, TIFF or JPEG photos found"], "")
                 return
             brackets, warnings = group_brackets(frames, self.frames_per_bracket)
-            self.finished.emit(brackets, warnings, "")
+            self.finished.emit(brackets, skipped + warnings, "")
         except Exception as e:
-            self.finished.emit([], [], str(e))
+            self.finished.emit([], [], plain_error(e))
 
 
 class QualitySignals(QObject):
@@ -471,12 +476,15 @@ class QualityTask(QRunnable):
         try:
             result = check_bracket(self.paths)
         except Exception as e:               # a fault in the check must not stop a good bracket
-            result = {"verdict": "warn", "reasons": [f"The quality check failed: {e}"], "metrics": {}}
+            result = {"verdict": "warn", "reasons": [f"The quality check failed: {plain_error(e)}"], "metrics": {}}
         self.signals.checked.emit(self.generation, self.index, result)
 
 
 class FuseWorker(QObject):
-    """Fuses brackets one at a time, reporting progress through signals.
+    """Processes brackets one at a time, reporting progress through signals.
+
+    Nothing starts unless the output folder can be written to and has room. A bracket that
+    fails doesn't stop the run, but a write error does: the next photo would fail the same way.
 
     `indices` limits the run to those brackets (re-fusing one after a cache miss);
     signals always carry the bracket's real index.
@@ -489,7 +497,10 @@ class FuseWorker(QObject):
     bracket_done = Signal(int, bool, str, object, object)
     fused_size_mode = Signal(int, bool)  # index, half size actually used (the memory guard may switch it)
     scene_ready = Signal(int, str)     # index, SceneSense label
-    finished = Signal(int, int, bool)  # fused, failed, cancelled
+    run_checked = Signal()               # the output folder is fine: processing starts now
+    problem_found = Signal(int)          # index; an optional step failed, the photo itself is saved
+    stopped = Signal(str)                # why the run ended early, in plain words; before finished
+    finished = Signal(int, int, bool)  # processed (with or without problems), failed, cancelled
     tone_done = Signal(object)         # {bracket index: row note} after the whole-shoot tone step
     # index, step id (see PIPELINE_STEPS), status (running, done, skipped, failed, waiting), note.
     # Reporting only: nothing in the pipeline reads it back.
@@ -523,18 +534,19 @@ class FuseWorker(QObject):
     @Slot()
     def run(self):
         fused = failed = 0
+        stop = None       # why the run can't go on, in plain words
         tone_items = []   # written outputs, for the whole-shoot tone step at the end
         try:
-            self.out_dir.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            for i in self.indices:
-                self.bracket_done.emit(i, False, str(e), None, None)
-            self.finished.emit(0, len(self.indices), False)
+            check_output(self.out_dir, self.space_needed())
+        except Exception as e:
+            self.stopped.emit(plain_error(e))
+            self.finished.emit(0, 0, False)
             return
+        self.run_checked.emit()
 
         for i in self.indices:
             bracket = self.brackets[i]
-            if self._cancelled:
+            if self._cancelled or stop:
                 break
             # Same ordering as prototype.main(): dark to bright when EXIF allows it.
             if all(brightness(f) is not None for f in bracket):
@@ -561,10 +573,13 @@ class FuseWorker(QObject):
                 enhanced = enhance_and_save(image, out_path, self.clahe_clip, self.saturation)
                 self.report(i, "enhance", "done", out_path.name)
             except Exception as e:
+                reason = plain_error(e)
                 if self._running_step is not None and self._running_step[0] == i:
-                    self.report(i, self._running_step[1], "failed", str(e))
+                    self.report(i, self._running_step[1], "failed", reason)
                 failed += 1
-                self.bracket_done.emit(i, False, str(e), None, None)
+                self.bracket_done.emit(i, False, reason, None, None)
+                if isinstance(e, WriteError):
+                    stop = reason
             else:
                 group = tonesync.UNSURE_GROUP   # ToneSync group; unclassified brackets are left alone
                 self.report(i, "scene", "running")
@@ -578,8 +593,9 @@ class FuseWorker(QObject):
                 except Exception:
                     # Unclassified: EchoLearn just skips this bracket.
                     self.report(i, "scene", "skipped", "couldn't classify")
+                errors = []
                 note, _final = finish_output(enhanced, out_path, middle_path,
-                                             self.replace_sky, self.web_export,
+                                             self.replace_sky, self.web_export, errors=errors,
                                              progress=lambda step, status, note, i=i: self.report(
                                                  i, step, status, note))
                 if self.tone_sync:
@@ -590,36 +606,61 @@ class FuseWorker(QObject):
                 if memory_note:
                     note = f" · {memory_note}" + note
                 if warnings:
-                    note = "".join(f" · {w}" for w in warnings) + note
+                    note = "".join(f" · {plain_warning(w)}" for w in warnings) + note
                 fused += 1
                 tone_items.append({"name": out_path.stem, "out_path": out_path, "source_path": middle_path,
                                    "group": group, "index": i})
                 self.bracket_done.emit(i, True, out_path.name + note, middle_path, out_path)
-        if self.tone_sync and not self._cancelled and tone_items:
+                if errors:
+                    self.problem_found.emit(i)
+                stop = next((plain_error(e) for e in errors if isinstance(e, WriteError)), None)
+        if self.tone_sync and not self._cancelled and not stop and tone_items:
             for item in tone_items:
                 self.report(item["index"], "tone", "running", "whole shoot")
-            notes = self.run_tone_step(tone_items)
+            notes, error = self.run_tone_step(tone_items)
             for index, row_note in notes.items():
-                self.report(index, "tone", "failed" if "failed" in row_note else "done", row_note)
+                self.report(index, "tone", "failed" if error else "done", row_note)
             self.tone_done.emit(notes)
+            if error:
+                for index in notes:
+                    self.problem_found.emit(index)
+                if isinstance(error, WriteError):
+                    stop = plain_error(error)
         elif self.tone_sync:
             for item in tone_items:
-                self.report(item["index"], "tone", "skipped", "cancelled")
+                self.report(item["index"], "tone", "skipped", "the run stopped early" if stop else "cancelled")
+        if stop:
+            self.stopped.emit(stop)
         self.finished.emit(fused, failed, self._cancelled)
 
+    def space_needed(self):
+        """Estimated bytes this run adds to the disk. Files from an earlier run are overwritten."""
+        needed = 0
+        for i in self.indices:
+            bracket = self.brackets[i]
+            out = self.out_dir / f"{bracket[0]['path'].stem}_fused.jpg"
+            needed += bracket_bytes(bracket, 1 + self.replace_sky + self.tone_sync, self.web_export,
+                                    self.settings.half_size)
+            for old in (out, aeroswap.nosky_path(out), tonesync.untoned_path(out), datashield.web_path(out)):
+                if old.is_file():
+                    needed -= old.stat().st_size
+        return needed
+
     def run_tone_step(self, items):
-        """Whole-shoot ToneSync after every bracket is written; returns {index: row note}."""
+        """Whole-shoot ToneSync after every bracket is written; returns ({index: row note}, error or None)."""
         try:
             outcome = tonesync.tone_step(items, web_export=self.web_export)
         except Exception as e:  # outputs stay as written; report on every row
-            return {item["index"]: f"tone step failed: {e}" for item in items}
-        return {item["index"]: tonesync.short_note(*outcome[item["name"]]) for item in items}
+            note = f"tone matching didn't finish: {plain_error(e)}"
+            return {item["index"]: note for item in items}, e
+        return {item["index"]: tonesync.short_note(*outcome[item["name"]]) for item in items}, None
 
 
 class PostWorker(QObject):
     """Re-runs only enhance_and_save() on a cached fused image, then builds the After preview."""
 
     done = Signal(int, object, float, str)  # index, after QImage, seconds taken, error ("" if none)
+    redone = Signal(int, bool, str)         # index, whether sky and web export worked, row text; before done
     finished = Signal()
 
     def __init__(self, index, image, clahe_clip, saturation, out_path, source_path=None,
@@ -640,13 +681,15 @@ class PostWorker(QObject):
         try:
             out = enhance_and_save(self.image, self.out_path, self.clahe_clip, self.saturation)
             # Rewriting the JPEG drops a replaced sky and outdates the web copy: redo both.
-            _note, out = finish_output(out, self.out_path, self.source_path or self.out_path,
-                                       self.replace_sky, self.web_export)
+            errors = []
+            note, out = finish_output(out, self.out_path, self.source_path or self.out_path,
+                                      self.replace_sky, self.web_export, errors=errors)
+            self.redone.emit(self.index, not errors, Path(self.out_path).name + note)
             # Build the preview from the array we already have instead of re-reading the JPEG.
             after = to_qimage(downscale(out))
             self.done.emit(self.index, after, time.perf_counter() - start, "")
         except Exception as e:
-            self.done.emit(self.index, None, 0.0, str(e))
+            self.done.emit(self.index, None, 0.0, plain_error(e))
         finally:
             self.finished.emit()
 
@@ -672,16 +715,28 @@ def straighten_note(note):
     return "not straightened"
 
 
-def finish_output(enhanced, out_path, source_path, replace_sky, web_export, progress=None):
-    """The steps after the fused JPEG is written: AeroSwap sky step, then DataShield web export.
+def finish_output(enhanced, out_path, source_path, replace_sky, web_export, progress=None, errors=None):
+    """The steps after the processed JPEG is written: AeroSwap sky step, then DataShield web export.
 
     Returns (short note for the list row, final RGB image). A failing step is
-    reported in the note; the fused JPEG already on disk is kept either way.
+    reported in the note and its exception added to the list `errors`, if given; the
+    processed JPEG already on disk is kept either way.
     `progress`, if given, is told as each step starts and ends (see FuseWorker.step_changed).
     """
     report = progress or (lambda step, status, note="": None)
-    tonesync.remove_untoned(out_path)   # the output was just rewritten: any _untoned copy is stale
+    errors = [] if errors is None else errors
     final, notes = enhanced, []
+
+    def clean(remove):
+        """Delete an older run's copy, which no longer matches the output."""
+        try:
+            with writing(out_path):
+                remove(out_path)
+        except WriteError as e:
+            notes.append(f"an older copy couldn't be removed: {plain_error(e)}")
+            errors.append(e)
+
+    clean(tonesync.remove_untoned)      # the output was just rewritten: any _untoned copy is stale
     if replace_sky:
         report("sky", "running", "looking for real sky")
         try:
@@ -694,23 +749,27 @@ def finish_output(enhanced, out_path, source_path, replace_sky, web_export, prog
                 notes.append(f"sky kept ({aeroswap.short_reason(result.reason)})")
                 report("sky", "done", f"kept: {aeroswap.short_reason(result.reason)}")
         except Exception as e:
-            notes.append(f"sky step failed: {e}")
-            report("sky", "failed", str(e))
+            reason = plain_error(e)
+            notes.append(f"sky replacement failed: {reason}")
+            report("sky", "failed", reason)
+            errors.append(e)
     else:
-        aeroswap.remove_stale_nosky(out_path)
+        clean(aeroswap.remove_stale_nosky)
         report("sky", "skipped", "off")
     if web_export:
         report("web", "running", "resizing, removing GPS")
         try:
             exported = datashield.web_step(final, source_path, out_path)
-            notes.append("web ✓" if exported.exif_copied else "web ✓ (no metadata)")
+            notes.append("web ✓" if exported.exif_copied else "web ✓ (saved without camera details)")
             report("web", "done", "web copy saved" if exported.exif_copied
                    else "web copy saved, without camera details")
         except Exception as e:
-            notes.append(f"web export failed: {e}")
-            report("web", "failed", str(e))
+            reason = plain_error(e)
+            notes.append(f"web copy failed: {reason}")
+            report("web", "failed", reason)
+            errors.append(e)
     else:
-        datashield.remove_web(out_path)
+        clean(datashield.remove_web)
         report("web", "skipped", "off")
     return "".join(f" · {n}" for n in notes), final
 
@@ -748,6 +807,9 @@ class MainWindow(QMainWindow):
         self.brackets = []
         self.bracket_items = []  # header QListWidgetItem per bracket
         self.results = {}        # bracket index -> (middle exposure path, fused path)
+        self._run_indices = []   # brackets of the current or last run
+        self._problems = set()   # its brackets where an optional step failed
+        self._fail_reasons, self._stop_reason = [], ""
         self._thread = None
         self._worker = None
         self._busy = False
@@ -920,7 +982,7 @@ class MainWindow(QMainWindow):
         self.before_caption.setObjectName("PaneCaption")
         self.after_caption = ElidedLabel("After")
         self.after_caption.setObjectName("PaneCaption")
-        self.preview_status = QLabel("Fuse a bracket, or click one that is already done.")
+        self.preview_status = QLabel("Process a bracket, or click one that is already done.")
         self.preview_status.setObjectName("PreviewCaptionLabel")
         self.preview_status.setWordWrap(True)
         self.sky_button = AnimatedButton("Preview sky")
@@ -1257,9 +1319,9 @@ class MainWindow(QMainWindow):
         self.frames_per_bracket.setVisible(no_exif)
         for w in warnings:
             if w.startswith(DAMAGED_FILE):
-                self.add_item(w, FAIL_COLOR)      # no ⚠ in front: drawn as a red error row
+                self.add_item(plain_warning(w), FAIL_COLOR)      # no ⚠ in front: drawn as a red error row
             else:
-                self.add_item(f"⚠ {w}", WARNING_COLOR)
+                self.add_item(f"⚠ {plain_warning(w)}", WARNING_COLOR)
         for i, bracket in enumerate(brackets, 1):
             exposures = ", ".join(describe_exposure(f, bracket) for f in bracket)
             # Tag the header and its file rows with the bracket index, so clicking
@@ -1270,6 +1332,7 @@ class MainWindow(QMainWindow):
             for f in bracket:
                 self.add_item(f"      {f['path'].name}", index=i - 1)
         self.progress.setMaximum(max(len(brackets), 1))
+        self.progress.ranged = bool(brackets)     # nothing found: no "0 / 1 brackets"
         self.progress.setValue(0)
         self.status.setText("Checking the photos…" if brackets else "Nothing to process.")
         self.start_quality_checks()
@@ -1351,12 +1414,8 @@ class MainWindow(QMainWindow):
         indices = self.processable()
         if not indices:
             return
-        for i in indices:
-            item = self.bracket_items[i]
-            item.setText(item.text().split("  —")[0])
-            item.setForeground(self.list.palette().text().color())
-        self.clear_previews()  # these outputs are about to be overwritten
         self._refusing_one = False
+        self.status.setText("Checking the output folder…")
         self.progress.setMaximum(len(indices))
         self.progress.setValue(0)
         self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
@@ -1364,6 +1423,40 @@ class MainWindow(QMainWindow):
                                      replace_sky=self.replace_skies.isChecked(),
                                      web_export=self.web_export.isChecked(),
                                      tone_sync=self.tone_sync.isChecked()))
+
+    @Slot()
+    def on_run_checked(self):
+        """The run really starts: its outputs are about to be overwritten, so forget the old ones.
+        Not before: if the output folder can't be used, the earlier results stay on screen."""
+        if self._refusing_one:
+            return
+        for i in self._run_indices:
+            item = self.bracket_items[i]
+            item.setText(item.text().split("  —")[0])
+            item.setForeground(self.list.palette().text().color())
+        self.clear_previews()
+
+    @Slot(int)
+    def on_problem_found(self, i):
+        """An optional step failed: the photo is there, so the row turns amber, not red."""
+        self._problems.add(i)
+        item = self.bracket_items[i]
+        item.setText(item.text().replace("  — ✓ ", "  — ⚠ ", 1))
+        item.setForeground(WARNING_COLOR)
+
+    @Slot(str)
+    def on_run_stopped(self, reason):
+        self._stop_reason = reason
+
+    @Slot(int, bool, str)
+    def on_output_redone(self, i, ok, message):
+        """A slider change made this bracket's sky and web copy again; say so if that went wrong,
+        or if it has now put an earlier problem right."""
+        item = self.bracket_items[i]
+        if ok and "  — ⚠ " not in item.text():
+            return
+        item.setText(f"{item.text().split('  —')[0]}  — {'✓' if ok else '⚠'} {message}")
+        item.setForeground(OK_COLOR if ok else WARNING_COLOR)
 
     def fuse_settings(self):
         return FuseSettings(self.half_size.isChecked(), self.align.isChecked(), self.straighten.isChecked())
@@ -1375,7 +1468,7 @@ class MainWindow(QMainWindow):
 
     @Slot(int)
     def on_bracket_started(self, i):
-        self.status.setText(f"Fusing bracket {i + 1} of {len(self.brackets)}…")
+        self.status.setText(f"Processing bracket {i + 1} of {len(self.brackets)}…")
         item = self.bracket_items[i]
         item.setText(f"{item.text().split('  —')[0]}  — working…")
 
@@ -1407,6 +1500,8 @@ class MainWindow(QMainWindow):
     @Slot(int, bool, str, object, object)
     def on_bracket_done(self, i, ok, message, before_path, after_path):
         item = self.bracket_items[i]
+        if not ok:
+            self._fail_reasons.append(message)
         base = item.text().split("  —")[0]
         item.setText(f"{base}  — ✓ {message}" if ok else f"{base}  — ✗ failed: {message}")
         item.setForeground(OK_COLOR if ok else FAIL_COLOR)
@@ -1574,8 +1669,8 @@ class MainWindow(QMainWindow):
         """Apply bracket `index`'s own slider values: post-process only if its cached image is still valid."""
         cached = self._fused_cache.get(index)
         if cached is None or cached[0] != self.fuse_settings():
-            reason = "not in memory" if cached is None else "options changed since it was fused"
-            self.status.setText(f"Re-fusing bracket {index + 1} ({reason})…")
+            reason = "not in memory" if cached is None else "options changed since it was processed"
+            self.status.setText(f"Processing bracket {index + 1} again ({reason})…")
             self._refusing_one = True
             self.progress.setMaximum(1)
             self.progress.setValue(0)
@@ -1593,6 +1688,7 @@ class MainWindow(QMainWindow):
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
+        worker.redone.connect(self.on_output_redone)
         worker.done.connect(self.on_post_done)
         worker.finished.connect(thread.quit)
         thread.finished.connect(worker.deleteLater)
@@ -1613,7 +1709,7 @@ class MainWindow(QMainWindow):
             self._sky_display_index = None
             self._sky_display_mode = None
         if error:
-            self.status.setText(f"Contrast/saturation failed on bracket {index + 1}: {error}")
+            self.status.setText(f"Contrast and saturation could not be applied to bracket {index + 1}: {error}")
             return
         if index in self._preview_cache:
             before, _old_after, sizes = self._preview_cache[index]
@@ -1785,7 +1881,7 @@ class MainWindow(QMainWindow):
             self.preview_status.setText(f"Sky version could not be saved: {error}")
             return
         self.preview_status.setText(
-            f"Saved {Path(output_path).name}. Original fused photo remains unchanged.")
+            f"Saved {Path(output_path).name}. The processed photo is unchanged.")
         self.status.setText(f"Sky version saved to {output_path}")
 
     @Slot()
@@ -1828,7 +1924,7 @@ class MainWindow(QMainWindow):
             self.after_pane.clear_image()
             self.preview_status.setText(
                 f"Bracket {index + 1} is rejected. {plain_reasons(self._quality[index])[0]}."
-                if self.rejected(index) else f"Bracket {index + 1} has not been fused yet.")
+                if self.rejected(index) else f"Bracket {index + 1} has not been processed yet.")
             self.update_sky_buttons()
             return
         if index in self._preview_cache:
@@ -2088,7 +2184,7 @@ class MainWindow(QMainWindow):
         self.after_pane.clear_image()
         self.before_caption.setText("Before")
         self.after_caption.setText("After")
-        self.preview_status.setText("Fuse a bracket, or click one that is already done.")
+        self.preview_status.setText("Process a bracket, or click one that is already done.")
         self.sync_sliders()
         self.update_sky_buttons()
 
@@ -2104,9 +2200,24 @@ class MainWindow(QMainWindow):
     @Slot(int, int, bool)
     def on_fuse_finished(self, fused, failed, cancelled):
         skipped = 0 if self._refusing_one else len(self.brackets) - len(self.processable())
-        summary = f"{fused} fused, {failed} failed" + (f", {skipped} rejected and skipped" if skipped else "")
-        self.status.setText(f"Cancelled: {summary}." if cancelled else f"Done: {summary}. Output in {self.output_dir}")
-        self.show_run_toast(fused, failed, cancelled, skipped)
+        problems, reason = len(self._problems), self._stop_reason
+        left = len(self._run_indices) - fused - failed if reason else 0
+        if not fused and not cancelled:
+            reason = reason or (self._fail_reasons[0] if self._fail_reasons else "No bracket could be used.")
+            self.status.setText(f"Nothing was processed: {reason}")
+        else:
+            summary = run_summary(fused - problems, problems, failed)
+            summary += f", {left} not processed" if left else ""
+            summary += f", {skipped} rejected and skipped" if skipped else ""
+            self.status.setText(f"Cancelled: {summary}." if cancelled else
+                                f"Stopped: {reason} {summary}." if reason else
+                                f"Done: {summary}. Output in {self.output_dir}")
+        if left and (fused or failed):
+            for i in self._run_indices:
+                item = self.bracket_items[i]
+                if "  —" not in item.text():
+                    item.setText(f"{item.text()}  — not processed: the run stopped")
+        self.show_run_toast(fused, failed, cancelled, skipped, problems, reason, left)
 
     # --- thread management -----------------------------------------------------
 
@@ -2130,6 +2241,11 @@ class MainWindow(QMainWindow):
             worker.tone_done.connect(self.on_tone_done)
             worker.bracket_done.connect(self.on_bracket_done)
             worker.scene_ready.connect(self.on_scene_ready)
+            self._run_indices = list(worker.indices)
+            self._problems, self._fail_reasons, self._stop_reason = set(), [], ""
+            worker.run_checked.connect(self.on_run_checked)
+            worker.problem_found.connect(self.on_problem_found)
+            worker.stopped.connect(self.on_run_stopped)
             worker.finished.connect(self.on_fuse_finished)
             # Pipeline view only: these slots read the reports and change no state the run uses.
             worker.bracket_started.connect(self.on_pipeline_started)
@@ -2187,15 +2303,20 @@ class MainWindow(QMainWindow):
             processing or (not locked and self._checks_left == 0 and bool(self.processable()) and self._post_thread is None))
         self.update_sky_buttons()
 
-    def show_run_toast(self, fused, failed, cancelled, skipped=0):
-        """Look only: a short corner notice saying how the run went."""
+    def show_run_toast(self, fused, failed, cancelled, skipped=0, problems=0, reason="", left=0):
+        """Look only: a short corner notice saying how the run went. `fused` includes the `problems`."""
         started, self._run_started = self._run_started, None
         took = f" in {time.perf_counter() - started:.0f} s" if started is not None else ""
         plural = "bracket" if fused == 1 else "brackets"
         if cancelled:
             text, kind = f"Cancelled · {fused} {plural} finished{took}", "warning"
-        elif failed:
-            text, kind = f"{fused} {plural} processed, {failed} failed{took}", "danger" if not fused else "warning"
+        elif not fused or reason:
+            text = (f"Stopped: {reason} {run_summary(fused - problems, problems, failed)}"
+                    + (f", {left} not processed" if left else "") if fused else f"Nothing was processed: {reason}")
+            self.toast.show_message(text, "danger", hold_ms=9000)
+            return
+        elif failed or problems:
+            text, kind = run_summary(fused - problems, problems, failed) + took, "warning"
         else:
             text, kind = f"{fused} {plural} processed{took}", "success"
         if skipped:

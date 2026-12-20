@@ -48,9 +48,17 @@ class EstimateTests(unittest.TestCase):
 
 
 class ChoiceTests(unittest.TestCase):
-    def test_half_size_request_is_always_honoured(self):
-        bracket = [{"path": Path("never/read.ORF")}] * 3   # not read: no estimate needed
-        self.assertEqual(G.choose_half_size(bracket, want_half=True), (True, None))
+    def test_half_size_request_is_honoured_when_it_fits(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = tiff_bracket(d, height=1000, width=1000)   # half size needs ~60 MB
+            self.assertEqual(G.choose_half_size(b, want_half=True, available_mb=400), (True, None))
+
+    def test_bracket_that_does_not_fit_at_half_size_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = tiff_bracket(d, height=1000, width=1000)
+            for want_half in (True, False):
+                with self.subTest(want_half=want_half), self.assertRaisesRegex(G.NotEnoughMemory, "even at half size"):
+                    G.choose_half_size(b, want_half, available_mb=350)
 
     def test_full_size_when_it_fits(self):
         with tempfile.TemporaryDirectory() as d:
@@ -79,7 +87,7 @@ class IronCoreTests(unittest.TestCase):
                 conn.execute("INSERT INTO jobs (bracket_files, status, output_path, created_at, settings) "
                              "VALUES (?, 'pending', ?, 'now', ?)",
                              (json.dumps([str(f["path"]) for f in bracket]), str(output), json.dumps(settings)))
-            with patch("core.memory_guard.free_mb", return_value=0.0):
+            with patch("core.memory_guard.free_mb", return_value=G.RESERVE_MB + 1.5):
                 scheduler.process_pending(conn)
             row = conn.execute("SELECT status, error, memory_note FROM jobs").fetchone()
             height, width = cv2.imread(str(output)).shape[:2]

@@ -229,7 +229,7 @@ class MotionWidgetTests(unittest.TestCase):
             window.show_run_toast(5, 0, False)
             self.assertEqual(window.toast._text, "5 brackets processed")
             window.show_run_toast(1, 1, False)
-            self.assertEqual((window.toast._text, window.toast._kind), ("1 bracket processed, 1 failed", "warning"))
+            self.assertEqual((window.toast._text, window.toast._kind), ("1 processed, 1 failed", "warning"))
             window.show_run_toast(2, 0, True)
             self.assertEqual(window.toast._kind, "warning")
         finally:

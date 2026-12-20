@@ -225,7 +225,7 @@ class ProgressBar(QProgressBar):
         p.drawRoundedRect(fill, h / 2, h / 2)
 
     def label_text(self):
-        return self.text() if self.ranged else ""
+        return self.text() if self.ranged and self.maximum() > 0 else ""
 
 
 # --- toggle switch --------------------------------------------------------------
@@ -673,7 +673,7 @@ class BracketDelegate(QStyledItemDelegate):
 
     def _compare_rect(self, rect, row):
         """Where a finished bracket's Compare button sits; rect is the row's rounded card."""
-        if row.get("kind") != "header" or row.get("state") != "done":
+        if row.get("kind") != "header" or row.get("state") not in ("done", "problem"):
             return QRectF()
         inner = rect.adjusted(self.PAD + 4, 9, -self.PAD, -8)
         line_top = inner.top() + 39 + (12 if row["steps"] else 0)
@@ -710,6 +710,10 @@ class BracketDelegate(QStyledItemDelegate):
             state = "working"
         elif status.startswith("✓"):
             state, detail = "done", status[1:].strip()
+        elif status.startswith("⚠"):
+            state, detail = "problem", status[1:].strip()
+        elif status.startswith("not processed"):
+            detail = status[0].upper() + status[1:]
         elif status.startswith("✗"):
             state, detail = "failed", status[1:].strip()
         elif status.startswith("skipped"):
@@ -731,7 +735,7 @@ class BracketDelegate(QStyledItemDelegate):
             height += 12                       # the step strip
         if row["detail"] or row["current"]:
             height += 18
-        if row["state"] == "done":
+        if row["state"] in ("done", "problem"):
             height += 10                       # room for the Compare button
         return QSize(width, height)
 
@@ -802,6 +806,7 @@ class BracketDelegate(QStyledItemDelegate):
         "ready": ("Ready", T.TEXT_2, T.HOVER),
         "working": ("Working", T.ACCENT_TEXT, T.ACCENT_SOFT),
         "done": ("Done", T.SUCCESS, T.SUCCESS_SOFT),
+        "problem": ("Done with problems", T.WARNING, T.WARNING_SOFT),
         "failed": ("Failed", T.DANGER, T.DANGER_SOFT),
         "skipped": ("Skipped", T.TEXT_2, T.HOVER),
     }
@@ -870,7 +875,8 @@ class BracketDelegate(QStyledItemDelegate):
         if text:
             # TEXT_2, not TEXT_3: on a selected row TEXT_3 drops below 4.5:1 contrast.
             p.setPen(QColor(T.ACCENT_TEXT if row["current"] else
-                            T.DANGER if row["state"] in ("failed", "skipped") else T.TEXT_2))
+                            T.DANGER if row["state"] in ("failed", "skipped") else
+                            T.WARNING if row["state"] == "problem" else T.TEXT_2))
             p.drawText(QRectF(inner.left(), line_top, text_w, 16), Qt.AlignVCenter | Qt.AlignLeft,
                        fm.elidedText(text, Qt.ElideRight, int(text_w)))
         if not button.isNull():
@@ -1201,6 +1207,7 @@ PIPELINE_STEPS = (
     ("web", "DataShield", "Web export"),
     ("tone", "ToneSync", "Match tone across the shoot"),
 )
+OPTIONAL_STEPS = ("sky", "web", "tone")     # when one of these fails, the photo itself is still there
 _OUT_BACK = QEasingCurve(QEasingCurve.OutBack)
 _OUT_BACK.setOvershoot(2.2)
 QUALITY_ROLE = Qt.UserRole + 3  # list-row data: (quality gate verdict, [reasons in plain words])
@@ -1322,7 +1329,10 @@ class PipelineView(QWidget):
         finished = sum(1 for e in steps.values() if e["status"] in ("done", "skipped", "failed"))
         share = finished / len(steps)
         elapsed = (r["t1"] or now) - r["t0"]
-        failed = [m for sid, m, _n in PIPELINE_STEPS if steps[sid]["status"] == "failed"]
+        failed = [m for sid, m, _n in PIPELINE_STEPS
+                  if steps[sid]["status"] == "failed" and sid not in OPTIONAL_STEPS]
+        problems = [m for sid, m, _n in PIPELINE_STEPS
+                    if steps[sid]["status"] == "failed" and sid in OPTIONAL_STEPS]
         if r["ok"] is False or failed:
             where = f" at {failed[0]}" if failed else ""
             return f"Failed{where} · {elapsed:.1f} s", T.DANGER, share
@@ -1331,6 +1341,8 @@ class PipelineView(QWidget):
             return f"Working · step {running[0]} of {len(steps)} · {elapsed:.1f} s", T.ACCENT_TEXT, share
         if any(e["status"] == "waiting" for e in steps.values()):
             return f"Waiting for the rest of the shoot · {elapsed:.1f} s", T.WARNING, share
+        if problems and r["t1"] is not None:
+            return f"Done with problems ({', '.join(problems)}) · {elapsed:.1f} s", T.WARNING, 1.0
         if r["t1"] is not None or finished == len(steps):
             return f"Done in {elapsed:.1f} s", T.SUCCESS, 1.0
         return "Queued", T.TEXT_3, share

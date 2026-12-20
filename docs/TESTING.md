@@ -11,9 +11,9 @@ the code being tested (hand calculations, separate measuring code, human labels)
 
 ## 1. Automated tests
 
-`python -m unittest discover -s tests`: **235 tests, all pass, none skipped** (16 December 2026, with ExifTool 13.66 installed; about 6 minutes).
+`python -m unittest discover -s tests`: **295 tests: 289 pass, 5 skipped, 1 expected failure** (20 December 2026, with ExifTool installed; about 2 minutes). The 5 skipped tests need local photos that were not on the machine.
 
-- The 2 GPS removal tests need ExifTool; without it they are skipped.
+- The 2 GPS removal tests and 3 Urdu-path metadata tests need ExifTool; without it they are skipped.
 - 1 expected failure, deliberate: fusing in tiles is not byte-identical to fusing the whole image (tiling is off by default).
 - **Planted-fault check:** we deliberately broke the code in 17 ways (10 for the alignment and real-shoot fixes, 7 for SceneSense); the tests caught all 17.
 

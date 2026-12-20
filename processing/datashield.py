@@ -18,6 +18,9 @@ untagged JPEG is treated as sRGB by browsers. Orientation is reset because the
 pixels are already upright. If ExifTool is missing, the JPEG is still written
 without metadata and a warning is logged.
 
+ExifTool on Windows can't open paths with characters outside the system's code page
+(Urdu, for example). For those it works on copies in a plain-ASCII folder.
+
 CLI:
     python -m processing.datashield in.tif out.jpg --source IMG_0001.CR2 [--keep-gps]
 """
@@ -28,11 +31,15 @@ import os
 import shutil
 import subprocess
 import tempfile
+import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
+
+from core.image_io import writing
 
 log = logging.getLogger(__name__)
 
@@ -190,8 +197,69 @@ def encode_jpeg(rgb8, quality=DEFAULT_QUALITY, max_bytes=None):
 _warned_no_exiftool = False
 
 
+def _temp_roots():
+    """Folders to try for ExifTool's working copies. The second is for a Windows user name that
+    isn't ASCII: any user may create a folder at the drive root, without admin rights."""
+    return [Path(tempfile.gettempdir()), Path(os.environ.get("SystemDrive", "C:") + "/EstateLensTmp")]
+
+
+@contextmanager
+def _ascii_folder():
+    """A new, empty folder with a plain-ASCII path, deleted afterwards; None if there is nowhere to make one."""
+    for root in _temp_roots():
+        work = root / f"estatelens_{uuid.uuid4().hex}"
+        if not str(work).isascii():
+            continue
+        try:
+            work.mkdir(parents=True)
+            (work / "test").write_bytes(b"test")
+        except OSError:
+            shutil.rmtree(work, ignore_errors=True)
+            continue
+        break
+    else:
+        yield None
+        return
+    try:
+        yield work
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+        if root.name == "EstateLensTmp":
+            try:
+                root.rmdir()             # ours; stays if another export is using it
+            except OSError:
+                pass
+
+
 def copy_metadata(source_path, jpeg_path, width, height, keep_gps=False):
-    """Copy metadata from source_path into jpeg_path in place. Returns True on success."""
+    """Copy metadata from source_path into jpeg_path in place. Returns True on success.
+
+    Never raises for a metadata problem: the photo matters more than its camera details.
+    """
+    try:
+        if str(source_path).isascii() and str(jpeg_path).isascii():
+            return _copy_metadata(source_path, jpeg_path, width, height, keep_gps)
+        if shutil.which("exiftool") is None or not Path(source_path).exists():
+            return _copy_metadata(source_path, jpeg_path, width, height, keep_gps)   # logs why not
+        with _ascii_folder() as work:
+            if work is None:
+                log.warning("no plain-ASCII folder for ExifTool; exporting without metadata")
+                return False
+            suffix = Path(source_path).suffix
+            source = work / f"source{suffix if suffix.isascii() else ''}"
+            jpeg = work / "web.jpg"
+            shutil.copyfile(source_path, source)
+            shutil.copyfile(jpeg_path, jpeg)
+            copied = _copy_metadata(source, jpeg, width, height, keep_gps)
+            if copied:
+                shutil.copyfile(jpeg, jpeg_path)
+            return copied
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        log.warning("metadata could not be copied (%s); exporting without it", e)
+        return False
+
+
+def _copy_metadata(source_path, jpeg_path, width, height, keep_gps):
     global _warned_no_exiftool
     exiftool = shutil.which("exiftool")
     if exiftool is None:
@@ -210,7 +278,7 @@ def copy_metadata(source_path, jpeg_path, width, height, keep_gps=False):
            "-Orientation#=1", "-ColorSpace#=1",
            f"-ExifImageWidth={width}", f"-ExifImageHeight={height}",
            str(jpeg_path)]
-    run = subprocess.run(cmd, capture_output=True, text=True)
+    run = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if run.returncode != 0:
         log.warning("ExifTool failed (%s); exporting without metadata", run.stderr.strip())
         _strip_all(exiftool, jpeg_path)
@@ -226,7 +294,8 @@ def copy_metadata(source_path, jpeg_path, width, height, keep_gps=False):
 
 def _gps_tags(exiftool, path):
     run = subprocess.run([exiftool, "-q", "-q", "-a", "-s", "-G1", "-GPS:all", "-XMP:all",
-                          "-IPTC:all", "-Photoshop:all", str(path)], capture_output=True, text=True)
+                          "-IPTC:all", "-Photoshop:all", str(path)],
+                         capture_output=True, text=True, errors="replace")
     return run.stdout.strip().splitlines()
 
 
@@ -308,21 +377,27 @@ def export_image(image, source_path, output_path, max_long_edge=DEFAULT_MAX_LONG
 
     # Write to a temp file beside the output and rename into place, so a crash
     # never leaves a half-written JPEG under the real name.
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(suffix=".jpg", dir=output_path.parent)
+    # Not mkstemp(): on Windows it retries for ages in a folder that refuses new files.
+    tmp = output_path.parent / f"tmp{uuid.uuid4().hex}.jpg"
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
+        with writing(output_path):
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_bytes(data)
         exif_copied = copy_metadata(source_path, tmp, w, h, keep_gps)
-        # Last line of defence, with or without ExifTool: nothing carrying location leaves here.
-        if not keep_gps and location_data(tmp):
+        # Last line of defence: nothing carrying location leaves here. Without copied metadata the
+        # file is written again below from the encoder's own bytes, which never have any.
+        if exif_copied and not keep_gps and location_data(tmp):
             log.warning("location data still present; exporting without any metadata")
-            Path(tmp).write_bytes(data)
             exif_copied = False
-        os.replace(tmp, output_path)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
+        with writing(output_path):
+            if not exif_copied:          # also undoes a metadata copy that broke off halfway
+                tmp.write_bytes(data)
+            os.replace(tmp, output_path)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:                  # the drive is gone: keep the error that says so
+            pass
 
     return ExportResult(output_path, w, h, used_quality, output_path.stat().st_size,
                         encoder, exif_copied)

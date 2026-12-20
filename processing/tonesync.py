@@ -57,7 +57,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from core.image_io import imread_any, imwrite_any
+from core.image_io import imread_any, write_image, writing
 
 log = logging.getLogger(__name__)
 
@@ -469,10 +469,10 @@ def _replace_output(out_path, corrected_bgr, quality):
     out_path = Path(out_path)
     temporary = out_path.with_name(out_path.stem + ".tone.tmp" + out_path.suffix)
     try:
-        if not imwrite_any(temporary, corrected_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality]):
-            raise OSError(f"could not write {temporary}")
-        Path(out_path).replace(untoned_path(out_path))
-        temporary.replace(out_path)
+        write_image(temporary, corrected_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
+        with writing(out_path):
+            out_path.replace(untoned_path(out_path))
+            temporary.replace(out_path)
     finally:
         temporary.unlink(missing_ok=True)
 

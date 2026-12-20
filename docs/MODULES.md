@@ -87,7 +87,8 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 - Puts every bracket into a SQLite job queue (`data/estatelens.db`). If the laptop switches off, running it again continues from the unfinished job.
 - Records the outcome of every step (sky, web, memory fallback, tone, warnings) for each job.
 - Gives the same images as the desktop app.
-- The **memory guard** (`core/memory_guard.py`) switches a bracket to half size when full size won't fit in free memory.
+- The **memory guard** (`core/memory_guard.py`) switches a bracket to half size when full size won't fit in free memory, and refuses it with a clear message when half size won't fit either.
+- In the app, `core/preflight.py` checks before a run that the output folder can be written to and has enough free space. A write error during the run stops it with one reason.
 
 ## 9. DataShield: web export and privacy
 **Code:** `processing/datashield.py`
@@ -96,4 +97,5 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 - Copies only an allowed list of camera tags (make, model, lens, exposure, date…) using ExifTool, never GPS unless asked.
 - Then scans the output itself for any location data (EXIF GPS, XMP, other blocks); if any is found it writes a bare JPEG with no metadata.
 - **Verified by tests (10 Dec 2026, ExifTool 13.66):** the two GPS tests pass: fake GPS put into a test photo is gone from the web copy while the camera details stay, and with "keep GPS" on the GPS stays (so the removal really comes from the stripping step). **Real photo (15 Dec):** a Pixel 8 DNG with 16 location tags gave a web copy with 0 (checked with ExifTool, exifread and DataShield's own scan); make, model, lens, exposure and date kept; with "keep GPS" the 16 come back.
+- ExifTool can't open Windows paths with Urdu characters, so for those it works on copies in a plain-ASCII temp folder (`C:\EstateLensTmp` if the user's own temp path isn't ASCII; deleted afterwards).
 - Without ExifTool the export still works, but the web copy has no metadata at all (safe, but camera details are lost).

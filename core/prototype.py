@@ -20,13 +20,14 @@ import exifread
 import numpy as np
 import rawpy
 
-from core.image_io import imread_any, imwrite_any
+from core.image_io import imread_any, write_image
 from core.truevertical import correct_perspective_with_diagnostics
 from processing import lumamerge
 
 RAW_EXTS = {".cr2", ".nef", ".arw", ".dng", ".orf", ".srw"}
 TIFF_EXTS = {".tif", ".tiff"}  # synthetic test brackets; rawpy cannot read these
 JPEG_EXTS = {".jpg", ".jpeg"}  # already-developed frames; read with OpenCV, not rawpy
+UNSUPPORTED_EXTS = {".cr3", ".raf", ".rw2", ".heic"}   # camera photos EstateLens can't use yet
 # Endings of the JPEGs EstateLens writes itself. They are results, never source frames.
 OWN_OUTPUT_ENDINGS = ("_fused", "_web", "_nosky", "_untoned")
 BRACKET_SIZE = 3
@@ -234,6 +235,15 @@ def find_frames(folder):
                            "exposure": exposure, "f_number": f_number, "iso": iso,
                            "bias": read_bias(path), "lens": lens, "damage": None})
     return frames
+
+
+def unsupported_warning(folder):
+    """"3 files skipped: format not supported yet (.cr3)", or None if there are no such files."""
+    found = [p.suffix.lower() for p in folder.iterdir() if p.suffix.lower() in UNSUPPORTED_EXTS and p.is_file()]
+    if not found:
+        return None
+    return (f"{len(found)} file{'' if len(found) == 1 else 's'} skipped: format not supported yet "
+            f"({', '.join(sorted(set(found)))})")
 
 
 def chunk(cluster, warnings, size=BRACKET_SIZE):
@@ -508,9 +518,7 @@ def enhance_and_save(img, out_path, clahe_clip=CLAHE_CLIP, saturation=SATURATION
     `img` is not modified. Returns the enhanced RGB image that was written.
     """
     out = enhance(img, clahe_clip, saturation)
-    if not imwrite_any(out_path, cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
-                       [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]):
-        raise OSError(f"could not write {out_path}")
+    write_image(out_path, cv2.cvtColor(out, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY])
     return out
 
 

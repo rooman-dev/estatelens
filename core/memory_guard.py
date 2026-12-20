@@ -5,7 +5,8 @@
 Before each bracket is fused, its memory need is estimated from the frame count
 and pixel count. If full size was asked for but won't fit in the memory that is
 actually free right now, that bracket is fused at half size instead and the note
-says why. Running out of RAM on Windows means heavy swapping (the app freezes for
+says why. A bracket that doesn't fit at half size either is refused (NotEnoughMemory).
+Running out of RAM on Windows means heavy swapping (the app freezes for
 minutes) or a crash; a half-size result is the better outcome.
 
 Half size loses nothing for the web copy: a 20 MP camera at half size is about
@@ -30,6 +31,20 @@ SAFETY_FACTOR = 1.3             # covers the measured spread and other apps chan
 RESERVE_MB = 300                # left free for the app's own windows and the system
 
 
+class NotEnoughMemory(Exception):
+    """A bracket doesn't fit in memory even at half size. The message is written for the user."""
+
+
+def _header_size(path):
+    """(width, height) from a JPEG or TIFF header, or None. Pillow comes with torchvision."""
+    try:
+        from PIL import Image
+        with Image.open(path) as image:
+            return image.size
+    except Exception:                   # Pillow doesn't know 16-bit colour TIFFs, for example
+        return None
+
+
 def frame_megapixels(path, half_size):
     """Decoded size of one frame in megapixels, without decoding a RAW (header only)."""
     path = Path(path)
@@ -38,10 +53,13 @@ def frame_megapixels(path, half_size):
         with rawpy.imread(str(path)) as raw:
             pixels = raw.sizes.width * raw.sizes.height
     elif path.suffix.lower() in JPEG_EXTS | TIFF_EXTS:
-        image = imread_any(path, cv2.IMREAD_UNCHANGED)
-        if image is None:
-            raise ValueError(f"could not read {path.name}")
-        pixels = image.shape[0] * image.shape[1]
+        size = _header_size(path)
+        if size is None:
+            image = imread_any(path, cv2.IMREAD_UNCHANGED)
+            if image is None:
+                raise ValueError(f"could not read {path.name}")
+            size = image.shape[:2]
+        pixels = size[0] * size[1]
     else:
         raise ValueError(f"unsupported frame type: {path.name}")
     return pixels / (4 if half_size else 1) / 1e6
@@ -61,15 +79,19 @@ def free_mb():
 def choose_half_size(bracket, want_half, available_mb=None):
     """-> (half_size to use, note for the user or None).
 
-    Half size requested: always honoured. Full size requested: used only if the
-    estimate (with safety factor) fits in free memory minus a reserve; otherwise
-    half size, with a note giving the numbers.
+    Full size requested: used only if the estimate (with safety factor) fits in free
+    memory minus a reserve; otherwise half size, with a note giving the numbers.
+    Half size, requested or not, must fit too: if it doesn't, NotEnoughMemory is raised.
     """
-    if want_half:
-        return True, None
     need = estimate_mb(bracket, half_size=False) * SAFETY_FACTOR
     free = (free_mb() if available_mb is None else available_mb) - RESERVE_MB
-    if need <= free:
+    if not want_half and need <= free:
         return False, None
+    if need / 4 > free:                 # half size has a quarter of the pixels
+        raise NotEnoughMemory(f"Not enough free memory: this bracket needs about {need / 4 / 1024:.1f} GB "
+                              f"even at half size, and {max(free, 0) / 1024:.1f} GB is free. "
+                              "Close other programs and try again.")
+    if want_half:
+        return True, None
     return True, (f"full size needs ~{need / 1024:.1f} GB, {max(free, 0) / 1024:.1f} GB free: "
                   f"used half size")
