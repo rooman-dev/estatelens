@@ -30,6 +30,12 @@ def photo(level=1.0):
     return np.clip(noise * level, 0, 255).astype(np.uint8)
 
 
+def scene(size=240, level=1.0):
+    """Checkerboard: sharp edges both ways."""
+    rows, cols = np.mgrid[:size * 2 // 3, :size] * 20 // size
+    return cv2.merge([np.where((rows + cols) % 2, 170 * level, 80 * level).astype(np.uint8)] * 3)
+
+
 def names(brackets):
     return [[f["path"].stem for f in b] for b in brackets]
 
@@ -98,13 +104,13 @@ class GateRuleTests(TempFolder):
         return [r for r in gate.check_bracket(paths)["reasons"] if not r.startswith("incomplete")]
 
     def test_dark_and_bright_frames_of_a_bracket_are_normal(self):
-        black, white = photo(0.5), photo(1.5)
+        black, white = scene(level=0.5), scene(level=1.5)
         black[:80] = 0
         white[:80] = 255
-        self.assertEqual(self.reasons(black, photo(), white), [])
+        self.assertEqual(self.reasons(black, scene(), white), [])
 
     def test_dark_clipping_in_the_brightest_frame_still_counts(self):
-        dark = [photo(level) for level in (0.2, 0.3, 0.4)]
+        dark = [scene(level=level) for level in (0.2, 0.3, 0.4)]
         for image in dark:
             image[:80] = 0
         found = self.reasons(*dark)
@@ -112,12 +118,12 @@ class GateRuleTests(TempFolder):
         self.assertTrue(all(r.startswith("2.tif") for r in found))
 
     def test_grey_block_counts_in_any_frame(self):
-        bright = photo(1.5)
+        bright = scene(level=1.5)
         bright[:80] = 128
-        self.assertIn("missing region", self.reasons(photo(0.5), photo(), bright)[0])
+        self.assertIn("missing region", self.reasons(scene(level=0.5), scene(), bright)[0])
 
     def test_single_photo_check_is_unchanged(self):
-        image = photo()
+        image = scene()
         image[:80] = 255
         imwrite_any(self.dir / "a.tif", image)
         self.assertEqual(gate.check_image(self.dir / "a.tif")["verdict"], "reject")
@@ -125,7 +131,9 @@ class GateRuleTests(TempFolder):
     def test_every_reason_has_plain_words(self):
         for reason in ("incomplete bracket: 2 frame(s), need 3", "incomplete bracket: EV spread 0.3 stops, need 1.5",
                        "incomplete bracket: exposure data missing, EV spread could not be measured",
-                       "a.jpg: blur: sharpest tile scores 12.0 (reject below 20)",
+                       "a.jpg: blur: edges are 2.51 px wide (reject above 2)",
+                       "a.jpg: blur: edges are 1.44 px wide (warn above 1.1)",
+                       "a.jpg: blur: too little clear detail to judge the sharpness",
                        "a.jpg: exposure: 40% of pixels are clipped dark",
                        "a.jpg: exposure: 40% of pixels are clipped bright",
                        "a.jpg: missing region: 9% of the frame is one solid block of colour (1, 1, 1)",
@@ -133,7 +141,7 @@ class GateRuleTests(TempFolder):
             with self.subTest(reason=reason):
                 text = gate.plain_reasons({"reasons": [reason]})[0]
                 self.assertNotEqual(text, reason)
-                for jargon in ("EV ", "clipped", "tile", "decoded"):
+                for jargon in ("EV ", "clipped", "px", "decoded"):
                     self.assertNotIn(jargon, text)
 
     def test_bracket_with_fewer_frames_than_the_others_gets_a_warning(self):
@@ -146,9 +154,66 @@ class GateRuleTests(TempFolder):
         self.assertEqual(gate.flag_missing_exposure({**fine, "verdict": "reject"}, 4, [5, 4, 5])["verdict"], "reject")
 
 
+class BlurTests(TempFolder):
+    """Edge width, on a picture as large as a phone photo: the blur sizes are full-size pixels."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.sharp = scene(4096)
+        cls.medium = cv2.GaussianBlur(cls.sharp, (0, 0), 5)
+        cls.heavy = cv2.GaussianBlur(cls.sharp, (0, 0), 10)
+
+    def check(self, image):
+        imwrite_any(self.dir / "a.tif", image)
+        return gate.check_image(self.dir / "a.tif")
+
+    def bracket(self, *images):
+        paths = [self.dir / f"{n}.tif" for n in range(len(images))]
+        for path, image in zip(paths, images):
+            imwrite_any(path, image)
+        return [r for r in gate.check_bracket(paths)["reasons"] if "blur" in r]
+
+    def test_sharp_edges_pass(self):
+        self.assertEqual(self.check(self.sharp)["reasons"], [])
+
+    def test_sigma_5_blur_warns(self):
+        result = self.check(self.medium)
+        self.assertEqual(result["verdict"], "warn")
+        self.assertIn("warn above 1.1", result["reasons"][0])
+
+    def test_sigma_10_blur_is_rejected(self):
+        result = self.check(self.heavy)
+        self.assertEqual(result["verdict"], "reject")
+        self.assertIn("reject above 2", result["reasons"][0])
+
+    def test_contrast_does_not_change_the_verdict(self):
+        for image, verdict in ((self.sharp, "ok"), (self.medium, "warn"), (self.heavy, "reject")):
+            faint = (image // 5 + 100).astype(np.uint8)
+            with self.subTest(verdict=verdict):
+                self.assertEqual(self.check(faint)["verdict"], verdict)
+
+    def test_motion_in_one_direction_warns(self):
+        streak = np.full((1, 15), 1 / 15, np.float32)
+        for kernel in (streak, streak.T):
+            self.assertEqual(self.check(cv2.filter2D(self.sharp, -1, kernel))["verdict"], "warn")
+
+    def test_photo_without_detail_warns_instead_of_passing(self):
+        ramp = np.tile(np.linspace(60, 180, 1024).astype(np.uint8), (680, 1))
+        result = self.check(cv2.merge([ramp] * 3))
+        self.assertEqual(result["verdict"], "warn")
+        self.assertIsNone(result["metrics"]["edge_width"])
+
+    def test_only_the_middle_exposure_of_a_bracket_is_judged(self):
+        dark, bright = self.heavy // 2, np.clip(self.heavy * 1.4, 0, 255).astype(np.uint8)
+        self.assertEqual(self.bracket(bright, self.sharp, dark), [])        # order on disk must not matter
+        found = self.bracket(self.sharp // 2, np.clip(self.sharp * 1.4, 0, 255).astype(np.uint8), self.heavy)
+        self.assertEqual(len(found), 1)
+        self.assertTrue(found[0].startswith("2.tif"))
+
+
 class WindowTests(TempFolder):
     VERDICTS = {"f00.jpg": ("ok", []),
-                "f03.jpg": ("reject", ["f03.jpg: blur: sharpest tile scores 5.0 (reject below 20)"]),
+                "f03.jpg": ("reject", ["f03.jpg: blur: edges are 2.51 px wide (reject above 2)"]),
                 "f06.jpg": ("warn", ["incomplete bracket: EV spread 0.3 stops, need 1.5"])}
 
     def setUp(self):

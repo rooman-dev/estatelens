@@ -14,6 +14,7 @@ location data removed.
 | Install, run the app or batch tool, run the tests | [SETUP_AND_RUN.md](SETUP_AND_RUN.md) |
 | Shoot new brackets for testing | [SHOOTING_GUIDE.md](SHOOTING_GUIDE.md) |
 | See how the modules are tested and the latest numbers | [TESTING.md](TESTING.md) |
+| See how the blur check and its thresholds were chosen | [blur_metric_evaluation.md](blur_metric_evaluation.md) |
 
 ## Older records (kept for history)
 

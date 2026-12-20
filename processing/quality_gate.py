@@ -10,6 +10,7 @@ the result carries every reason with the worst verdict.
 In a bracket the dark frame is meant to be dark and the bright one bright, so
 check_bracket() counts dark clipping only in the brightest frame and bright
 clipping only in the darkest. Solid black or white blocks follow the same rule.
+Blur counts only in the middle exposure: the score was tuned on middle frames only.
 """
 
 import math
@@ -26,14 +27,15 @@ from core.prototype import brightness, jpeg_is_truncated, load_image, read_exif
 
 ANALYSIS_LONG_SIDE = 1024       # px; every check runs on this downscaled copy
 
-# Blur: variance of the Laplacian in the sharpest tile of a grid.
+# Blur: width of the edges in the sharpest tile of a grid, in pixels of the analysis
+# copy. How these were chosen: docs/blur_metric_evaluation.md
 BLUR_GRID = 4                   # 4x4 tiles
-BLUR_WARN_BELOW = 60.0
-BLUR_REJECT_BELOW = 20.0
-# Laplacian variance scales with brightness squared, so a dark bracket frame
-# would look "blurred". Brightness is normalised to this mean first.
-BLUR_TARGET_MEAN = 128.0
-BLUR_MAX_GAIN = 16.0            # cap, so near-black frames do not amplify pure noise
+BLUR_WARN_ABOVE = 1.10
+BLUR_REJECT_ABOVE = 2.0
+EDGE_REACH = 8                  # px on each side of an edge where its brightness step is measured
+EDGE_MIN_STEP = 2.0             # grey levels; weaker steps are not edges...
+EDGE_MIN_STEP_NOISE = 10.0      # ...nor are steps below this many times the noise
+EDGE_MIN_COUNT = 30             # edge pixels a tile needs in each direction to be judged
 
 # Exposure: fraction of pixels clipped at either end.
 DARK_LEVEL = 5                  # pixel value <= this counts as clipped dark
@@ -71,22 +73,55 @@ def _analysis_copy(img):
     return img
 
 
-def _sharpest_tile_variance(gray):
-    """Laplacian variance per tile of a BLUR_GRID x BLUR_GRID grid; return the max.
-
-    Taking the sharpest tile means a frame that is mostly plain wall still
-    passes as long as one tile holds real detail.
-    """
-    mean = float(gray.mean())
-    gain = min(BLUR_TARGET_MEAN / mean, BLUR_MAX_GAIN) if mean > 0 else 1.0
-    lap = cv2.Laplacian(gray * gain, cv2.CV_32F)
-    h, w = lap.shape
-    best = 0.0
+def _tiles(h, w):
+    """Row and column slices of the BLUR_GRID x BLUR_GRID tiles."""
     for row in range(BLUR_GRID):
         for col in range(BLUR_GRID):
-            tile = lap[row * h // BLUR_GRID:(row + 1) * h // BLUR_GRID,
-                       col * w // BLUR_GRID:(col + 1) * w // BLUR_GRID]
-            best = max(best, float(tile.var()))
+            yield (slice(row * h // BLUR_GRID, (row + 1) * h // BLUR_GRID),
+                   slice(col * w // BLUR_GRID, (col + 1) * w // BLUR_GRID))
+
+
+def _noise_level(gray):
+    """Noise standard deviation (Immerkaer's filter, which cancels most picture detail)."""
+    kernel = np.float32([[1, -2, 1], [-2, 4, -2], [1, -2, 1]])
+    return float(np.median(np.abs(cv2.filter2D(gray, cv2.CV_32F, kernel)))) / 0.6745 / 6
+
+
+def edge_width(gray):
+    """How wide the edges are, as a blur size (sigma) in analysis-copy pixels. Up = blurrier.
+
+    A step of height A blurred by a Gaussian of size s has the steepest slope
+    A / (s * sqrt(2 pi)), so step / slope gives s whatever the contrast. Each tile gets the
+    median over its edges in its worse direction, so motion blur counts. The sharpest tile
+    is returned, so a frame that is mostly plain wall passes if one tile holds real detail.
+    None if no tile has enough clear edges both ways.
+    """
+    gray = gray.astype(np.float32)
+    min_step = max(EDGE_MIN_STEP, EDGE_MIN_STEP_NOISE * _noise_level(gray))
+    span = 2 * EDGE_REACH + 1
+    widths = []
+    for img in (gray, gray.T):            # edges across the rows, then across the columns
+        img = np.ascontiguousarray(img)
+        slope = np.zeros_like(img)
+        slope[:, 1:] = np.abs(np.diff(img, axis=1))
+        window = np.ones((1, span), np.uint8)
+        step = cv2.dilate(img, window) - cv2.erode(img, window)
+        peak = slope >= cv2.dilate(slope, window)          # the steepest point of its neighbourhood
+        edge = peak & (step >= min_step)
+        width = np.where(edge, step / np.maximum(slope, 1e-6) / math.sqrt(2 * math.pi), np.nan)
+        widths.append(width)
+    widths[1] = widths[1].T
+    best = None
+    for rows, cols in _tiles(*gray.shape):
+        worse = 0.0
+        for width in widths:
+            found = width[rows, cols]
+            found = found[~np.isnan(found)]
+            if found.size < EDGE_MIN_COUNT:
+                break
+            worse = max(worse, float(np.median(found)))
+        else:
+            best = worse if best is None else min(best, worse)
     return best
 
 
@@ -130,7 +165,8 @@ def check_image(path):
 
 def _inspect(path):
     """-> ([(verdict, kind, reason)], metrics). Kind "dark" or "bright" marks what is
-    normal in the dark or bright frame of a bracket; every other kind is None."""
+    normal in the dark or bright frame of a bracket, "blur" what counts only in the middle
+    one; every other kind is None."""
     path = Path(path)
     findings, metrics = [], {}
 
@@ -149,14 +185,16 @@ def _inspect(path):
     metrics["mean_level"] = round(float(gray.mean()), 2)
 
     # 2. Blur.
-    sharpness = _sharpest_tile_variance(gray)
-    metrics["sharpness"] = round(sharpness, 1)
-    if sharpness < BLUR_REJECT_BELOW:
-        findings.append(("reject", None, f"blur: sharpest tile scores {sharpness:.1f} "
-                                         f"(reject below {BLUR_REJECT_BELOW:g})"))
-    elif sharpness < BLUR_WARN_BELOW:
-        findings.append(("warn", None, f"blur: sharpest tile scores {sharpness:.1f} "
-                                       f"(warn below {BLUR_WARN_BELOW:g})"))
+    width = edge_width(gray)
+    metrics["edge_width"] = None if width is None else round(width, 3)
+    if width is None:
+        findings.append(("warn", "blur", "blur: too little clear detail to judge the sharpness"))
+    elif width > BLUR_REJECT_ABOVE:
+        findings.append(("reject", "blur", f"blur: edges are {width:.2f} px wide "
+                                           f"(reject above {BLUR_REJECT_ABOVE:g})"))
+    elif width > BLUR_WARN_ABOVE:
+        findings.append(("warn", "blur", f"blur: edges are {width:.2f} px wide "
+                                         f"(warn above {BLUR_WARN_ABOVE:g})"))
 
     # 3. Exposure.
     dark = float((gray <= DARK_LEVEL).mean())
@@ -229,13 +267,14 @@ def check_bracket(paths):
                            f"need {MIN_EV_SPREAD_STOPS:g}")
 
     inspected = [_inspect(path) for path in paths]
-    # Which frame should be dark and which bright: by EXIF exposure, else by measured brightness.
+    # Which frame should be dark, middle and bright: by EXIF exposure, else by measured brightness.
     order = [(0 if levels is None else levels[i], found[1].get("mean_level", 0.0))
              for i, found in enumerate(inspected)]
-    darkest, brightest = order.index(min(order)), order.index(max(order))
+    ranked = sorted(range(len(paths)), key=order.__getitem__)
+    # The one frame in which each kind counts.
+    counts_in = {"dark": ranked[-1], "bright": ranked[0], "blur": ranked[len(ranked) // 2]} if ranked else {}
     for i, (path, (findings, frame_metrics)) in enumerate(zip(paths, inspected)):
-        counted = [f for f in findings
-                   if not ((f[1] == "dark" and i != brightest) or (f[1] == "bright" and i != darkest))]
+        counted = [f for f in findings if counts_in.get(f[1], i) == i]
         result = _result(counted, frame_metrics)
         metrics["frames"][path.name] = result["metrics"]
         verdict = _worst(verdict, result["verdict"])
@@ -270,8 +309,10 @@ def _plain(reason):
         return f"{name} is cut off: the file is incomplete"
     if detail.startswith("corrupt"):
         return f"{name} is damaged and can't be read"
+    if detail.startswith("blur: too little"):
+        return f"{name} has too little clear detail to check its sharpness"
     if detail.startswith("blur"):
-        return f"{name} is {'too blurred to use' if 'reject' in detail else 'slightly blurred'}"
+        return f"{name} {'is too blurred to use' if 'reject' in detail else 'looks blurred'}"
     if detail.endswith("clipped dark"):
         return f"Even the brightest photo ({name}) is very dark: {share} of it is black"
     if detail.endswith("clipped bright"):
