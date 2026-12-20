@@ -712,9 +712,12 @@ class BracketDelegate(QStyledItemDelegate):
             state, detail = "done", status[1:].strip()
         elif status.startswith("✗"):
             state, detail = "failed", status[1:].strip()
+        elif status.startswith("skipped"):
+            state, detail = "skipped", status.partition(": ")[2]
         steps, current = index.data(STEPS_ROLE) or ((), "")
         return {"kind": "header", "title": title.strip(), "sub": detail_line, "state": state, "detail": detail,
-                "steps": steps, "current": current if state == "working" else ""}
+                "steps": steps, "current": current if state == "working" else "",
+                "quality": (index.data(QUALITY_ROLE) or (None, []))[0]}
 
     def sizeHint(self, option, index):
         row = self._parse(index)
@@ -734,7 +737,8 @@ class BracketDelegate(QStyledItemDelegate):
 
     def helpEvent(self, event, view, option, index):
         if event is not None and index.isValid():
-            QToolTip.showText(event.globalPos(), index.data(Qt.DisplayRole), view)
+            _verdict, reasons = index.data(QUALITY_ROLE) or (None, [])
+            QToolTip.showText(event.globalPos(), "\n• ".join([index.data(Qt.DisplayRole), *reasons]), view)
             return True
         return super().helpEvent(event, view, option, index)
 
@@ -799,7 +803,27 @@ class BracketDelegate(QStyledItemDelegate):
         "working": ("Working", T.ACCENT_TEXT, T.ACCENT_SOFT),
         "done": ("Done", T.SUCCESS, T.SUCCESS_SOFT),
         "failed": ("Failed", T.DANGER, T.DANGER_SOFT),
+        "skipped": ("Skipped", T.TEXT_2, T.HOVER),
     }
+    _QUALITY = {
+        "ok": ("OK", T.SUCCESS, T.SUCCESS_SOFT),
+        "warn": ("Warning", T.WARNING, T.WARNING_SOFT),
+        "reject": ("Rejected", T.DANGER, T.DANGER_SOFT),
+    }
+
+    @staticmethod
+    def _paint_pill(p, style, right, top, font):
+        """One rounded tag ending at `right`; returns its width."""
+        label, fg, bg = style
+        width = QFontMetrics(font).horizontalAdvance(label) + 16
+        pill = QRectF(right - width, top, width, 18)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(bg))
+        p.drawRoundedRect(pill, 9, 9)
+        p.setFont(font)
+        p.setPen(QColor(fg))
+        p.drawText(pill, Qt.AlignCenter, label)
+        return width
 
     def _paint_header(self, p, rect, row, base):
         inner = rect.adjusted(self.PAD + 4, 9, -self.PAD, -8)
@@ -808,15 +832,10 @@ class BracketDelegate(QStyledItemDelegate):
         pill_font = QFont(base)
         pill_font.setPixelSize(11)
         pill_font.setWeight(QFont.Bold)
-        label, fg, bg = self._PILLS[row["state"]]
-        pill_w = QFontMetrics(pill_font).horizontalAdvance(label) + 16
-        pill = QRectF(inner.right() - pill_w, inner.top(), pill_w, 18)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(bg))
-        p.drawRoundedRect(pill, 9, 9)
-        p.setFont(pill_font)
-        p.setPen(QColor(fg))
-        p.drawText(pill, Qt.AlignCenter, label)
+        pill_w = self._paint_pill(p, self._PILLS[row["state"]], inner.right(), inner.top(), pill_font)
+        # The quality gate's verdict sits under it, at the end of the exposures line.
+        quality = self._QUALITY.get(row["quality"])
+        quality_w = self._paint_pill(p, quality, inner.right(), inner.top() + 20, pill_font) + 8 if quality else 0
 
         # Title.
         title_font = display_font(14, QFont.Bold, base)
@@ -831,8 +850,9 @@ class BracketDelegate(QStyledItemDelegate):
         fm = QFontMetrics(small)
         p.setFont(small)
         p.setPen(QColor(T.TEXT_2))
-        p.drawText(QRectF(inner.left(), inner.top() + 21, inner.width(), 16), Qt.AlignVCenter | Qt.AlignLeft,
-                   fm.elidedText(row["sub"], Qt.ElideRight, int(inner.width())))
+        sub_w = inner.width() - quality_w
+        p.drawText(QRectF(inner.left(), inner.top() + 21, sub_w, 16), Qt.AlignVCenter | Qt.AlignLeft,
+                   fm.elidedText(row["sub"], Qt.ElideRight, int(sub_w)))
         line_top = inner.top() + 39
         if row["steps"]:
             # One segment per pipeline step, coloured by how that step went.
@@ -850,7 +870,7 @@ class BracketDelegate(QStyledItemDelegate):
         if text:
             # TEXT_2, not TEXT_3: on a selected row TEXT_3 drops below 4.5:1 contrast.
             p.setPen(QColor(T.ACCENT_TEXT if row["current"] else
-                            T.DANGER if row["state"] == "failed" else T.TEXT_2))
+                            T.DANGER if row["state"] in ("failed", "skipped") else T.TEXT_2))
             p.drawText(QRectF(inner.left(), line_top, text_w, 16), Qt.AlignVCenter | Qt.AlignLeft,
                        fm.elidedText(text, Qt.ElideRight, int(text_w)))
         if not button.isNull():
@@ -1183,6 +1203,7 @@ PIPELINE_STEPS = (
 )
 _OUT_BACK = QEasingCurve(QEasingCurve.OutBack)
 _OUT_BACK.setOvershoot(2.2)
+QUALITY_ROLE = Qt.UserRole + 3  # list-row data: (quality gate verdict, [reasons in plain words])
 STEPS_ROLE = Qt.UserRole + 2    # list-row data: (statuses in PIPELINE_STEPS order, current-step text)
 
 _STEP_COLOURS = {               # status -> (strip / icon colour, soft ground)

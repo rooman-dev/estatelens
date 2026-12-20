@@ -168,7 +168,48 @@ def is_own_output(path):
     return path.suffix.lower() in JPEG_EXTS and path.stem.lower().endswith(OWN_OUTPUT_ENDINGS)
 
 
+def jpeg_is_truncated(data):
+    """True if JPEG bytes stop before the picture's end marker.
+
+    OpenCV decodes a cut-off JPEG without an error (it fills the lost rows with grey). The
+    marker is looked for after the picture data starts, so the one inside an embedded
+    thumbnail doesn't count, and phones may store more data (a video, a gain map) after it.
+    """
+    i = 2
+    while i + 4 <= len(data) and data[i] == 0xFF:
+        if data[i + 1] == 0xFF:              # fill byte
+            i += 1
+        elif data[i + 1] == 0xDA:            # the picture data starts
+            return data.find(b"\xff\xd9", i) < 0
+        else:
+            i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
+    return True
+
+
+def damage(path):
+    """Why a photo can't be used ("can't be read" or "is cut off"), or None if it is sound.
+
+    Cheap next to a full decode: a RAW is unpacked but not developed, and a JPEG is
+    decoded at 1/8 size, which still reads all of its data.
+    """
+    suffix = path.suffix.lower()
+    try:
+        if suffix in RAW_EXTS:
+            with rawpy.imread(str(path)) as raw:
+                raw.unpack()
+            return None
+        if suffix in JPEG_EXTS:
+            data = path.read_bytes()
+            if data[:2] == b"\xff\xd8" and jpeg_is_truncated(data):
+                return "is cut off"
+        flags = cv2.IMREAD_REDUCED_GRAYSCALE_8 if suffix in JPEG_EXTS else cv2.IMREAD_UNCHANGED
+        return None if imread_any(path, flags) is not None else "can't be read"
+    except Exception:
+        return "can't be read"
+
+
 def find_frames(folder):
+    """The photos in `folder`. A damaged one has "damage" set and no EXIF; group_brackets() leaves it out."""
     frames = []
     paths = sorted(path for path in folder.iterdir() if path.is_file() and not is_own_output(path))
     raws = [path for path in paths if path.suffix.lower() in RAW_EXTS]
@@ -183,15 +224,35 @@ def find_frames(folder):
             exact, lens = read_shot(path)
             if path.suffix.lower() in JPEG_EXTS and exact in raw_times:
                 continue
+            problem = damage(path)
+            if problem:
+                frames.append({"path": path, "timestamp": None, "exposure": None, "f_number": None,
+                               "iso": None, "bias": None, "lens": None, "damage": problem})
+                continue
             timestamp, exposure, f_number, iso = read_exif(path)
             frames.append({"path": path, "timestamp": timestamp,
                            "exposure": exposure, "f_number": f_number, "iso": iso,
-                           "bias": read_bias(path), "lens": lens})
+                           "bias": read_bias(path), "lens": lens, "damage": None})
     return frames
 
 
 def chunk(cluster, warnings, size=BRACKET_SIZE):
-    """Split a cluster into full brackets of `size`; warn about and drop the leftovers."""
+    """Split a cluster into full brackets of `size`; warn about and drop the leftovers.
+
+    A damaged frame keeps its place in the count, so the brackets after it don't shift. Its own
+    bracket is kept without it if at least BRACKET_SIZE frames remain.
+    """
+    if any(f.get("damage") for f in cluster):
+        brackets = []
+        for i in range(0, len(cluster), size):
+            part = cluster[i:i + size]
+            good = [f for f in part if not f.get("damage")]
+            if len(part) == size and (len(good) == size or len(good) >= BRACKET_SIZE):
+                brackets.append(good)
+            elif good:
+                names = ", ".join(f["path"].name for f in good)
+                warnings.append(f"incomplete bracket skipped ({len(good)} of {size}): {names}")
+        return brackets
     full = len(cluster) - len(cluster) % size
     leftover = cluster[full:]
     if leftover:
@@ -227,6 +288,7 @@ def _repeats_exposure(frame, cluster):
     return key in {(f.get("exposure"), f.get("f_number"), f.get("iso")) for f in cluster}
 
 
+DAMAGED_FILE = "Damaged photo left out: "
 NO_EXIF_WARNING = "some files have no EXIF timestamp; grouping by filename order"
 
 
@@ -271,15 +333,19 @@ def group_brackets(frames, frames_per_bracket=BRACKET_SIZE):
     Without timestamps nothing in the files marks where one bracket ends, so frames
     are taken in filename order in sets of `frames_per_bracket`, which the user
     supplies (the app asks only for such folders; default 3).
+
+    Damaged frames (see find_frames) are reported first and never put in a bracket.
     """
-    warnings = []
+    everything = frames
+    warnings = [f"{DAMAGED_FILE}{f['path'].name} {f['damage']}" for f in frames if f.get("damage")]
+    frames = [f for f in frames if not f.get("damage")]
     if not frames:
         return [], warnings
     if not has_timestamps(frames):
         if frames_per_bracket < 2:
             raise ValueError("frames_per_bracket must be at least 2")
         warnings.append(f"{NO_EXIF_WARNING}, {frames_per_bracket} frames per bracket")
-        return chunk(sorted(frames, key=lambda f: f["path"].name), warnings, frames_per_bracket), warnings
+        return chunk(sorted(everything, key=lambda f: f["path"].name), warnings, frames_per_bracket), warnings
 
     frames = sorted(frames, key=lambda f: (f["timestamp"], f["path"].name))
     clusters = [[frames[0]]]

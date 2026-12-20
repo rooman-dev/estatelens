@@ -59,10 +59,11 @@ from core import echolearn
 from core.image_io import imread_any
 from core.memory_guard import choose_half_size
 from core.prototype import (
-    BRACKET_SIZE, CLAHE_CLIP, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
+    BRACKET_SIZE, CLAHE_CLIP, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
     bracket_warnings, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
 )
 from processing import aeroswap, datashield, tonesync
+from processing.quality_gate import check_bracket, flag_missing_exposure, plain_reasons
 from processing.scenesense import classify_scene, is_exterior
 from processing.sky_replace import read_rgb
 from ui import motion
@@ -70,7 +71,7 @@ from ui.compare import CompareDialog
 from ui.motion import Toast, Tween, fade_in, fade_window_in
 from ui.style import T, apply_theme
 from ui.widgets import (
-    STEPS_ROLE, AnimatedButton, BracketList, BracketPreviewCard, SegmentBar, ElidedLabel, FolderCard, PipelineView, ProgressBar, ToggleSwitch, app_logo,
+    QUALITY_ROLE, STEPS_ROLE, AnimatedButton, BracketList, BracketPreviewCard, SegmentBar, ElidedLabel, FolderCard, PipelineView, ProgressBar, ToggleSwitch, app_logo,
     count_photos, new_pipeline_record, pipeline_summary, update_pipeline_record,
     describe_output, divider, field_label, help_text, icon, icon_pixmap, section_title,
 )
@@ -454,6 +455,26 @@ class ScanWorker(QObject):
             self.finished.emit([], [], str(e))
 
 
+class QualitySignals(QObject):
+    checked = Signal(int, int, object)       # generation, bracket index, check_bracket() result
+
+
+class QualityTask(QRunnable):
+    """Runs the quality gate on one bracket, on the window's small thread pool."""
+
+    def __init__(self, generation, index, bracket, signals):
+        super().__init__()
+        self.generation, self.index, self.signals = generation, index, signals
+        self.paths = [f["path"] for f in bracket]
+
+    def run(self):
+        try:
+            result = check_bracket(self.paths)
+        except Exception as e:               # a fault in the check must not stop a good bracket
+            result = {"verdict": "warn", "reasons": [f"The quality check failed: {e}"], "metrics": {}}
+        self.signals.checked.emit(self.generation, self.index, result)
+
+
 class FuseWorker(QObject):
     """Fuses brackets one at a time, reporting progress through signals.
 
@@ -745,6 +766,14 @@ class MainWindow(QMainWindow):
         self._thumb_signals = ThumbnailSignals()   # no parent: a task finishing after close still has it
         self._thumb_signals.ready.connect(self.on_thumbnail_ready)
         self._compare = None          # the open compare popup, if any (display only)
+        # Quality gate: every bracket is checked after a scan, at most two at a time.
+        self._quality = {}            # bracket index -> check_bracket() result
+        self._checks_left = 0         # Process waits until this is 0
+        self._quality_generation = 0  # bumped on every scan, so a late result from an old one is dropped
+        self._quality_pool = QThreadPool(self)
+        self._quality_pool.setMaxThreadCount(2)
+        self._quality_signals = QualitySignals()
+        self._quality_signals.checked.connect(self.on_bracket_checked)
         self._lined_up = {}           # compare popup: before photos already lined up with their result
 
         # Previews get their own thread so decoding a RAW never locks the toolbar.
@@ -809,6 +838,8 @@ class MainWindow(QMainWindow):
         self.list = BracketList()
         self.list.setObjectName("BracketList")
         self.list.setAccessibleName("Brackets")
+        self.quality_summary = help_text("")
+        self.quality_summary.setVisible(False)
         self.half_size = ToggleSwitch("Half size")
         # On by default: full size needs ~3.6 GB for a 3 x 20 MP bracket, and half size is
         # still larger than the 2048 px web copy. Unticked, the memory guard still falls back
@@ -968,6 +999,7 @@ class MainWindow(QMainWindow):
         side.addWidget(divider())
         side.addSpacing(8)
         side.addWidget(section_title("Brackets"))
+        side.addWidget(self.quality_summary)
         side.addWidget(self.list, 1)
 
         # Centre: the before/after comparison.
@@ -1189,6 +1221,7 @@ class MainWindow(QMainWindow):
         self.list.clear()
         self.brackets = []
         self.clear_previews()
+        self.reset_quality()
         self.status.setText("Scanning…")
         self.start_worker(ScanWorker(self.input_dir, self.frames_per_bracket.value()))
 
@@ -1223,7 +1256,10 @@ class MainWindow(QMainWindow):
         self.frames_label.setVisible(no_exif)
         self.frames_per_bracket.setVisible(no_exif)
         for w in warnings:
-            self.add_item(f"⚠ {w}", WARNING_COLOR)
+            if w.startswith(DAMAGED_FILE):
+                self.add_item(w, FAIL_COLOR)      # no ⚠ in front: drawn as a red error row
+            else:
+                self.add_item(f"⚠ {w}", WARNING_COLOR)
         for i, bracket in enumerate(brackets, 1):
             exposures = ", ".join(describe_exposure(f, bracket) for f in bracket)
             # Tag the header and its file rows with the bracket index, so clicking
@@ -1235,7 +1271,63 @@ class MainWindow(QMainWindow):
                 self.add_item(f"      {f['path'].name}", index=i - 1)
         self.progress.setMaximum(max(len(brackets), 1))
         self.progress.setValue(0)
-        self.status.setText(f"{len(brackets)} bracket(s) ready." if brackets else "Nothing to process.")
+        self.status.setText("Checking the photos…" if brackets else "Nothing to process.")
+        self.start_quality_checks()
+
+    # --- quality gate ------------------------------------------------------------
+
+    def reset_quality(self):
+        self._quality_pool.clear()                # drops checks that haven't started
+        self._quality_generation += 1
+        self._quality = {}
+        self._checks_left = 0
+        self.update_quality_summary()
+
+    def start_quality_checks(self):
+        self.reset_quality()
+        self._checks_left = len(self.brackets)
+        for i, bracket in enumerate(self.brackets):
+            self._quality_pool.start(QualityTask(self._quality_generation, i, bracket, self._quality_signals))
+        self.update_quality_summary()
+
+    @Slot(int, int, object)
+    def on_bracket_checked(self, generation, index, result):
+        if generation != self._quality_generation:
+            return                                # from a scan that has since been replaced
+        self._quality[index] = flag_missing_exposure(result, len(self.brackets[index]),
+                                                     [len(bracket) for bracket in self.brackets])
+        self._checks_left -= 1
+        self.show_quality_row(index)
+        self.update_quality_summary()
+        if self._checks_left == 0:
+            usable = len(self.processable())
+            self.status.setText(f"{usable} bracket(s) ready." if usable else "No bracket can be processed.")
+            self.set_busy(self._busy)             # Process may be enabled now
+
+    def rejected(self, index):
+        return self._quality.get(index, {}).get("verdict") == "reject"
+
+    def processable(self):
+        """Indices of the brackets Process works on: all but the rejected ones."""
+        return [i for i in range(len(self.brackets)) if not self.rejected(i)]
+
+    def show_quality_row(self, index):
+        """Put the verdict on the bracket's row; a rejected one also says why it is skipped."""
+        result, item = self._quality[index], self.bracket_items[index]
+        reasons = plain_reasons(result)
+        item.setData(QUALITY_ROLE, (result["verdict"], reasons))
+        if self.rejected(index):
+            item.setText(f"{item.text().split('  —')[0]}  — skipped: {reasons[0]}")
+
+    def update_quality_summary(self):
+        total, checked = len(self.brackets), len(self._quality)
+        self.quality_summary.setVisible(bool(self._checks_left or checked))
+        if self._checks_left:
+            self.quality_summary.setText(f"Checking {min(checked + 1, total)} of {total}…")
+            return
+        ok, warn, bad = (sum(r["verdict"] == v for r in self._quality.values()) for v in ("ok", "warn", "reject"))
+        self.quality_summary.setText(f"{total} bracket{'' if total == 1 else 's'}: {ok} OK, "
+                                     f"{warn} warning{'' if warn == 1 else 's'}, {bad} rejected")
 
     def add_item(self, text, color=None, index=None):
         item = QListWidgetItem(text)
@@ -1256,15 +1348,19 @@ class MainWindow(QMainWindow):
             self.process_button.setEnabled(False)
             self.status.setText("Cancelling after the current bracket…")
             return
-        for i, item in enumerate(self.bracket_items):
+        indices = self.processable()
+        if not indices:
+            return
+        for i in indices:
+            item = self.bracket_items[i]
             item.setText(item.text().split("  —")[0])
             item.setForeground(self.list.palette().text().color())
         self.clear_previews()  # these outputs are about to be overwritten
         self._refusing_one = False
-        self.progress.setMaximum(len(self.brackets))
+        self.progress.setMaximum(len(indices))
         self.progress.setValue(0)
         self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
-                                     *self.post_settings(),
+                                     *self.post_settings(), indices=indices,
                                      replace_sky=self.replace_skies.isChecked(),
                                      web_export=self.web_export.isChecked(),
                                      tone_sync=self.tone_sync.isChecked()))
@@ -1730,7 +1826,9 @@ class MainWindow(QMainWindow):
         if index not in self.results:
             self.before_pane.clear_image()
             self.after_pane.clear_image()
-            self.preview_status.setText(f"Bracket {index + 1} has not been fused yet.")
+            self.preview_status.setText(
+                f"Bracket {index + 1} is rejected. {plain_reasons(self._quality[index])[0]}."
+                if self.rejected(index) else f"Bracket {index + 1} has not been fused yet.")
             self.update_sky_buttons()
             return
         if index in self._preview_cache:
@@ -2005,9 +2103,10 @@ class MainWindow(QMainWindow):
 
     @Slot(int, int, bool)
     def on_fuse_finished(self, fused, failed, cancelled):
-        summary = f"{fused} fused, {failed} failed"
+        skipped = 0 if self._refusing_one else len(self.brackets) - len(self.processable())
+        summary = f"{fused} fused, {failed} failed" + (f", {skipped} rejected and skipped" if skipped else "")
         self.status.setText(f"Cancelled: {summary}." if cancelled else f"Done: {summary}. Output in {self.output_dir}")
-        self.show_run_toast(fused, failed, cancelled)
+        self.show_run_toast(fused, failed, cancelled, skipped)
 
     # --- thread management -----------------------------------------------------
 
@@ -2085,10 +2184,10 @@ class MainWindow(QMainWindow):
         self.process_button.style().polish(self.process_button)
         # A running post-processing pass is writing a JPEG that Process would overwrite.
         self.process_button.setEnabled(
-            processing or (not locked and bool(self.brackets) and self._post_thread is None))
+            processing or (not locked and self._checks_left == 0 and bool(self.processable()) and self._post_thread is None))
         self.update_sky_buttons()
 
-    def show_run_toast(self, fused, failed, cancelled):
+    def show_run_toast(self, fused, failed, cancelled, skipped=0):
         """Look only: a short corner notice saying how the run went."""
         started, self._run_started = self._run_started, None
         took = f" in {time.perf_counter() - started:.0f} s" if started is not None else ""
@@ -2099,6 +2198,8 @@ class MainWindow(QMainWindow):
             text, kind = f"{fused} {plural} processed, {failed} failed{took}", "danger" if not fused else "warning"
         else:
             text, kind = f"{fused} {plural} processed{took}", "success"
+        if skipped:
+            text += f" · {skipped} rejected, skipped"
         self.toast.show_message(text, kind)
 
     def confirm_stop(self):
@@ -2145,6 +2246,8 @@ class MainWindow(QMainWindow):
             self._preview_pending = None
             self._preview_thread.quit()
             self._preview_thread.wait()
+        self.reset_quality()
+        self._quality_pool.waitForDone()                 # at most two brackets still being checked
         QThreadPool.globalInstance().waitForDone(3000)   # a "now processing" picture still loading
         event.accept()
 
