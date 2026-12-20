@@ -393,6 +393,28 @@ def is_exterior(image, source=None, db_path=DEFAULT_DB):
     return result, conf
 
 
+def saved_correction(source, db_path):
+    """Use the absolute output path so matching camera names in other shoots stay separate."""
+    with closing(sqlite3.connect(db_path)) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='scene_classifications'").fetchone():
+            return None
+        row = conn.execute("SELECT true_label FROM scene_classifications WHERE source=? "
+                           "AND call='classify_scene' AND true_label IS NOT NULL ORDER BY id DESC LIMIT 1",
+                           (str(Path(source).resolve()),)).fetchone()
+        return row[0] if row else None
+
+
+def correct_scene(conn, source, label):
+    """Keep the model prediction and confidence intact for later evaluation."""
+    if label not in ("kitchen", "bathroom", "bedroom-living", "exterior", "other"):
+        raise ValueError("Unknown scene label")
+    changed = conn.execute("UPDATE scene_classifications SET true_label=? WHERE id=("
+                           "SELECT id FROM scene_classifications WHERE source=? AND call='classify_scene' "
+                           "ORDER BY id DESC LIMIT 1)", (label, str(Path(source).resolve())))
+    if not changed.rowcount:
+        raise ValueError("No saved scene prediction for this photo")
+
+
 def classify_scene(image, source=None, db_path=DEFAULT_DB):
     """-> (label, confidence), label in kitchen / bathroom / bedroom-living / exterior / other."""
     p_exterior, rooms = _probabilities(image)

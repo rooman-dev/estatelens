@@ -1,0 +1,51 @@
+"""Thumbnail selectors for the batch settings and the selected photo."""
+
+from functools import lru_cache
+
+from PySide6.QtCore import QSize, Qt
+from PySide6.QtGui import QIcon, QImage, QPixmap
+from PySide6.QtWidgets import QListWidget, QListWidgetItem
+
+from processing import sky_presets
+
+
+@lru_cache(maxsize=len(sky_presets.PRESETS))
+def thumbnail(path):
+    rgb = sky_presets.load(path)
+    h, w = rgb.shape[:2]
+    image = QImage(rgb.data, w, h, 3*w, QImage.Format_RGB888)
+    return image.scaled(160, 160, Qt.KeepAspectRatio, Qt.SmoothTransformation).copy()
+
+
+class SkyGallery(QListWidget):
+    def __init__(self, batch=False):
+        super().__init__()
+        self.setAccessibleName("Default batch sky" if batch else "Preview sky presets")
+        self.setViewMode(QListWidget.IconMode)
+        self.setMovement(QListWidget.Static)
+        self.setIconSize(QSize(160, 90))
+        self.setGridSize(QSize(178, 118))
+        self.setWrapping(batch)
+        self.setFixedHeight(248 if batch else 142)
+        self.setHorizontalScrollMode(QListWidget.ScrollPerPixel)
+        self.setVerticalScrollMode(QListWidget.ScrollPerPixel)
+        for path in sky_presets.PRESETS:
+            try:
+                icon = QIcon(QPixmap.fromImage(thumbnail(path)))
+            except ValueError:
+                continue
+            item = QListWidgetItem(icon, sky_presets.name(path))
+            item.setData(Qt.UserRole, path)
+            item.setToolTip(f"{item.text()} · {sky_presets.kind(path)}")
+            self.addItem(item)
+        self.select_path(sky_presets.DEFAULT)
+
+    def select_path(self, path):
+        for i in range(self.count()):
+            if self.item(i).data(Qt.UserRole) == path:
+                self.setCurrentRow(i)
+                return
+
+    def path(self):
+        item = self.currentItem()
+        return item.data(Qt.UserRole) if item is not None else None

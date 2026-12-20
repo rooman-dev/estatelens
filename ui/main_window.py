@@ -44,6 +44,7 @@ import tempfile
 import time
 import weakref
 from collections import OrderedDict
+from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -53,13 +54,13 @@ import rawpy
 from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThread, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMessageBox,
+    QApplication, QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QButtonGroup, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget,
     QVBoxLayout, QWidget,
 )
 
 from core import desktop_jobs, echolearn, scheduler
-from core.image_io import WriteError, imread_any, writing
+from core.image_io import existing_extra, WriteError, imread_any, writing
 from core.memory_guard import TILED_NOTE, choose_tile_size
 from core.preflight import bracket_bytes, check_output
 from core.prototype import (
@@ -67,7 +68,7 @@ from core.prototype import (
     bracket_warnings, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
     unsupported_warning,
 )
-from processing import aeroswap, datashield, tonesync
+from processing import aeroswap, datashield, tonesync, scenesense, sky_presets
 from processing.single_image import prepare_single
 from processing.quality_gate import check_bracket, flag_missing_exposure, plain_reasons
 from processing.scenesense import classify_scene, is_exterior
@@ -75,11 +76,12 @@ from processing.sky_replace import read_rgb
 from ui import motion
 from ui.compare import CompareDialog, line_up
 from ui.zoom import Zoom
+from ui.sky_gallery import SkyGallery
 from ui.messages import plain_error, plain_warning, run_summary
 from ui.motion import Toast, Tween, fade_in, fade_window_in
 from ui.style import T, apply_theme
 from ui.widgets import (
-    QUALITY_ROLE, STEPS_ROLE, AnimatedButton, BracketList, BracketPreviewCard, SegmentBar, ElidedLabel, FolderCard, PipelineView, ProgressBar, ToggleSwitch, app_logo,
+    SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, AnimatedButton, BracketList, BracketPreviewCard, SegmentBar, ElidedLabel, FolderCard, PipelineView, ProgressBar, ToggleSwitch, app_logo,
     count_photos, new_pipeline_record, pipeline_summary, update_pipeline_record,
     describe_output, divider, field_label, help_text, icon, icon_pixmap, section_title,
 )
@@ -95,6 +97,8 @@ CONTRAST_RANGE = (1.0, 3.0, 0.1)    # min, max, step
 SATURATION_RANGE = (1.0, 2.0, 0.05)
 SLIDER_SETTLE_MS = 300      # merges bursts of wheel/arrow-key steps into one run
 RUN_CLICK_GUARD_S = 0.6     # Process turns into Cancel: ignore the second click of a double-click
+SCENE_NAMES = {"kitchen": "Kitchen", "bathroom": "Bathroom", "bedroom-living": "Bedroom / living",
+               "exterior": "Exterior", "other": "Other interior"}
 SCENE_WORDS = {"kitchen": "kitchens", "bathroom": "bathrooms", "bedroom-living": "bedrooms and living rooms",
                "exterior": "exteriors", "other": "other photos"}
 
@@ -108,6 +112,7 @@ class SkyPreview:
     preview: object          # QImage with the sky replaced, or None if skipped
     coverage: object         # share of the photo detected as sky, or None
     reason: object           # why the sky was not replaced, or None
+    sky_path: object = None
 
     @property
     def applied(self):
@@ -451,16 +456,52 @@ class PreviewWorker(QObject):
             self.finished.emit()
 
 
+class SceneCorrectionWorker(QObject):
+    """Persist the correction and undo an automatic replacement for an interior."""
+    ready = Signal(int, str, str)
+    finished = Signal()
+
+    def __init__(self, index, label, paths):
+        super().__init__()
+        self.index, self.label = index, label
+        self.source, self.output = paths
+
+    @Slot()
+    def run(self):
+        try:
+            exterior = self.label == "exterior"
+            with closing(scheduler.connect(scheduler.DEFAULT_DB)) as conn, conn:
+                scenesense.correct_scene(conn, self.output, self.label)
+                conn.execute("UPDATE jobs SET settings=json_set(settings, '$.scene', ?, '$.corrected', "
+                             "json('true'), '$.group', ?) WHERE output_path=? AND "
+                             "json_extract(settings, '$.desktop_run') IS NOT NULL",
+                             (self.label, tonesync.scene_group(exterior, 1.), str(self.output.resolve())))
+                original = existing_extra(aeroswap.nosky_path(self.output))
+                if not exterior and original.is_file():
+                    # Restore the actual pre-sky bytes, including after a tone pass.
+                    if datashield.web_path(self.output).exists():
+                        datashield.web_step(read_rgb(original), self.source, self.output)
+                    tonesync.remove_untoned(self.output)
+                    original.replace(self.output)
+            self.ready.emit(self.index, self.label, "")
+        except Exception as exc:
+            self.ready.emit(self.index, self.label, plain_error(exc))
+        finally:
+            self.finished.emit()
+
+
 class SkyPreviewWorker(QObject):
     """Check for sky with AeroSwap on a downscaled copy; the fused JPEG is not changed."""
 
     ready = Signal(int, object, str)  # index, SkyPreview, error
     finished = Signal()
 
-    def __init__(self, index, after_path):
+    def __init__(self, index, after_path, sky_path=sky_presets.DEFAULT,
+                 strength=aeroswap.LIGHTING_STRENGTH, correction=None):
         super().__init__()
         self.index = index
         self.after_path = after_path
+        self.sky_path, self.strength, self.correction = sky_path, strength, correction
 
     @Slot()
     def run(self):
@@ -469,16 +510,17 @@ class SkyPreviewWorker(QObject):
             if fused is None:
                 raise ValueError(f"could not read {self.after_path.name}")
             small = downscale(fused)
-            verdict = aeroswap.scene_verdict(small)
+            verdict = self.correction == "exterior" if self.correction else aeroswap.scene_verdict(small)
             rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
             # A confident interior is skipped before the model runs.
             probability = None if verdict is False else aeroswap.sky_probability(rgb)
-            result = aeroswap.replace_sky(rgb, verdict, prob=probability)
+            result = aeroswap.replace_sky(rgb, verdict, prob=probability,
+                                          sky_path=self.sky_path, strength=self.strength)
             overlay = (to_qimage(aeroswap.overlay_mask(rgb, probability))
                        if probability is not None else None)
             preview = to_qimage(result.image) if result.applied else None
             self.ready.emit(self.index, SkyPreview(verdict, probability, overlay, preview,
-                                                   result.sky_fraction, result.reason), "")
+                                                   result.sky_fraction, result.reason, self.sky_path), "")
         except Exception as e:
             self.ready.emit(self.index, None, plain_error(e))
         finally:
@@ -491,20 +533,21 @@ class SkyCompositeWorker(QObject):
     ready = Signal(int, object, object, str)  # index, QImage, sky path, error
     finished = Signal()
 
-    def __init__(self, index, fused_path, sky_path, verdict, probability):
+    def __init__(self, index, fused_path, sky_path, verdict, probability, strength):
         super().__init__()
         self.index = index
         self.fused_path = fused_path
         self.sky_path = sky_path
         self.verdict = verdict
         self.probability = probability
+        self.strength = strength
 
     @Slot()
     def run(self):
         try:
             fused = downscale(read_rgb(self.fused_path))
-            sky = read_rgb(self.sky_path)
-            result = aeroswap.replace_sky(fused, self.verdict, sky_rgb=sky, prob=self.probability)
+            result = aeroswap.replace_sky(fused, self.verdict, sky_path=self.sky_path,
+                                          prob=self.probability, strength=self.strength)
             if not result.applied:
                 raise ValueError(result.reason)
             self.ready.emit(self.index, to_qimage(result.image), self.sky_path, "")
@@ -520,19 +563,20 @@ class SkySaveWorker(QObject):
     done = Signal(int, object, str)  # index, output path, error
     finished = Signal()
 
-    def __init__(self, index, fused_path, sky_path, verdict, output_path):
+    def __init__(self, index, fused_path, sky_path, verdict, output_path, strength):
         super().__init__()
         self.index = index
         self.fused_path = fused_path
         self.sky_path = sky_path          # None: the generated clear blue sky
         self.verdict = verdict
         self.output_path = output_path
+        self.strength = strength
 
     @Slot()
     def run(self):
         try:
             aeroswap.save_sky_version(self.fused_path, self.output_path, self.verdict,
-                                      sky_path=self.sky_path)
+                                      sky_path=self.sky_path, strength=self.strength)
             self.done.emit(self.index, self.output_path, "")
         except Exception as e:
             self.done.emit(self.index, self.output_path, plain_error(e))
@@ -625,7 +669,7 @@ class FuseWorker(QObject):
     # index, success, output name or error, middle-exposure path, output path
     bracket_done = Signal(int, bool, str, object, object)
     fused_size_mode = Signal(int, bool)  # index, requested output resolution
-    scene_ready = Signal(int, str)     # index, SceneSense label
+    scene_ready = Signal(int, str, float, bool)   # index, label, confidence, user corrected
     run_checked = Signal()               # the output folder is fine: processing starts now
     problem_found = Signal(int)          # index; an optional step failed, the photo itself is saved
     stopped = Signal(str)                # why the run ended early, in plain words; before finished
@@ -637,7 +681,8 @@ class FuseWorker(QObject):
 
     def __init__(self, brackets, out_dir, settings, clahe_clip, saturation, indices=None,
                  replace_sky=True, web_export=True, tone_sync=False, *, saved=None,
-                 frames_per_bracket=BRACKET_SIZE, track=True):
+                 frames_per_bracket=BRACKET_SIZE, track=True,
+                 sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH):
         super().__init__()
         self.brackets = brackets
         self.out_dir = out_dir
@@ -649,9 +694,11 @@ class FuseWorker(QObject):
         self.tone_sync = tone_sync
         self.saved = saved
         self.track = track
+        self.sky_path, self.strength = sky_path, strength
         self.options = dict(asdict(settings), clahe_clip=clahe_clip, saturation=saturation,
                             replace_sky=replace_sky, web_export=web_export, tone_sync=tone_sync,
-                            frames_per_bracket=frames_per_bracket)
+                            frames_per_bracket=frames_per_bracket, lighting=strength,
+                            sky_preset=sky_path.name if sky_path else None)
         self.indices = list(range(len(brackets))) if indices is None else list(indices)
         self._cancelled = False
         self._running_step = None   # (index, step) last reported as running, to mark failed on an error
@@ -757,15 +804,18 @@ class FuseWorker(QObject):
                 if isinstance(e, WriteError):
                     stop = reason
             else:
-                label = None
+                label, confidence, correction = None, 0., None
                 group = tonesync.UNSURE_GROUP   # ToneSync group; unclassified brackets are left alone
                 self.report(i, "scene", "running")
                 try:
                     # SceneSense expects BGR; fuse_to_image returns RGB.
                     bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-                    label, _conf = classify_scene(bgr, source=out_path.name)
-                    self.scene_ready.emit(i, label)
-                    group = tonesync.scene_group(*is_exterior(bgr, db_path=None))
+                    label, confidence = classify_scene(bgr, source=str(out_path.resolve()), db_path=scheduler.DEFAULT_DB)
+                    correction = scenesense.saved_correction(out_path, scheduler.DEFAULT_DB)
+                    label = correction or label
+                    self.scene_ready.emit(i, label, confidence, bool(correction))
+                    group = (tonesync.scene_group(label == "exterior", 1.) if correction
+                             else tonesync.scene_group(*is_exterior(bgr, db_path=None)))
                     self.report(i, "scene", "done", str(label).replace("_", " "))
                 except Exception:
                     # Unclassified: EchoLearn just skips this bracket.
@@ -773,6 +823,7 @@ class FuseWorker(QObject):
                 errors = []
                 note, _final = finish_output(enhanced, out_path, middle_path,
                                              self.replace_sky, self.web_export, errors=errors,
+                                             sky_path=self.sky_path, strength=self.strength, correction=correction,
                                              progress=lambda step, status, note, i=i: self.report(
                                                  i, step, status, note))
                 if self.tone_sync:
@@ -786,7 +837,8 @@ class FuseWorker(QObject):
                 if conn:
                     # All requested JPEGs have been published before we mark this complete.
                     desktop_jobs.record_result(conn, self.ids[i], group, label, half_size, memory_note,
-                                               prefix, plain_error(errors[0]) if errors else None)
+                                               prefix, plain_error(errors[0]) if errors else None,
+                                               confidence, bool(correction))
                 self.processed += 1
                 tone_items.append({"name": out_path.stem, "out_path": out_path, "source_path": middle_path,
                                    "group": group, "index": i})
@@ -802,7 +854,7 @@ class FuseWorker(QObject):
             tone_items.sort(key=lambda item: item["index"])
             if self.saved:
                 for item in tone_items:
-                    original = tonesync.untoned_path(item["out_path"])
+                    original = existing_extra(tonesync.untoned_path(item["out_path"]))
                     if original.exists():
                         original.replace(item["out_path"])
             notes, error = self.run_tone_step(tone_items)
@@ -855,9 +907,11 @@ class PostWorker(QObject):
     finished = Signal()
 
     def __init__(self, index, image, clahe_clip, saturation, out_path, source_path=None,
-                 replace_sky=True, web_export=True):
+                 replace_sky=True, web_export=True, sky_path=sky_presets.DEFAULT,
+                 strength=aeroswap.LIGHTING_STRENGTH, correction=None):
         super().__init__()
         self.index = index
+        self.sky_path, self.strength, self.correction = sky_path, strength, correction
         self.image = image
         self.clahe_clip = clahe_clip
         self.saturation = saturation
@@ -875,7 +929,8 @@ class PostWorker(QObject):
             # Rewriting the JPEG drops a replaced sky and outdates the web copy: redo both.
             errors = []
             note, out = finish_output(out, self.out_path, self.source_path or self.out_path,
-                                      self.replace_sky, self.web_export, errors=errors)
+                                      self.replace_sky, self.web_export, errors=errors, sky_path=self.sky_path,
+                                      strength=self.strength, correction=self.correction)
             self.redone.emit(self.index, not errors, Path(self.out_path).name + note)
             # Build the preview from the array we already have instead of re-reading the JPEG.
             after = to_qimage(downscale(out))
@@ -907,7 +962,8 @@ def straighten_note(note):
     return "not straightened"
 
 
-def finish_output(enhanced, out_path, source_path, replace_sky, web_export, progress=None, errors=None):
+def finish_output(enhanced, out_path, source_path, replace_sky, web_export, progress=None, errors=None,
+                  sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH, correction=None):
     """The steps after the processed JPEG is written: AeroSwap sky step, then DataShield web export.
 
     Returns (short note for the list row, final RGB image). A failing step is
@@ -932,7 +988,8 @@ def finish_output(enhanced, out_path, source_path, replace_sky, web_export, prog
     if replace_sky:
         report("sky", "running", "looking for real sky")
         try:
-            result = aeroswap.sky_step(enhanced, out_path)
+            override = {"exterior": correction == "exterior"} if correction else {}
+            result = aeroswap.sky_step(enhanced, out_path, sky_path=sky_path, strength=strength, **override)
             if result.applied:
                 final = result.image
                 notes.append("sky replaced")
@@ -1050,11 +1107,12 @@ class MainWindow(QMainWindow):
         self._preview_wanted = None  # index the user is currently asking to see
         self._preview_pending = None # queued while a decode is in flight
         self._results_half_size = {}     # bracket index -> half-size option its output was fused with
+        self._corrections = {}
         self._scene_types = {}           # bracket index -> SceneSense label
         self._sky_thread = None
         self._sky_worker = None
         self._sky_cache = {}             # bracket index -> SkyPreview
-        self._sky_composite_cache = {}   # bracket index -> (replaced QImage, sky path or None for blue sky)
+        self._sky_composite_cache = {}   # bracket index -> (replaced QImage, sky path, lighting percent)
         self._sky_display_index = None   # overlay currently shown in the After pane
         self._sky_display_mode = None    # mask, composite, or None
 
@@ -1121,7 +1179,7 @@ class MainWindow(QMainWindow):
         self.straighten.setChecked(True)
         self.replace_skies = ToggleSwitch("Replace skies")
         self.replace_skies.setChecked(True)
-        self.replace_skies.setToolTip("Where real sky is present, replace it with a clear blue sky. "
+        self.replace_skies.setToolTip("Where real sky is present, replace it with the selected preset. "
                                       "The untouched version is kept as *_nosky.jpg.")
         self.web_export = ToggleSwitch("Web export")
         self.web_export.setChecked(True)
@@ -1196,7 +1254,7 @@ class MainWindow(QMainWindow):
         self.sky_button.setEnabled(False)
         self.choose_sky_button = AnimatedButton("Use my own sky…")
         self.choose_sky_button.setIcon(icon("swap"))
-        self.choose_sky_button.setToolTip("Use your own sky photo instead of the clear blue sky.")
+        self.choose_sky_button.setToolTip("Use your own sky photo instead of a preset.")
         self.choose_sky_button.setEnabled(False)
         self.save_sky_button = AnimatedButton("Save sky version…")
         self.save_sky_button.setIcon(icon("save"))
@@ -1297,6 +1355,25 @@ class MainWindow(QMainWindow):
             sky_row.addWidget(button)
         sky_row.addStretch(1)
         viewer_layout.addLayout(sky_row)
+        self.sky_gallery = SkyGallery()
+        self.sky_gallery.setEnabled(False)
+        self.sky_gallery.itemClicked.connect(lambda item: self.preview_preset(item.data(Qt.UserRole)))
+        viewer_layout.addWidget(self.sky_gallery)
+        self.lighting = QSlider(Qt.Horizontal)
+        self.lighting.setRange(0, 100)
+        self.lighting.setValue(40)
+        self.lighting.setAccessibleName("Match lighting")
+        self.lighting.setToolTip("Match foreground lighting for previews and the next batch")
+        self.lighting_value = QLabel("40%")
+        lighting_row = QHBoxLayout()
+        lighting_row.addWidget(QLabel("Match lighting"))
+        lighting_row.addWidget(self.lighting, 1)
+        lighting_row.addWidget(self.lighting_value)
+        viewer_layout.addLayout(lighting_row)
+        self._lighting_timer = QTimer(self)
+        self._lighting_timer.setSingleShot(True)
+        self._lighting_timer.timeout.connect(self.refresh_lighting)
+        self.lighting.valueChanged.connect(self.lighting_changed)
 
         # Right: the inspector, grouped by when each setting takes effect.
         inspector_body = QWidget()
@@ -1309,7 +1386,7 @@ class MainWindow(QMainWindow):
         for toggle, note in ((self.half_size, "Quick preview at half resolution."),
                              (self.align, "Corrects small camera movement between shots."),
                              (self.straighten, "Makes walls and door frames vertical."),
-                             (self.replace_skies, "A clear blue sky where real sky shows."),
+                             (self.replace_skies, "Use the selected preset where real sky shows."),
                              (self.web_export, "Adds a 2048 px copy with GPS removed."),
                              (self.tone_sync, "Evens out brightness and colour across the shoot.")):
             inspect.addWidget(toggle)
@@ -1335,6 +1412,11 @@ class MainWindow(QMainWindow):
             row.addWidget(button)
             inspect.addLayout(row)
             inspect.addSpacing(6)
+        inspect.addWidget(section_title("Default batch sky"))
+        self.batch_gallery = SkyGallery(batch=True)
+        self.batch_gallery.currentRowChanged.connect(
+            lambda _: self.sky_gallery.select_path(self.batch_gallery.path()))
+        inspect.addWidget(self.batch_gallery)
         inspect.addStretch(1)
         inspector = QScrollArea()
         inspector.setObjectName("Inspector")
@@ -1456,6 +1538,7 @@ class MainWindow(QMainWindow):
         self.photo_button.clicked.connect(self.show_photo_selected)
         self.compare_button.clicked.connect(lambda: self.open_compare(self._shown))
         self.list.itemDelegate().compareClicked.connect(self.open_compare)
+        self.list.itemDelegate().sceneClicked.connect(self.scene_menu)
         self.list.currentItemChanged.connect(self.on_list_selection)
         self.list.currentItemChanged.connect(self.on_pipeline_selection)
         for slider, value_range in ((self.contrast, CONTRAST_RANGE), (self.saturation, SATURATION_RANGE)):
@@ -1669,6 +1752,10 @@ class MainWindow(QMainWindow):
                              (self.straighten, "straighten"), (self.replace_skies, "replace_sky"),
                              (self.web_export, "web_export"), (self.tone_sync, "tone_sync")):
             switch.setChecked(options[name])
+        preset = options.get("sky_preset")
+        if preset:
+            self.batch_gallery.select_path(sky_presets.FOLDER / preset)
+        self.lighting.setValue(round(options.get("lighting", .4) * 100))
         self._batch_sliders = tuple(round(options[k] * SLIDER_SCALE) for k in ("clahe_clip", "saturation"))
         self.sync_sliders()
         self.output_dir = Path(next(iter(saved.rows.values()))["output_path"]).parent
@@ -1690,6 +1777,7 @@ class MainWindow(QMainWindow):
                                      replace_sky=self.replace_skies.isChecked(),
                                      web_export=self.web_export.isChecked(),
                                      tone_sync=self.tone_sync.isChecked(), saved=saved,
+                                     sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100,
                                      frames_per_bracket=self.frames_per_bracket.value()))
 
     @Slot()
@@ -1700,6 +1788,7 @@ class MainWindow(QMainWindow):
             return
         for i in self._run_indices:
             item = self.bracket_items[i]
+            item.setData(SCENE_ROLE, None)
             item.setText(item.text().split("  —")[0])
             item.setForeground(self.list.palette().text().color())
         self.clear_previews()
@@ -1710,7 +1799,8 @@ class MainWindow(QMainWindow):
                 settings = json.loads(row["settings"])
                 self._results_half_size[i] = settings["actual_half"]
                 if settings["scene"]:
-                    self._scene_types[i] = settings["scene"]
+                    self.on_scene_ready(i, settings["scene"], settings.get("confidence") or 0.,
+                                        settings.get("corrected", False))
                 out = Path(row["output_path"])
                 self.results[i] = (Path(paths[len(paths)//2]), out)
                 self._bracket_sliders[i] = self._batch_sliders
@@ -1867,9 +1957,51 @@ class MainWindow(QMainWindow):
         return ((self.contrast, CONTRAST_RANGE, "clahe_clip"),
                 (self.saturation, SATURATION_RANGE, "saturation"))
 
-    @Slot(int, str)
-    def on_scene_ready(self, index, label):
+    @Slot(int, str, float, bool)
+    def on_scene_ready(self, index, label, confidence=0., corrected=False):
         self._scene_types[index] = label
+        if corrected:
+            self._corrections[index] = label
+        name = SCENE_NAMES.get(label, label) if corrected or label != "other" else "Other"
+        text = f"{name} · corrected" if corrected else f"{name} {confidence:.0%}"
+        item = self.bracket_items[index]
+        item.setData(SCENE_ROLE, text)
+        self.list.itemDelegate().sizeHintChanged.emit(self.list.indexFromItem(item))
+        if self.selected_index() == index:
+            self.update_suggestion()
+
+    def scene_menu(self, index):
+        if index not in self.results or self._busy or self._sky_thread or self._post_thread or self._post_timer.isActive():
+            return
+        self.list.setCurrentItem(self.bracket_items[index])
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        for label, text in SCENE_NAMES.items():
+            menu.addAction(text, lambda checked=False, value=label: self.correct_scene(index, value))
+        rect = self.list.visualItemRect(self.bracket_items[index])
+        menu.popup(self.list.viewport().mapToGlobal(rect.bottomLeft()))
+
+    def correct_scene(self, index, label):
+        worker = SceneCorrectionWorker(index, label, self.results[index])
+        self.start_sky_task(worker, worker.ready, self.on_scene_corrected, "Updating the scene…")
+
+    @Slot(int, str, str)
+    def on_scene_corrected(self, index, label, error):
+        if error:
+            self.status.setText(f"Scene correction failed: {error}")
+            return
+        self.on_scene_ready(index, label, corrected=True)
+        self._sky_cache.pop(index, None)
+        self._sky_composite_cache.pop(index, None)
+        self._preview_cache.pop(index, None)
+        if self._preview_worker is not None and self._preview_worker.index == index:
+            self._preview_stale = True
+        item = self.bracket_items[index]
+        item.setText(item.text().split("  —")[0] + "  — ✓ " + self.results[index][1].name)
+        if index == self.selected_index():
+            self._sky_display_index = self._sky_display_mode = None
+            self.show_preview(index)
+        self.status.setText(f"Scene corrected to {SCENE_NAMES[label]}.")
 
     def on_slider_released(self, slider):
         index = self._slider_target
@@ -1965,14 +2097,16 @@ class MainWindow(QMainWindow):
             self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
                                          *self.post_settings(index), indices=[index],
                                          replace_sky=self.replace_skies.isChecked(),
-                                         web_export=self.web_export.isChecked(), track=False))
+                                         web_export=self.web_export.isChecked(), track=False,
+                                         sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100))
             return
         self._fused_cache.move_to_end(index)
         clahe_clip, saturation = self.post_settings(index)
         worker = PostWorker(index, cached[1], clahe_clip, saturation, self.results[index][1],
                             source_path=self.results[index][0],
                             replace_sky=self.replace_skies.isChecked(),
-                            web_export=self.web_export.isChecked())
+                            web_export=self.web_export.isChecked(), correction=self._corrections.get(index),
+                            sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100)
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -2020,7 +2154,7 @@ class MainWindow(QMainWindow):
     def sky_source(self, index):
         """The photo manual sky tools start from: the untouched _nosky copy if the sky was already replaced."""
         output = Path(self.results[index][1])
-        nosky = aeroswap.nosky_path(output)
+        nosky = existing_extra(aeroswap.nosky_path(output))
         return nosky if nosky.exists() else output
 
     def update_sky_buttons(self):
@@ -2028,11 +2162,14 @@ class MainWindow(QMainWindow):
         ready = (index in self.results and index in self._preview_cache
                  and not self._busy and self._post_thread is None
                  and self._sky_thread is None and not self._post_timer.isActive())
+        ready = ready and self._corrections.get(index, "exterior") == "exterior"
         self.sky_button.setEnabled(ready)
+        self.sky_gallery.setEnabled(ready)
         sky_found = index in self._sky_cache and self._sky_cache[index].applied
         self.choose_sky_button.setEnabled(ready and sky_found)
         self.save_sky_button.setEnabled(
             ready and sky_found and index in self._sky_composite_cache
+            and self._sky_composite_cache[index][2] == self.lighting.value()
             and self._sky_display_index == index and self._sky_display_mode == "composite")
         self.photo_button.setEnabled(index is not None and self._sky_display_index == index)
         self.compare_button.setEnabled(self._shown in self.results)    # look only: the compare popup
@@ -2060,7 +2197,8 @@ class MainWindow(QMainWindow):
         if index in self._sky_cache:
             self.show_sky_result(index)
             return
-        worker = SkyPreviewWorker(index, self.sky_source(index))
+        worker = SkyPreviewWorker(index, self.sky_source(index), self.sky_gallery.path(),
+                                  self.lighting.value()/100, self._corrections.get(index))
         self.start_sky_task(worker, worker.ready, self.on_sky_ready,
                             f"Checking for sky in bracket {index + 1}… original photo unchanged.")
 
@@ -2072,7 +2210,7 @@ class MainWindow(QMainWindow):
             return
         self._sky_cache[index] = preview
         if preview.applied:
-            self._sky_composite_cache[index] = (preview.preview, None)  # None: clear blue sky
+            self._sky_composite_cache[index] = (preview.preview, preview.sky_path, self.lighting.value())
         if index == self.selected_index():
             self.show_sky_result(index)
 
@@ -2103,9 +2241,28 @@ class MainWindow(QMainWindow):
             "Images (*.jpg *.jpeg *.png)")
         if not filename:
             return
-        preview = self._sky_cache[index]
-        worker = SkyCompositeWorker(index, self.sky_source(index), Path(filename),
-                                    preview.verdict, preview.probability)
+        self.preview_preset(Path(filename))
+
+    def lighting_changed(self, value):
+        self.lighting_value.setText(f"{value}%")
+        self._lighting_timer.start(220)
+        self.save_sky_button.setEnabled(False)
+
+    def refresh_lighting(self):
+        index = self.selected_index()
+        if index in self._sky_composite_cache and self._sky_display_index == index:
+            self.preview_preset(self._sky_composite_cache[index][1])
+
+    def preview_preset(self, path):
+        index = self.selected_index()
+        if not self.sky_button.isEnabled():
+            return
+        preview = self._sky_cache.get(index)
+        if not preview or not preview.applied:
+            self.preview_sky_selected()
+            return
+        worker = SkyCompositeWorker(index, self.sky_source(index), path,
+                                    preview.verdict, preview.probability, self.lighting.value()/100)
         self.start_sky_task(worker, worker.ready, self.on_sky_composite_ready,
                             "Building sky version preview… original photo unchanged.")
 
@@ -2115,19 +2272,23 @@ class MainWindow(QMainWindow):
             if index == self.selected_index():
                 self.preview_status.setText(f"Sky version preview failed: {error}")
             return
-        self._sky_composite_cache[index] = (preview, sky_path)
+        self._sky_composite_cache[index] = (preview, sky_path, self.lighting.value())
         if index == self.selected_index():
             self.show_sky_composite(index)
 
     def show_sky_composite(self, index):
-        image, sky_path = self._sky_composite_cache[index]
+        image, sky_path, strength = self._sky_composite_cache[index]
+        if strength != self.lighting.value():
+            self.preview_preset(sky_path)
+            return
+        self.sky_gallery.select_path(sky_path)
         self.zoom.reset(self.zoom.sizes)
         self.after_pane.set_image(image)
         self.after_caption.setText("After — sky version preview (not saved)")
         self._sky_display_index = index
         self._sky_display_mode = "composite"
         coverage = self._sky_cache[index].coverage
-        sky_name = "a clear blue sky" if sky_path is None else Path(sky_path).name
+        sky_name = sky_presets.name(sky_path) if sky_path else "a clear blue sky"
         self.preview_status.setText(
             f"AeroSwap found sky in {coverage:.0%} of the photo and replaced it with {sky_name}. "
             "Review the roofline and buildings carefully. Save sky version writes a new file; "
@@ -2161,7 +2322,8 @@ class MainWindow(QMainWindow):
             self.preview_status.setText("Choose a new filename; existing outputs and input photos "
                                         "cannot be overwritten.")
             return
-        worker = SkySaveWorker(index, source, sky_path, self._sky_cache[index].verdict, output_path)
+        worker = SkySaveWorker(index, source, sky_path, self._sky_cache[index].verdict, output_path,
+                               self.lighting.value()/100)
         self.start_sky_task(worker, worker.done, self.on_sky_saved,
                             f"Saving sky version for bracket {index + 1}…")
 
@@ -2542,6 +2704,7 @@ class MainWindow(QMainWindow):
         self._post_queue = []
         self._bracket_sliders = {}
         self._results_half_size = {}
+        self._corrections = {}
         self._scene_types = {}
         self._sky_cache = {}
         self._sky_composite_cache = {}
@@ -2662,6 +2825,8 @@ class MainWindow(QMainWindow):
         self.align.setEnabled(not locked)
         self.straighten.setEnabled(not locked)
         self.replace_skies.setEnabled(not locked)
+        self.batch_gallery.setEnabled(not locked)
+        self.lighting.setEnabled(not locked)
         self.web_export.setEnabled(not locked)
         self.tone_sync.setEnabled(not locked)
         self.contrast.setEnabled(not locked)

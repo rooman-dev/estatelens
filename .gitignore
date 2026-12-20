@@ -22,6 +22,8 @@ data/
 
 # Exceptions: UI assets and report figures are committed
 !ui/assets/**
+!assets/skies/*.[pP][nN][gG]
+!assets/skies/*.[jJ][pP][gG]
 !eval/figures/**
 
 # Browser profiles left by page checks (can hold cookies and logins): never commit

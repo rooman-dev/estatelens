@@ -34,7 +34,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from core.image_io import imread_any, imwrite_any, write_image, writing
+from processing import sky_presets
+from core.image_io import extra_path, remove_extra, imread_any, imwrite_any, write_image, writing
 
 CHECKPOINTS = Path(__file__).resolve().parents[1] / "models" / "checkpoints"
 V1_CHECKPOINT = CHECKPOINTS / "aeroswap_skyfinder_v1.ts"   # SkyFinder only (TorchScript)
@@ -68,7 +69,7 @@ LOCAL_SKY_FRACTION = 0.03          # neighbourhood for the local sky colour, fra
 # Replacement sky and lighting.
 SKY_TOP_RGB = (70, 130, 200)       # deep blue at the top of the frame
 SKY_HORIZON_RGB = (185, 215, 240)  # pale blue at the skyline
-LIGHTING_STRENGTH = 0.15           # fraction of the sky's colour change applied to the house
+LIGHTING_STRENGTH = 0.40           # fraction of the sky's colour change applied to the house
 STRIP_ROWS = 512                   # composite in strips to keep float copies small
 
 _models = {}
@@ -219,21 +220,47 @@ def blue_sky(height, width, skyline_row):
 
 # ---------------------------------------------------------------- 5. lighting
 
-def match_lighting(rgb, alpha, sky_rgb, strength=LIGHTING_STRENGTH):
-    """Shift the colour (LAB a/b, not brightness) of non-sky pixels a little toward the new sky.
+def lighting_shift(rgb, alpha, sky_rgb, strength, kind=None):
+    """CIELAB delta in natural units. Limit the full-strength shift before scaling it."""
+    mask = (alpha > .9).astype(np.uint8)
+    if not mask.any():
+        return np.zeros(3, np.float32)
 
-    The shift is `strength` times the difference between the new sky's and the old
-    sky's average colour, weighted by (1 - alpha) so the house gets all of it and
-    the sky none. strength=0 returns an unchanged copy.
-    """
-    old_sky = alpha > 0.9
-    if strength == 0 or not old_sky.any():
+    def mean(image):
+        # OpenCV packs L* into 0..255 and offsets a/b by 128. Offsets cancel in the delta.
+        lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
+        return np.array(cv2.mean(lab, mask=mask)[:3], np.float32)
+
+    delta = mean(sky_rgb) - mean(rgb)
+    delta[0] /= 2.55
+    if kind in ("sunset", "blue-hour"):
+        delta[0] = min(-4, delta[0] - 4)
+        delta[1] = max(2, delta[1] + 2)
+        delta[2] = max(4, delta[2] + 4)
+    limits = np.array([10, 8, 8], np.float32)
+    return np.clip(delta, -limits, limits) * float(np.clip(strength, 0, 1))
+
+
+def match_lighting(rgb, alpha, sky_rgb, strength=LIGHTING_STRENGTH, kind=None):
+    """Feather a capped lighting correction into the foreground, in strips."""
+    if strength == 0:
         return rgb.copy()
-    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    new_lab = cv2.cvtColor(sky_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
-    shift = strength * (new_lab[old_sky][:, 1:].mean(axis=0) - lab[old_sky][:, 1:].mean(axis=0))
-    lab[:, :, 1:] += shift * (1.0 - alpha)[:, :, None]
-    return cv2.cvtColor(np.clip(np.rint(lab), 0, 255).astype(np.uint8), cv2.COLOR_LAB2RGB)
+    delta = lighting_shift(rgb, alpha, sky_rgb, strength, kind)
+    if not delta.any():
+        return rgb.copy()
+    softened = cv2.GaussianBlur(alpha, (0, 0), max(1., min(alpha.shape) / 350))
+    out = rgb.copy()
+    for y in range(0, len(rgb), STRIP_ROWS):
+        section = slice(y, y + STRIP_ROWS)
+        weight = 1 - np.maximum(alpha[section], softened[section])
+        if not weight.any():
+            continue
+        lab = cv2.cvtColor(rgb[section].astype(np.float32) / 255, cv2.COLOR_RGB2LAB)
+        lab += weight[:, :, None] * delta
+        result = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
+        out[section] = np.clip(np.rint(result * 255), 0, 255).astype(np.uint8)
+        np.copyto(out[section], rgb[section], where=(weight == 0)[:, :, None])
+    return out
 
 
 # ---------------------------------------------------------------- 6. blend
@@ -260,7 +287,7 @@ def overlay_mask(rgb, prob, colour=(255, 0, 255)):
 
 # ---------------------------------------------------------------- entry point
 
-def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIGHTING_STRENGTH):
+def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIGHTING_STRENGTH, sky_path=None):
     """Replace the sky, or explain why not.
 
     rgb:      fused photo, RGB uint8. Never modified.
@@ -283,12 +310,18 @@ def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIG
 
     alpha = refine_alpha(rgb, prob)
     height, width = rgb.shape[:2]
-    if sky_rgb is None:
+    path = Path(sky_path) if sky_path else None
+    kind = sky_presets.kind(path)
+    if kind:
+        if not (alpha > .5).any():
+            return SkyResult(None, False, "No visible sky after edge refinement", fraction)
+        sky = sky_presets.fit(sky_presets.load(path), alpha)
+    elif sky_rgb is None and path is None:
         sky = blue_sky(height, width, horizon_row(alpha))
     else:
         from processing.sky_replace import fill_frame
-        sky = fill_frame(sky_rgb, width, height)
-    base = match_lighting(rgb, alpha, sky, strength)
+        sky = fill_frame(_read_rgb(path) if path else sky_rgb, width, height)
+    base = match_lighting(rgb, alpha, sky, strength, kind) if strength else rgb
     return SkyResult(composite(base, sky, alpha), True, None, fraction, alpha)
 
 
@@ -301,7 +334,7 @@ def _read_rgb(path):
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
 
-def save_sky_version(fused_path, output_path, exterior, sky_path=None, prob=None, model=None):
+def save_sky_version(fused_path, output_path, exterior, sky_path=None, prob=None, model=None, strength=LIGHTING_STRENGTH):
     """Replace the sky at full resolution and write it to a NEW file. Returns the SkyResult.
 
     Refuses to overwrite the fused photo or the sky photo, and writes through a
@@ -319,8 +352,7 @@ def save_sky_version(fused_path, output_path, exterior, sky_path=None, prob=None
         raise ValueError("sky version must be a JPEG or PNG")
 
     rgb = _read_rgb(fused_path)
-    sky = _read_rgb(sky_path) if sky_path is not None else None
-    result = replace_sky(rgb, exterior, sky_rgb=sky, prob=prob, model=model)
+    result = replace_sky(rgb, exterior, sky_path=sky_path, prob=prob, model=model, strength=strength)
     if not result.applied:
         raise ValueError(f"sky not replaced: {result.reason}")
 
@@ -361,11 +393,11 @@ def short_reason(reason):
 
 def nosky_path(out_path):
     """Where the untouched version is kept when the sky is replaced: name_nosky.jpg."""
-    out_path = Path(out_path)
-    return out_path.with_name(out_path.stem + "_nosky" + out_path.suffix)
+    return extra_path(out_path, "_nosky")
 
 
-def sky_step(rgb, out_path, exterior=_ASK_SCENESENSE, prob=None, model=None, quality=95):
+def sky_step(rgb, out_path, exterior=_ASK_SCENESENSE, prob=None, model=None, quality=95,
+             sky_path=sky_presets.DEFAULT, strength=LIGHTING_STRENGTH):
     """Last pipeline step, after `rgb` has been written to `out_path`: replace the sky if present.
 
     Replaced: the untouched file moves to nosky_path(out_path) and out_path gets the
@@ -379,16 +411,17 @@ def sky_step(rgb, out_path, exterior=_ASK_SCENESENSE, prob=None, model=None, qua
     nosky = nosky_path(out_path)
     if exterior is _ASK_SCENESENSE:
         exterior = scene_verdict(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-    result = replace_sky(rgb, exterior, prob=prob, model=model)
+    result = replace_sky(rgb, exterior, prob=prob, model=model, sky_path=sky_path, strength=strength)
     if not result.applied:
         with writing(nosky):
-            nosky.unlink(missing_ok=True)
+            remove_extra(nosky)
         return result
     temporary = out_path.with_name(out_path.stem + ".sky.tmp" + out_path.suffix)
     try:
         write_image(temporary, cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR),
                     [cv2.IMWRITE_JPEG_QUALITY, quality])
         with writing(out_path):
+            nosky.parent.mkdir(exist_ok=True)
             os.replace(out_path, nosky)        # keep the untouched output
             os.replace(temporary, out_path)    # the main output now has the new sky
     finally:
@@ -398,4 +431,4 @@ def sky_step(rgb, out_path, exterior=_ASK_SCENESENSE, prob=None, model=None, qua
 
 def remove_stale_nosky(out_path):
     """When sky replacement is switched off, drop a _nosky file left by an earlier run."""
-    nosky_path(out_path).unlink(missing_ok=True)
+    remove_extra(nosky_path(out_path))

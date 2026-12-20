@@ -135,6 +135,7 @@ class ToneStepTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             items = self._shoot(d, (0.55, 0.85), group="exterior")
             before = items[0]["out_path"].read_bytes()
+            T.untoned_path(items[0]["out_path"]).parent.mkdir()
             T.untoned_path(items[0]["out_path"]).write_bytes(b"left over from an earlier run")
             outcome = T.tone_step(items)
             self.assertEqual(outcome[items[0]["name"]][0], "skipped")

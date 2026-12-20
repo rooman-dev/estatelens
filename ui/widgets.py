@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QStyle, QStyledItemDelegate, QToolTip, QWidget,
 )
 
+from core.prototype import is_own_output
 from ui import motion
 from ui.motion import EASE, EASE_IO, Tween, blend
 from ui.style import T, display_font, label_font
@@ -669,6 +670,11 @@ class BracketDelegate(QStyledItemDelegate):
 
     PAD = 10
     COMPARE_W, COMPARE_H = 96, 26
+    sceneClicked = Signal(int)
+
+    def _scene_rect(self, rect):
+        return QRectF(rect.left() + 14, rect.bottom() - 29, rect.width() - 24, 23)
+
     compareClicked = Signal(int)        # bracket index: its Compare button was clicked
 
     def _compare_rect(self, rect, row):
@@ -685,6 +691,12 @@ class BracketDelegate(QStyledItemDelegate):
     def editorEvent(self, event, model, option, index):
         kind = event.type()
         if kind in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick):
+            card = QRectF(option.rect).adjusted(6, 1, -6, -1)
+            if (event.button() == Qt.LeftButton and index.data(SCENE_ROLE)
+                    and self._scene_rect(card).contains(event.position())):
+                if kind == QEvent.MouseButtonRelease:
+                    self.sceneClicked.emit(int(index.data(Qt.UserRole)))
+                return True
             if (event.button() == Qt.LeftButton
                     and self.compare_rect_for(option.rect, index).contains(event.position())):
                 if kind == QEvent.MouseButtonRelease and index.data(Qt.UserRole) is not None:
@@ -731,7 +743,7 @@ class BracketDelegate(QStyledItemDelegate):
         steps, current = index.data(STEPS_ROLE) or ((), "")
         return {"kind": "header", "title": title.strip(), "sub": detail_line, "state": state, "detail": detail,
                 "steps": steps, "current": current if state == "working" else "",
-                "quality": quality}
+                "quality": quality, "scene": index.data(SCENE_ROLE)}
 
     def sizeHint(self, option, index):
         row = self._parse(index)
@@ -740,7 +752,7 @@ class BracketDelegate(QStyledItemDelegate):
             return QSize(width, 24)
         if row["kind"] in ("warning", "error"):
             return QSize(width, 34)
-        height = 54
+        height = 54 + (29 if row["scene"] else 0)
         if row["steps"]:
             height += 12                       # the step strip
         if row["detail"] or row["current"]:
@@ -843,6 +855,19 @@ class BracketDelegate(QStyledItemDelegate):
     def _paint_header(self, p, rect, row, base):
         inner = rect.adjusted(self.PAD + 4, 9, -self.PAD, -8)
 
+        if row["scene"]:
+            tag = self._scene_rect(rect)
+            p.setBrush(QColor(T.HOVER))
+            p.setPen(Qt.NoPen)
+            p.drawRoundedRect(tag, 5, 5)
+            p.setFont(label_font(12, base))
+            p.setPen(QColor(T.ACCENT_TEXT))
+            p.drawText(tag.adjusted(8, 0, -20, 0), Qt.AlignLeft | Qt.AlignVCenter, row["scene"])
+            p.setPen(QPen(QColor(T.ACCENT_TEXT), 1.5))
+            c = QPointF(tag.right() - 13, tag.center().y())
+            p.drawLine(c + QPointF(-4, -2), c + QPointF(0, 2))
+            p.drawLine(c + QPointF(0, 2), c + QPointF(4, -2))
+
         # Status pill, top right.
         pill_font = QFont(base)
         pill_font.setPixelSize(11)
@@ -930,7 +955,7 @@ def count_photos(folder, raw_exts, tiff_exts, jpeg_exts, limit=5000):
                     counts["RAW"] += 1
                 elif ext in tiff_exts:
                     counts["TIFF"] += 1
-                elif ext in jpeg_exts:
+                elif ext in jpeg_exts and not is_own_output(Path(entry.name)):
                     counts["JPEG"] += 1
     except OSError:
         return "Can't read", False
@@ -1220,6 +1245,7 @@ PIPELINE_STEPS = (
 OPTIONAL_STEPS = ("sky", "web", "tone")     # when one of these fails, the photo itself is still there
 _OUT_BACK = QEasingCurve(QEasingCurve.OutBack)
 _OUT_BACK.setOvershoot(2.2)
+SCENE_ROLE = Qt.UserRole + 4
 QUALITY_ROLE = Qt.UserRole + 3  # list-row data: (quality gate verdict, [reasons in plain words])
 STEPS_ROLE = Qt.UserRole + 2    # list-row data: (statuses in PIPELINE_STEPS order, current-step text)
 

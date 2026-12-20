@@ -72,3 +72,20 @@ def imwrite_any(path, image, params=()):
     except (OSError, ValueError):       # read-only folder, full disk
         return False
     return True
+
+
+def extra_path(output, suffix):
+    """New backups always live under extras, even if a legacy sibling exists."""
+    output = Path(output)
+    return output.parent / "extras" / (output.stem + suffix + output.suffix)
+
+
+def existing_extra(path):
+    """Prefer the current backup, falling back to the old flat layout for resume."""
+    legacy = path.parent.parent / path.name
+    return legacy if not path.exists() and legacy.is_file() else path
+
+
+def remove_extra(path):
+    path.unlink(missing_ok=True)
+    (path.parent.parent / path.name).unlink(missing_ok=True)

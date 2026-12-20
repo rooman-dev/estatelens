@@ -49,6 +49,7 @@ from core.prototype import (CLAHE_CLIP, JPEG_ONLY_WARNING, JPEG_QUALITY, SATURAT
                             brighten_if_dark_room,
                             enhance, find_frames, group_brackets, is_jpeg_only, prepare_frames,
                             read_bias, read_exif, read_shot)
+from core.image_io import existing_extra
 from core.memory_guard import GUIDE_FACTOR, OVERLAP, TILED_NOTE, choose_tile_size
 from core.truevertical import correct_perspective_with_diagnostics
 
@@ -558,7 +559,7 @@ def tone_sync_completed(conn, web_export):
                             f"WHERE status = 'complete' AND {CLI_JOB} ORDER BY job_id"):
         out = Path(row["output_path"])
         # A second run starts again from the version before tone matching, never on top of it.
-        untoned = tonesync.untoned_path(out)
+        untoned = existing_extra(tonesync.untoned_path(out))
         if untoned.exists():
             untoned.replace(out)
             restored.add(row["job_id"])

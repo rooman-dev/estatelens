@@ -101,8 +101,10 @@ class RunTests(TempFolder):
         self.window.use_output_folder(str(self.dir / "custom"))
         self.window.contrast.setValue(210)
         self.window.tone_sync.setChecked(True)
+        self.window.batch_gallery.setCurrentRow(3)
+        self.window.lighting.setValue(68)
 
-        def stop(*args):
+        def stop(*args, **kwargs):
             self.window._worker.cancel()
             return self.sky.return_value
         self.sky.side_effect = stop
@@ -132,6 +134,9 @@ class RunTests(TempFolder):
         self.reopen("resume")
         self.assertEqual(first.stat().st_mtime_ns, before)
         self.assertEqual(self.sky.call_count, 3)
+        self.assertEqual(self.sky.call_args.kwargs["sky_path"].name, "04-Dramatic-Sunset.png")
+        self.assertEqual(self.sky.call_args.kwargs["strength"], .68)
+        self.assertEqual(self.window.lighting.value(), 68)
         self.assertFalse(self.window.align.isChecked())
         self.assertEqual(self.window.post_settings(), (2.1, 1.1))
         self.assertEqual(self.window.output_dir, first.parent)

@@ -57,7 +57,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from core.image_io import imread_any, write_image, writing
+from core.image_io import extra_path, remove_extra, imread_any, write_image, writing
 
 log = logging.getLogger(__name__)
 
@@ -385,13 +385,12 @@ def _log_group(db_path, group, target, strength, max_dL, max_dab, reports):
 
 def untoned_path(out_path):
     """Where the version before tone matching is kept: name_untoned.jpg."""
-    out_path = Path(out_path)
-    return out_path.with_name(out_path.stem + "_untoned" + out_path.suffix)
+    return extra_path(out_path, "_untoned")
 
 
 def remove_untoned(out_path):
     """Drop a stale _untoned file (its output was rewritten, or tone matching is off)."""
-    untoned_path(out_path).unlink(missing_ok=True)
+    remove_extra(untoned_path(out_path))
 
 
 UNSURE_GROUP = "unsure"
@@ -471,7 +470,9 @@ def _replace_output(out_path, corrected_bgr, quality):
     try:
         write_image(temporary, corrected_bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
         with writing(out_path):
-            out_path.replace(untoned_path(out_path))
+            backup = untoned_path(out_path)
+            backup.parent.mkdir(exist_ok=True)
+            out_path.replace(backup)
             temporary.replace(out_path)
     finally:
         temporary.unlink(missing_ok=True)

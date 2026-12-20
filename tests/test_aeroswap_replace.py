@@ -135,14 +135,14 @@ class BuildingBlockTests(unittest.TestCase):
         alpha = sky_prob()
         self.assertTrue(np.array_equal(A.match_lighting(img, alpha, A.blue_sky(200, 300, 80), 0), img))
 
-    def test_lighting_moves_house_toward_blue_and_leaves_brightness(self):
+    def test_lighting_moves_house_toward_blue_and_darkens_it(self):
         img = scene()
         alpha = sky_prob()
         out = A.match_lighting(img, alpha, A.blue_sky(200, 300, 80), strength=0.5)
         before = cv2.cvtColor(img[150:, :], cv2.COLOR_RGB2LAB).astype(int)
         after = cv2.cvtColor(out[150:, :], cv2.COLOR_RGB2LAB).astype(int)
         self.assertLess(after[..., 2].mean(), before[..., 2].mean())       # LAB b falls = bluer
-        self.assertLessEqual(abs(after[..., 0].mean() - before[..., 0].mean()), 1.0)  # L kept
+        self.assertLess(after[..., 0].mean(), before[..., 0].mean())
 
 
 class ReplaceSkyTests(unittest.TestCase):
@@ -227,13 +227,14 @@ class PipelineStepTests(unittest.TestCase):
             sky_now = cv2.cvtColor(cv2.imread(str(out)), cv2.COLOR_BGR2RGB)
             self.assertGreater(int(sky_now[10, 10, 2]), int(sky_now[10, 10, 0]) + 50)  # top is blue now
             self.assertEqual(sorted(p.name for p in Path(d).iterdir()),
-                             ["house_fused.jpg", "house_fused_nosky.jpg"])
+                             ["extras", "house_fused.jpg"])
 
     def test_skipped_leaves_output_and_removes_stale_nosky(self):
         with tempfile.TemporaryDirectory() as d:
             img = scene()
             out = self._written(d, img)
             before = out.read_bytes()
+            A.nosky_path(out).parent.mkdir()
             A.nosky_path(out).write_bytes(b"left over from an earlier run")
             result = A.sky_step(img, out, exterior=False)
             self.assertFalse(result.applied)
