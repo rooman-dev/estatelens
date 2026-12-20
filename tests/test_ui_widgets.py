@@ -18,10 +18,10 @@ import numpy as np  # noqa: E402
 from PySide6.QtGui import QImage  # noqa: E402
 
 from PySide6.QtCore import QEvent  # noqa: E402
-from PySide6.QtGui import QFontDatabase, QKeyEvent, QMouseEvent  # noqa: E402
+from PySide6.QtGui import QWheelEvent, QFontDatabase, QKeyEvent, QMouseEvent  # noqa: E402
 
 from ui.compare import CompareCanvas, line_up, qimage_to_rgb, rgb_to_qimage  # noqa: E402
-from ui.main_window import MainWindow, load_thumbnail  # noqa: E402
+from ui.main_window import MainWindow, fit_preview, load_thumbnail  # noqa: E402
 from ui.style import T, apply_theme  # noqa: E402
 from ui.widgets import (  # noqa: E402
     PIPELINE_STEPS, STEPS_ROLE, AnimatedButton, BracketDelegate, BracketPreviewCard, FolderCard, ProgressBar, SegmentBar, count_photos,
@@ -50,6 +50,10 @@ class BracketRowTests(unittest.TestCase):
         self.assertEqual((done["state"], done["detail"]), ("done", "out_fused.jpg · web ✓"))
         failed = parse("Bracket 2  (1/50 ISO97)  — ✗ failed: disk full", 1)
         self.assertEqual((failed["state"], failed["detail"]), ("failed", "failed: disk full"))
+
+    def test_warning_precedes_long_filename(self):
+        row = parse("Bracket 1  (?)  — ⚠ some_long_file.jpg · web copy failed: disk full", 0)
+        self.assertTrue(row["detail"].startswith("⚠ web copy failed"))
 
     def test_other_rows(self):
         self.assertEqual(parse("      IMG_0001.CR3", 0), {"kind": "file", "text": "IMG_0001.CR3"})
@@ -369,6 +373,47 @@ class CompareTests(unittest.TestCase):
         ready = delegate.compare_rect_for(QRect(0, 0, 300, 70), model.index(1, 0))
         self.assertFalse(done.isNull())
         self.assertTrue(ready.isNull())
+
+    def test_zoom_loads_native_pair_only_above_fit_and_discards_it(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "photo.jpg"
+            cv2.imwrite(str(path), np.zeros((1000, 2000, 3), np.uint8))
+            small, native = fit_preview(path)
+            self.assertEqual(native, (2000, 1000))
+            window.results[0] = (path, path)
+            window._preview_cache[0] = (small, small, ((2000, 1000), (2000, 1000)))
+            window.show_preview(0)
+            pane = window.before_pane
+            self.assertIsNone(pane.zoom.full)
+            pos = pane.frame().center() + QPointF(20, 0)
+            wheel = QWheelEvent(pos, pos, QPoint(), QPoint(0, 120), Qt.NoButton, Qt.NoModifier,
+                                Qt.ScrollUpdate, False)
+            QApplication.sendEvent(pane, wheel)
+            self.assertGreater(window.after_pane.zoom.factor, 1)
+            self.assertLess(window.zoom.offset.x(), 0)
+            self.assertTrue(window._detail_pool.waitForDone(5000))
+            app.processEvents()
+            self.assertEqual([image.width() for image in window.zoom.full], [2000, 2000])
+            self.assertEqual(window._preview_cache[0][0].width(), 1200)
+            window.open_compare(0)
+            self.assertIsNone(window.zoom.full)
+            canvas = window._compare.canvas
+            QThreadPool.globalInstance().waitForDone(5000)
+            app.processEvents()
+            self.assertTrue(canvas.has_images())
+            self.assertEqual(canvas.zoom.sizes, ((2000, 1000),))
+            pos = canvas.frame().center()
+            double = QMouseEvent(QEvent.MouseButtonDblClick, pos, pos, Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
+            QApplication.sendEvent(canvas, double)
+            self.assertAlmostEqual(canvas.zoom.target(canvas.frame()).width() * canvas.devicePixelRatioF(), 2000)
+            self.assertTrue(window._detail_pool.waitForDone(5000))
+            app.processEvents()
+            self.assertEqual(canvas.zoom.full[1].width(), 2000)
+            QApplication.sendEvent(canvas, double)
+            self.assertIsNone(canvas.zoom.full)
+            window._compare.close()
 
     def test_window_opens_and_closes_the_popup(self):
         window = MainWindow()

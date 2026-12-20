@@ -339,17 +339,32 @@ def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, satur
     web export note or None).
     Stopgap: keep in step with prototype.fuse_bracket until lumamerge replaces both.
     """
-    info = {}
-    images = prepare_frames(bracket, half_size, do_align, warnings, info=info)
-    height, width = images[0].shape[:2]
-    fused, tiles = mertens(images, tile_size, overlap)
-    del images
-    out = np.clip(fused * 255, 0, 255).astype(np.uint8)
-    del fused
-    out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"))
-    note = (f"perspective {diag['correction_deg']:.1f} deg"
-            if diag["applied"] else f"no perspective ({diag['reason']})")
-    out = enhance(brighten_if_dark_room(out), clahe_clip, saturation)
+    if len(bracket) == 1:
+        from processing.quality_gate import check_image
+        from processing.single_image import prepare_single
+
+        path = bracket[0]["path"]
+        quality = check_image(path)
+        if quality["verdict"] == "reject":
+            raise ValueError(", ".join(quality["reasons"]))
+        if warnings is not None:
+            warnings.extend(quality["reasons"])
+        out, note = prepare_single(path, half_size)
+        height, width = out.shape[:2]
+        tiles = 0
+        out = enhance(out, clahe_clip, saturation)
+    else:
+        info = {}
+        images = prepare_frames(bracket, half_size, do_align, warnings, info=info)
+        height, width = images[0].shape[:2]
+        fused, tiles = mertens(images, tile_size, overlap)
+        del images
+        out = np.clip(fused * 255, 0, 255).astype(np.uint8)
+        del fused
+        out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"))
+        note = (f"perspective {diag['correction_deg']:.1f} deg"
+                if diag["applied"] else f"no perspective ({diag['reason']})")
+        out = enhance(brighten_if_dark_room(out), clahe_clip, saturation)
     if not cv2.imwrite(str(out_path), cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
                        [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]):
         raise OSError(f"could not write {out_path}")

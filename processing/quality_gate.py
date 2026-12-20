@@ -248,6 +248,13 @@ def check_bracket(paths):
     verdict, reasons = "ok", []
     metrics = {"frame_count": len(paths), "ev_spread": None, "frames": {}}
 
+    if len(paths) == 1:
+        path = paths[0]
+        result = check_image(path)
+        metrics["frames"][path.name] = result["metrics"]
+        return {"verdict": result["verdict"], "metrics": metrics,
+                "reasons": [f"{path.name}: {reason}" for reason in result["reasons"]]}
+
     if len(paths) < MIN_BRACKET_FRAMES:
         verdict = "warn"
         reasons.append(f"incomplete bracket: {len(paths)} frame(s), "
@@ -286,7 +293,9 @@ def check_bracket(paths):
 def flag_missing_exposure(result, frame_count, shoot_counts):
     """A check_bracket() result, with a warning added if the bracket has fewer frames than
     most of its shoot (4 where the others have 5). `shoot_counts`: frames in every bracket."""
-    usual = max(Counter(shoot_counts).items(), key=lambda item: (item[1], item[0]))[0]
+    if frame_count == 1:
+        return result
+    usual = max(Counter(n for n in shoot_counts if n > 1).items(), key=lambda item: (item[1], item[0]))[0]
     if frame_count >= usual:
         return result
     reason = f"one exposure may be missing: {frame_count} photos, the other brackets have {usual}"

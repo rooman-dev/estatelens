@@ -89,6 +89,23 @@ class RunTests(TempFolder):
         item = self.window.bracket_items[i]
         return self.window.list.itemDelegate()._parse(self.window.list.indexFromItem(item))["state"]
 
+    def test_mixed_shoot_single_skips_fusion_and_uses_output_steps(self):
+        imwrite_any(self.dir / "solo.jpg", photo())
+        self.scan(1)
+        w = self.window
+        self.assertEqual([len(b) for b in w.brackets], [3, 1])
+        w.straighten.setChecked(True)
+        with mock.patch("processing.single_image.correct_perspective_with_diagnostics",
+                        side_effect=lambda image, focal: (image, {"applied": False, "reason": "straight"})) as correct, \
+             mock.patch("cv2.createMergeMertens", wraps=cv2.createMergeMertens) as merge:
+            self.assertEqual(self.process(), ["done", "done"])
+        self.assertEqual(merge.call_count, 1)
+        self.assertEqual(correct.call_count, 1)
+        self.assertEqual(self.sky.call_count, 2)
+        self.assertEqual(self.web.call_count, 2)
+        self.assertTrue(w.results[1][1].is_file())
+        self.assertEqual(w.selected_index(), 1)
+
     def test_failed_sky_or_web_step_turns_the_row_amber_and_is_counted(self):
         self.scan(3)
         fine = self.sky.return_value

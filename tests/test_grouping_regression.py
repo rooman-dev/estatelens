@@ -95,12 +95,11 @@ class GapRuleTests(unittest.TestCase):
         brackets, _ = group_brackets(frames)
         self.assertEqual(names(brackets), [["a1", "a2", "a3"]])
 
-    def test_frames_31_seconds_apart_are_dropped_with_warnings(self):
+    def test_isolated_photo_kept_and_incomplete_pair_warned(self):
         frames = [frame("a1", 0, 0), frame("a2", 31, 0), frame("a3", 32, 0)]
         brackets, warnings = group_brackets(frames)
-        self.assertEqual(brackets, [])
+        self.assertEqual(names(brackets), [["a1"]])
         self.assertEqual(warnings, [
-            "incomplete bracket skipped (1 of at least 3): a1",
             "incomplete bracket skipped (2 of at least 3): a2, a3",
         ])
 
@@ -168,9 +167,9 @@ class EdgeCaseTests(unittest.TestCase):
     def test_missing_timestamps_fall_back_to_filename_order(self):
         frames = [{"path": Path(n), "timestamp": None, "exposure": None} for n in "eadbcgf"]
         brackets, warnings = group_brackets(frames)
-        self.assertEqual(names(brackets), [["a", "b", "c"], ["d", "e", "f"]])
+        self.assertEqual(names(brackets), [["a", "b", "c"], ["d", "e", "f"], ["g"]])
         self.assertEqual(warnings, ["some files have no EXIF timestamp; grouping by filename order, "
-                                    "3 frames per bracket", "incomplete bracket skipped (1 of 3): g"])
+                                    "3 frames per bracket"])
 
     def test_without_timestamps_the_user_sets_frames_per_bracket(self):
         """Nothing in the files marks bracket boundaries, so 5- and 7-shot brackets need the user's count."""

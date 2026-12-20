@@ -704,6 +704,12 @@ class BracketDelegate(QStyledItemDelegate):
         base, _sep, status = text.partition("  —")
         title, _sep, rest = base.partition("  (")
         detail_line = f"({rest}".strip() if rest else ""
+        if "⚠" in detail_line:
+            exposures, _, warning = detail_line.partition("⚠")
+            detail_line = f"⚠{warning} · {exposures.strip()}"
+        quality, reasons = index.data(QUALITY_ROLE) or (None, [])
+        if quality == "warn" and reasons:
+            detail_line = f"⚠ {reasons[0]} · {detail_line}"
         status = status.strip()
         state, detail = "ready", ""
         if status.startswith("working"):
@@ -718,10 +724,14 @@ class BracketDelegate(QStyledItemDelegate):
             state, detail = "failed", status[1:].strip()
         elif status.startswith("skipped"):
             state, detail = "skipped", status.partition(": ")[2]
+        if state == "problem":
+            parts = detail.split(" · ")
+            issues = [part for part in parts if "failed" in part or "couldn't" in part or "didn't finish" in part]
+            detail = "⚠ " + " · ".join(issues + [part for part in parts if part not in issues]).lstrip("⚠ ")
         steps, current = index.data(STEPS_ROLE) or ((), "")
         return {"kind": "header", "title": title.strip(), "sub": detail_line, "state": state, "detail": detail,
                 "steps": steps, "current": current if state == "working" else "",
-                "quality": (index.data(QUALITY_ROLE) or (None, []))[0]}
+                "quality": quality}
 
     def sizeHint(self, option, index):
         row = self._parse(index)

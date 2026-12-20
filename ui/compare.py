@@ -20,10 +20,11 @@ the modal popup around it.
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSize, Qt, QThreadPool, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QImage, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
+from ui.zoom import Zoom
 from ui import motion
 from ui.motion import Tween
 from ui.style import T, label_font
@@ -49,7 +50,7 @@ def rgb_to_qimage(rgb):
     return QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
 
 
-def line_up(before, after):
+def line_up(before, after, full=None):
     """Warp `before` (QImage) onto `after`'s pixels so the two share one frame.
 
     Returns (QImage the size of `after`, number of matched points that agree), or
@@ -82,7 +83,14 @@ def line_up(before, after):
     area = abs(cv2.contourArea(corners))
     if not cv2.isContourConvex(corners) or not 0.4 < area / (a.shape[0] * a.shape[1]) < 4.0:
         return None, agree
-    warped = cv2.warpPerspective(b, warp, (a.shape[1], a.shape[0]), flags=cv2.INTER_LINEAR,
+    if full is not None:
+        # Estimate on previews only, then map native source pixels into native output pixels.
+        source, target = full
+        warp = (np.diag([target.width()/after.width(), target.height()/after.height(), 1]) @ warp
+                @ np.diag([before.width()/source.width(), before.height()/source.height(), 1]))
+        b = qimage_to_rgb(source)
+    size = (a.shape[1], a.shape[0]) if full is None else (target.width(), target.height())
+    warped = cv2.warpPerspective(b, warp, size, flags=cv2.INTER_LINEAR,
                                  borderMode=cv2.BORDER_CONSTANT)
     return rgb_to_qimage(warped), agree
 
@@ -121,8 +129,8 @@ class CompareCanvas(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.zoom = Zoom(self)
         self._before = self._after = None       # QImage
-        self._cache = {}                        # (which, size) -> QPixmap
         self._message = "Loading the photos…"
         self._split = Tween(self, 0.5)          # 0 = all after, 1 = all before
         self._hover = Tween(self)               # the handle grows a little while the mouse is over
@@ -136,14 +144,13 @@ class CompareCanvas(QWidget):
     # --- content ---
     def set_images(self, before, after):
         self._before, self._after = before, after
-        self._cache = {}
         self._message = ""
         self.update()
 
     def set_message(self, text):
         """Show a line of text instead of the photos (loading, or why they can't be shown)."""
+        self.zoom.reset()
         self._before = self._after = None
-        self._cache = {}
         self._message = text
         self.update()
 
@@ -167,25 +174,11 @@ class CompareCanvas(QWidget):
         """Where the photos are drawn: the processed photo's shape, fitted and centred."""
         area = QRectF(self.rect()).adjusted(self.MARGIN, self.MARGIN, -self.MARGIN, -self.MARGIN)
         if self._after is None or self._after.isNull():
-            return area
+            return QRectF()
         w, h = self._after.width(), self._after.height()
         scale = min(area.width() / w, area.height() / h)
         fw, fh = w * scale, h * scale
         return QRectF(area.center().x() - fw / 2, area.center().y() - fh / 2, fw, fh)
-
-    def _pixmap(self, which, frame):
-        """The photo scaled to fit inside `frame`, whole. Cached per size."""
-        key = (which, round(frame.width()), round(frame.height()))
-        if key not in self._cache:
-            image = self._after if which == "after" else self._before
-            ratio = self.devicePixelRatioF()
-            target = QSize(round(frame.width() * ratio), round(frame.height() * ratio))
-            mode = Qt.KeepAspectRatio              # whole photo, never zoomed or cropped
-            pix = QPixmap.fromImage(image).scaled(target, mode, Qt.SmoothTransformation)
-            pix.setDevicePixelRatio(ratio)
-            self._cache = {k: v for k, v in self._cache.items() if k[0] != which}
-            self._cache[key] = pix
-        return self._cache[key]
 
     # --- input ---
     def _follow(self, x):
@@ -248,18 +241,18 @@ class CompareCanvas(QWidget):
         # Before on the left of the divider, after on the right, both in the same frame.
         p.save()
         p.setClipPath(clip)
-        before = self._pixmap("before", frame)
-        after = self._pixmap("after", frame)
-        ratio = before.devicePixelRatio() or 1.0
-        bw, bh = before.width() / ratio, before.height() / ratio
+        before, after = self.zoom.full or (self._before, self._after)
+        target = self.zoom.target(frame)
+        size = QRectF(before.rect()).size().scaled(target.size(), Qt.KeepAspectRatio)
+        left = QRectF(QPointF(), size)
+        left.moveCenter(target.center())
         p.setClipRect(QRectF(frame.left(), frame.top(), x - frame.left(), frame.height()), Qt.IntersectClip)
-        p.drawPixmap(QRectF(frame.center().x() - bw / 2, frame.center().y() - bh / 2, bw, bh), before,
-                     QRectF(before.rect()))
+        p.drawImage(left, before)
         p.restore()
         p.save()
         p.setClipPath(clip)
         p.setClipRect(QRectF(x, frame.top(), frame.right() - x, frame.height()), Qt.IntersectClip)
-        p.drawPixmap(frame, after, QRectF(after.rect()))
+        p.drawImage(target, after)
         p.restore()
 
         # Labels in the top corners; each fades as the divider reaches it.
@@ -329,7 +322,8 @@ class CompareDialog(QDialog):
     the loading.
     """
 
-    HINT = "Move the mouse over the photo: before is left of the line, after is right. ← → keys move it too."
+    HINT = ("Move the mouse or use ← → for the divider. Wheel to zoom, drag to pan, "
+            "double-click for 100% or fit.")
 
     def __init__(self, parent, index, title, subtitle, lined_up=None):
         super().__init__(parent, Qt.Dialog | Qt.FramelessWindowHint)

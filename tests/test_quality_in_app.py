@@ -19,7 +19,7 @@ from core import prototype
 from core.image_io import imwrite_any
 from core.prototype import find_frames, group_brackets, jpeg_is_truncated
 from processing import quality_gate as gate
-from ui.main_window import MainWindow
+from ui.main_window import MainWindow, frame_labels, load_frames
 from ui.widgets import QUALITY_ROLE
 
 app = QApplication.instance() or QApplication([])
@@ -234,6 +234,52 @@ class WindowTests(TempFolder):
                 app.processEvents()
         self.assertFalse(w._busy or w._checks_left)
         return w
+
+    def test_single_photo_has_no_missing_exposure_warning(self):
+        self.photos(0, 1)
+        (self.dir / "ignored.heic").write_bytes(b"unsupported")
+        (single,), _ = group_brackets(find_frames(self.dir))
+        result = gate.check_bracket([single[0]["path"]])
+        self.assertFalse(any("incomplete" in r for r in result["reasons"]))
+        self.assertEqual(result, gate.flag_missing_exposure(result, 1, [1, 3, 3]))
+        self.assertTrue(self.scan().bracket_items[0].text().startswith("Single photo"))
+
+    def test_lone_raw_is_developed_without_merge_or_alignment(self):
+        from processing.single_image import prepare_single
+
+        path = self.dir / "one.dng"
+        reports = []
+        image = photo()
+        with mock.patch("processing.single_image.rawpy.imread") as reader:
+            raw = reader.return_value.__enter__.return_value
+            raw.postprocess.return_value = image
+            out, _ = prepare_single(path, True, False, lambda *args: reports.append(args))
+        raw.postprocess.assert_called_once_with(use_camera_wb=True, output_bps=8, half_size=True)
+        self.assertTrue(np.array_equal(out, image))
+        for step in ("merge", "align"):
+            self.assertIn((step, "skipped", "Single photo"), reports)
+
+    def test_frame_order_exposure_and_thumbnail_limit(self):
+        frames = []
+        for i, shutter in enumerate((1/20, 1/320, 1/80)):
+            path = self.dir / f"{i}.tif"
+            imwrite_any(path, scene(800))
+            frames.append(dict(path=path, exposure=shutter, f_number=4, iso=100))
+        labelled = frame_labels(frames, load_frames(frames), None)
+        self.assertEqual([label for _, label in labelled], ["Dark · 1/320", "Middle · 1/80", "Bright · 1/20"])
+        self.assertTrue(all(max(im.width(), im.height()) == 400 for im, _ in labelled))
+
+    def test_click_rejected_bracket_shows_all_frames_and_reason(self):
+        self.photos(3, 3)
+        w = self.scan()
+        w.list.setCurrentItem(w.bracket_items[0])
+        self.assertTrue(w._frame_pool.waitForDone(5000))
+        app.processEvents()
+        self.assertIn("too blurred", w.preview_status.text())
+        self.assertEqual(len(w.before_pane.frames + w.after_pane.frames), 3)
+        for i in range(1, 22):
+            w.on_frames_ready(w._thumb_generation, i, [])
+        self.assertEqual(list(w._frame_cache), list(range(2, 22)))
 
     def test_rows_summary_and_process_skip_rejected_brackets(self):
         self.photos(0, 9)

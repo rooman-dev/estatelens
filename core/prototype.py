@@ -247,7 +247,7 @@ def unsupported_warning(folder):
 
 
 def chunk(cluster, warnings, size=BRACKET_SIZE):
-    """Split a cluster into full brackets of `size`; warn about and drop the leftovers.
+    """Split a cluster into full brackets of `size`; keep a lone trailing photo.
 
     A damaged frame keeps its place in the count, so the brackets after it don't shift. Its own
     bracket is kept without it if at least BRACKET_SIZE frames remain.
@@ -257,7 +257,9 @@ def chunk(cluster, warnings, size=BRACKET_SIZE):
         for i in range(0, len(cluster), size):
             part = cluster[i:i + size]
             good = [f for f in part if not f.get("damage")]
-            if len(part) == size and (len(good) == size or len(good) >= BRACKET_SIZE):
+            if len(part) == 1 and good:
+                brackets.append(good)
+            elif len(part) == size and (len(good) == size or len(good) >= BRACKET_SIZE):
                 brackets.append(good)
             elif good:
                 names = ", ".join(f["path"].name for f in good)
@@ -265,10 +267,13 @@ def chunk(cluster, warnings, size=BRACKET_SIZE):
         return brackets
     full = len(cluster) - len(cluster) % size
     leftover = cluster[full:]
-    if leftover:
+    brackets = [cluster[i:i + size] for i in range(0, full, size)]
+    if len(leftover) == 1:
+        brackets.append(leftover)
+    elif leftover:
         names = ", ".join(f["path"].name for f in leftover)
         warnings.append(f"incomplete bracket skipped ({len(leftover)} of {size}): {names}")
-    return [cluster[i:i + size] for i in range(0, full, size)]
+    return brackets
 
 
 JPEG_ONLY_WARNING = "⚠ JPEG only: less detail than RAW"
@@ -338,7 +343,7 @@ def has_timestamps(frames):
 
 
 def group_brackets(frames, frames_per_bracket=BRACKET_SIZE):
-    """Group by capture time; keep complete three-or-more-exposure sets.
+    """Group by capture time; keep singles and sets of at least three.
 
     Without timestamps nothing in the files marks where one bracket ends, so frames
     are taken in filename order in sets of `frames_per_bracket`, which the user
@@ -373,7 +378,7 @@ def group_brackets(frames, frames_per_bracket=BRACKET_SIZE):
 
     brackets = []
     for cluster in clusters:
-        if len(cluster) >= BRACKET_SIZE:
+        if len(cluster) == 1 or len(cluster) >= BRACKET_SIZE:
             brackets.append(cluster)
         else:
             names = ", ".join(f["path"].name for f in cluster)

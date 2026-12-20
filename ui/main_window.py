@@ -8,7 +8,7 @@ Preview decoding runs on its own thread, separate from the scan/fuse worker, so
 clicking around the list never locks the toolbar or collides with a running job.
 
 Contrast and saturation are post-processing: they run on the fused result, not the
-brackets. The fuse_to_image() result is kept in memory for the last
+brackets. The fuse_to_image() result is kept in temporary files for the last
 FUSED_CACHE_SIZE brackets, so moving a slider re-runs only enhance_and_save() on the
 cached image, on a third thread. A bracket is re-fused only when its cached image is gone
 or was fused with different upstream options (half size, align, straighten).
@@ -39,7 +39,9 @@ nor save modifies the original fused JPEG.
 
 import os
 import sys
+import tempfile
 import time
+import weakref
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,7 +50,7 @@ import cv2
 import numpy as np
 import rawpy
 from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThread, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMessageBox,
     QButtonGroup, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget,
@@ -65,11 +67,13 @@ from core.prototype import (
     unsupported_warning,
 )
 from processing import aeroswap, datashield, tonesync
+from processing.single_image import prepare_single
 from processing.quality_gate import check_bracket, flag_missing_exposure, plain_reasons
 from processing.scenesense import classify_scene, is_exterior
 from processing.sky_replace import read_rgb
 from ui import motion
-from ui.compare import CompareDialog
+from ui.compare import CompareDialog, line_up
+from ui.zoom import Zoom
 from ui.messages import plain_error, plain_warning, run_summary
 from ui.motion import Toast, Tween, fade_in, fade_window_in
 from ui.style import T, apply_theme
@@ -187,6 +191,51 @@ def load_thumbnail(path, long_edge=THUMB_LONG_EDGE):
     return to_qimage(downscale(rgb, long_edge))
 
 
+class PreviewSignals(QObject):
+    frames = Signal(int, int, object)
+    full = Signal(object, object, str)
+
+
+def load_frames(bracket):
+    images = []
+    for frame in bracket:
+        try:
+            images.append(load_thumbnail(frame["path"], 400))
+        except Exception:
+            images.append(None)
+    return images
+
+
+def frame_labels(bracket, images, result):
+    """Rank by exposure when known, otherwise use the gate's measured brightness."""
+    metrics = (result or {}).get("metrics", {}).get("frames", {})
+    pairs = list(zip(bracket, images))
+    if all(brightness(f) for f in bracket):
+        pairs.sort(key=lambda pair: exposure_order(pair[0]))
+    else:
+        pairs.sort(key=lambda pair: metrics.get(pair[0]["path"].name, {}).get("mean_level", 0))
+    labelled = []
+    for i, (frame, image) in enumerate(pairs):
+        role = {0: "Dark", len(pairs)-1: "Bright", len(pairs)//2: "Middle"}.get(i, f"Frame {i+1}")
+        if len(pairs) == 1:
+            role = "Single photo"
+        labelled.append((image, f"{role} · {describe_exposure(frame, bracket)}"))
+    return labelled
+
+
+def load_detail(signals, token, paths, previews):
+    try:
+        before = to_qimage(load_before_image(paths[0], half_size=False)[0])
+        after = to_qimage(read_rgb(paths[1]))
+        if previews:
+            aligned, _ = line_up(*previews, full=(before, after))
+            if aligned is not None:
+                before = aligned
+        signals.full.emit(token, (before, after), "")
+    except Exception as exc:
+        signals.full.emit(token, None, plain_error(exc))
+
+
 class ThumbnailSignals(QObject):
     ready = Signal(int, int, object, str)     # generation, bracket index, QImage or None, error
 
@@ -255,6 +304,9 @@ class ImagePane(QLabel):
         self.setAlignment(Qt.AlignCenter)
         self.setMinimumSize(160, 120)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
+        self.frames = []
+        self.zoom = None
+        self.setToolTip("Wheel to zoom, drag to pan, double-click for 100% or fit")
         self._placeholder = placeholder
         self._image = None
         self._scaled = None       # the photo scaled to the pane, painted by paintEvent
@@ -262,6 +314,7 @@ class ImagePane(QLabel):
         self._fade = Tween(self, 1.0)
 
     def set_image(self, image):
+        self.frames = []
         # Look only: the new photo cross-fades over the old one in 350 ms.
         self._old = self._scaled if self._fade.value > 0.5 else self._old
         self._image = image
@@ -270,7 +323,21 @@ class ImagePane(QLabel):
         self._fade.set(0.0)
         self._fade.to(1.0, motion.IMAGE)
 
+    def frame(self):
+        if self._image is None:
+            return QRectF()
+        size = self._image.size().scaled(self.size(), Qt.KeepAspectRatio)
+        return QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
+                      size.width(), size.height())
+
+    def set_frames(self, frames):
+        self.clear_image()
+        self.frames = frames
+        self.setText("")
+        self.update()
+
     def clear_image(self):
+        self.frames = []
         self._image = self._scaled = self._old = None
         self._fade.set(1.0)
         self.setText(self._placeholder)
@@ -283,11 +350,35 @@ class ImagePane(QLabel):
     def paintEvent(self, event):
         super().paintEvent(event)  # the pane's background and border
         painter = QPainter(self)
+        if self.frames:
+            painter.setRenderHint(QPainter.SmoothPixmapTransform)
+            painter.setPen(QColor(T.TEXT))
+            count = len(self.frames)
+            columns = min(count, max(1, self.width() // 170))
+            rows = (count + columns - 1) // columns
+            w, h = self.width()/columns, self.height()/rows
+            for i, (image, label) in enumerate(self.frames):
+                cell = QRectF(i % columns*w, i // columns*h, w, h).adjusted(4, 4, -4, -4)
+                area = cell.adjusted(0, 0, 0, -38)
+                if image is not None:
+                    target = QRectF(image.rect())
+                    target.setSize(target.size().scaled(area.size(), Qt.KeepAspectRatio))
+                    target.moveCenter(area.center())
+                    painter.drawImage(target, image)
+                else:
+                    painter.drawText(area, Qt.AlignCenter, "Preview unavailable")
+                painter.drawText(QRectF(cell.left(), area.bottom(), cell.width(), 38),
+                                 Qt.AlignCenter | Qt.TextWordWrap, label)
+            return
         if self._image is None:   # empty state: a picture icon above the placeholder text
             centre = self.rect().center()
             painter.drawPixmap(centre.x() - 16, centre.y() - 48, icon_pixmap("image", T.BORDER_STRONG, 32))
             return
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
+        if self.zoom and self.zoom.factor != 1:
+            image = self.zoom.full[self.zoom.views.index(self)] if self.zoom.full else self._image
+            painter.drawImage(self.zoom.target(self.frame()), image)
+            return
         t = self._fade.value
         if self._old is not None and t < 1.0:
             painter.setOpacity(1.0 - t)
@@ -315,6 +406,21 @@ class ImagePane(QLabel):
         self.update()
 
 
+def fit_preview(path):
+    """Ask Qt's JPEG decoder for preview pixels directly, keeping the native dimensions."""
+    if path.suffix.lower() in JPEG_EXTS:
+        reader = QImageReader(str(path))
+        size = reader.size()
+        if max(size.width(), size.height()) > PREVIEW_LONG_EDGE:
+            reader.setScaledSize(size.scaled(PREVIEW_LONG_EDGE, PREVIEW_LONG_EDGE, Qt.KeepAspectRatio))
+        image = reader.read()
+        if image.isNull():
+            raise ValueError(f"could not read {path.name}")
+        return image, (size.width(), size.height())
+    image, size = load_before_image(path)
+    return to_qimage(downscale(image)), size
+
+
 class PreviewWorker(QObject):
     """Decodes one before/after pair off the GUI thread."""
 
@@ -331,14 +437,8 @@ class PreviewWorker(QObject):
     @Slot()
     def run(self):
         try:
-            before_img, before_size = load_before_image(self.before_path)
-            before = to_qimage(downscale(before_img))
-            fused = imread_any(self.after_path, cv2.IMREAD_COLOR)
-            if fused is None:
-                raise ValueError(f"could not read {self.after_path.name}")
-            # Measure the fused file as written, before any preview downscaling.
-            after_size = (fused.shape[1], fused.shape[0])
-            after = to_qimage(downscale(cv2.cvtColor(fused, cv2.COLOR_BGR2RGB)))
+            before, before_size = fit_preview(self.before_path)
+            after, after_size = fit_preview(self.after_path)
             self.ready.emit(self.index, before, after, (before_size, after_size), "")
         except Exception as e:
             self.ready.emit(self.index, None, None, None, plain_error(e))
@@ -480,6 +580,20 @@ class QualityTask(QRunnable):
         self.signals.checked.emit(self.generation, self.index, result)
 
 
+class SliderCache:
+    """A lossless temporary copy shared by the worker and GUI until its last user releases it."""
+
+    def __init__(self, image):
+        self.file = tempfile.NamedTemporaryFile(suffix=".npy")
+        weakref.finalize(self, self.file.close)
+        np.save(self.file, image, allow_pickle=False)
+        self.file.flush()
+
+    def read(self):
+        self.file.seek(0)
+        return np.load(self.file, allow_pickle=False)
+
+
 class FuseWorker(QObject):
     """Processes brackets one at a time, reporting progress through signals.
 
@@ -491,7 +605,7 @@ class FuseWorker(QObject):
     """
 
     bracket_started = Signal(int)
-    # index, fused RGB before post-processing, FuseSettings it was made with
+    # index, temporary file with RGB before post-processing, FuseSettings it was made with
     fused_ready = Signal(int, object, object)
     # index, success, output name or error, middle-exposure path, output path
     bracket_done = Signal(int, bool, str, object, object)
@@ -562,13 +676,22 @@ class FuseWorker(QObject):
                 half_size, memory_note = choose_half_size(bracket, self.settings.half_size)
                 self.report(i, "memory", "done", memory_note or ("half size" if half_size else "full size fits"))
                 warnings = []
-                image, perspective_note = fuse_to_image(
-                    bracket, half_size, self.settings.align, self.settings.straighten, warnings,
-                    progress=lambda step, status, note, i=i: self.report(i, step, status, note))
+
+                def progress(step, status, note="", index=i):
+                    self.report(index, step, status, note)
+
+                if len(bracket) == 1:
+                    image, perspective_note = prepare_single(middle_path, half_size, self.settings.straighten, progress)
+                else:
+                    image, perspective_note = fuse_to_image(
+                        bracket, half_size, self.settings.align, self.settings.straighten, warnings,
+                        progress=progress)
                 self.fused_size_mode.emit(i, half_size)
-                # The array is handed over to the GUI thread's cache and never modified
-                # again here: enhance_and_save() leaves its input untouched.
-                self.fused_ready.emit(i, image, self.settings)
+                try:
+                    cache = SliderCache(image)
+                except OSError:
+                    cache = None  # a slider edit can still re-run the job
+                self.fused_ready.emit(i, cache, self.settings)
                 self.report(i, "enhance", "running", "contrast, colour, writing the JPEG")
                 enhanced = enhance_and_save(image, out_path, self.clahe_clip, self.saturation)
                 self.report(i, "enhance", "done", out_path.name)
@@ -604,13 +727,12 @@ class FuseWorker(QObject):
                     self.report(i, "tone", "skipped", "off")
                 note = f" · {straighten_note(perspective_note)}" + note if self.settings.straighten else note
                 if memory_note:
-                    note = f" · {memory_note}" + note
-                if warnings:
-                    note = "".join(f" · {plain_warning(w)}" for w in warnings) + note
+                    warnings.append(memory_note)
+                prefix = "".join(f"⚠ {plain_warning(w).lstrip('⚠ ')} · " for w in warnings)
                 fused += 1
                 tone_items.append({"name": out_path.stem, "out_path": out_path, "source_path": middle_path,
                                    "group": group, "index": i})
-                self.bracket_done.emit(i, True, out_path.name + note, middle_path, out_path)
+                self.bracket_done.emit(i, True, prefix + out_path.name + note, middle_path, out_path)
                 if errors:
                     self.problem_found.emit(i)
                 stop = next((plain_error(e) for e in errors if isinstance(e, WriteError)), None)
@@ -679,7 +801,8 @@ class PostWorker(QObject):
     def run(self):
         start = time.perf_counter()
         try:
-            out = enhance_and_save(self.image, self.out_path, self.clahe_clip, self.saturation)
+            image = self.image.read()
+            out = enhance_and_save(image, self.out_path, self.clahe_clip, self.saturation)
             # Rewriting the JPEG drops a replaced sky and outdates the web copy: redo both.
             errors = []
             note, out = finish_output(out, self.out_path, self.source_path or self.out_path,
@@ -825,6 +948,15 @@ class MainWindow(QMainWindow):
         self._thumb_failed = set()
         self._thumb_loading = set()
         self._thumb_generation = 0    # bumped on every scan, so a late picture from an old folder is dropped
+        self._frame_cache = OrderedDict()
+        self._frame_pool = QThreadPool(self)
+        self._frame_pool.setMaxThreadCount(1)
+        self._detail_pool = QThreadPool(self)
+        self._detail_pool.setMaxThreadCount(1)
+        self._signals = PreviewSignals()
+        self._signals.frames.connect(self.on_frames_ready)
+        self._signals.full.connect(self.on_detail_ready)
+        self._shown = None
         self._thumb_signals = ThumbnailSignals()   # no parent: a task finishing after close still has it
         self._thumb_signals.ready.connect(self.on_thumbnail_ready)
         self._compare = None          # the open compare popup, if any (display only)
@@ -842,6 +974,7 @@ class MainWindow(QMainWindow):
         self._preview_cache = {}     # bracket index -> (before QImage, after QImage)
         self._preview_thread = None
         self._preview_worker = None
+        self._preview_stale = False
         self._preview_wanted = None  # index the user is currently asking to see
         self._preview_pending = None # queued while a decode is in flight
         self._results_half_size = {}     # bracket index -> half-size option its output was fused with
@@ -854,7 +987,7 @@ class MainWindow(QMainWindow):
         self._sky_display_mode = None    # mask, composite, or None
 
         # Fused images before post-processing, most recently used last.
-        self._fused_cache = OrderedDict()  # bracket index -> (FuseSettings, RGB uint8)
+        self._fused_cache = OrderedDict()  # bracket index -> (FuseSettings, temporary file)
         self._post_thread = None
         self._post_worker = None
         self._post_queue = []        # brackets whose sliders moved and that still need post-processing
@@ -976,6 +1109,9 @@ class MainWindow(QMainWindow):
         self.before_pane.setObjectName("PreviewImageLabel")
         self.before_pane.setAccessibleName("Before preview")
         self.after_pane = ImagePane("The processed photo appears here")
+        self.zoom = Zoom(self.before_pane, self.after_pane)
+        self.before_pane.zoom = self.after_pane.zoom = self.zoom
+        self.zoom.requested.connect(self.request_detail)
         self.after_pane.setObjectName("PreviewImageLabel")
         self.after_pane.setAccessibleName("After preview")
         self.before_caption = ElidedLabel("Before")
@@ -1250,7 +1386,7 @@ class MainWindow(QMainWindow):
         self.choose_sky_button.clicked.connect(self.choose_sky_selected)
         self.save_sky_button.clicked.connect(self.save_sky_selected)
         self.photo_button.clicked.connect(self.show_photo_selected)
-        self.compare_button.clicked.connect(lambda: self.open_compare(self.selected_index()))
+        self.compare_button.clicked.connect(lambda: self.open_compare(self._shown))
         self.list.itemDelegate().compareClicked.connect(self.open_compare)
         self.list.currentItemChanged.connect(self.on_list_selection)
         self.list.currentItemChanged.connect(self.on_pipeline_selection)
@@ -1328,7 +1464,8 @@ class MainWindow(QMainWindow):
             # either one selects the same preview. Warning rows stay untagged.
             warning = f"  {JPEG_ONLY_WARNING}" if is_jpeg_only(bracket) else ""
             warning += "".join(f"  {w}" for w in bracket_warnings(bracket))
-            self.bracket_items.append(self.add_item(f"Bracket {i}  ({exposures}){warning}", index=i - 1))
+            title = "Single photo" if len(bracket) == 1 else f"Bracket {i}"
+            self.bracket_items.append(self.add_item(f"{title}  ({exposures}){warning}", index=i - 1))
             for f in bracket:
                 self.add_item(f"      {f['path'].name}", index=i - 1)
         self.progress.setMaximum(max(len(brackets), 1))
@@ -1361,6 +1498,8 @@ class MainWindow(QMainWindow):
                                                      [len(bracket) for bracket in self.brackets])
         self._checks_left -= 1
         self.show_quality_row(index)
+        if index == self._preview_wanted and index not in self.results:
+            self.render_frames(index)
         self.update_quality_summary()
         if self._checks_left == 0:
             usable = len(self.processable())
@@ -1479,9 +1618,10 @@ class MainWindow(QMainWindow):
             item = self.bracket_items[i]
             item.setText(f"{item.text()} · {note}")
             self._preview_cache.pop(i, None)
-        selected = self.selected_index()
-        if selected in notes:
-            self.show_preview(selected)
+            if self._preview_worker is not None and self._preview_worker.index == i:
+                self._preview_stale = True
+        if self._preview_wanted in notes:
+            self.show_preview(self._preview_wanted)
 
     @Slot(int, bool)
     def on_fused_size_mode(self, i, half_size):
@@ -1492,6 +1632,9 @@ class MainWindow(QMainWindow):
     @Slot(int, object, object)
     def on_fused_ready(self, i, image, settings):
         # Cached under the REQUESTED settings, so slider changes reuse it instead of re-fusing.
+        if image is None:
+            self._fused_cache.pop(i, None)
+            return
         self._fused_cache[i] = (settings, image)
         self._fused_cache.move_to_end(i)
         while len(self._fused_cache) > FUSED_CACHE_SIZE:
@@ -1669,7 +1812,7 @@ class MainWindow(QMainWindow):
         """Apply bracket `index`'s own slider values: post-process only if its cached image is still valid."""
         cached = self._fused_cache.get(index)
         if cached is None or cached[0] != self.fuse_settings():
-            reason = "not in memory" if cached is None else "options changed since it was processed"
+            reason = "no cached copy" if cached is None else "options changed since it was processed"
             self.status.setText(f"Processing bracket {index + 1} again ({reason})…")
             self._refusing_one = True
             self.progress.setMaximum(1)
@@ -1747,7 +1890,7 @@ class MainWindow(QMainWindow):
             ready and sky_found and index in self._sky_composite_cache
             and self._sky_display_index == index and self._sky_display_mode == "composite")
         self.photo_button.setEnabled(index is not None and self._sky_display_index == index)
-        self.compare_button.setEnabled(index in self.results)    # look only: the compare popup
+        self.compare_button.setEnabled(self._shown in self.results)    # look only: the compare popup
 
     def start_sky_task(self, worker, result_signal, result_slot, message):
         thread = QThread(self)
@@ -1795,6 +1938,7 @@ class MainWindow(QMainWindow):
             self.show_sky_composite(index)
             return
         if preview.overlay is not None:
+            self.zoom.reset(self.zoom.sizes)
             self.after_pane.set_image(preview.overlay)
             self.after_caption.setText("After — detected sky highlighted (not replaced)")
             self._sky_display_index = index
@@ -1832,6 +1976,7 @@ class MainWindow(QMainWindow):
 
     def show_sky_composite(self, index):
         image, sky_path = self._sky_composite_cache[index]
+        self.zoom.reset(self.zoom.sizes)
         self.after_pane.set_image(image)
         self.after_caption.setText("After — sky version preview (not saved)")
         self._sky_display_index = index
@@ -1916,15 +2061,71 @@ class MainWindow(QMainWindow):
             self._sky_display_mode = None
         self.update_sky_buttons()
 
+    def request_detail(self):
+        dialog = self._compare
+        zoom = dialog.canvas.zoom if dialog else self.zoom
+        index = dialog.index if dialog else self._shown
+        if index not in self.results or (not dialog and self._sky_display_index is not None):
+            return
+        zoom.loading = True
+        token, paths, signals = zoom.token, self.results[index], self._signals
+        previews = self._preview_cache[index][:2] if dialog else None
+        self._detail_pool.clear()
+        self._detail_pool.start(lambda: load_detail(signals, token, paths, previews))
+
+    @Slot(object, object, str)
+    def on_detail_ready(self, token, images, error):
+        zoom = self._compare.canvas.zoom if self._compare else self.zoom
+        if token is not zoom.token:
+            return
+        zoom.loading = False
+        if error:
+            self.preview_status.setText(f"Full resolution unavailable: {error}")
+            return
+        zoom.full = images
+        for view in zoom.views:
+            view.update()
+
+    @Slot(int, int, object)
+    def on_frames_ready(self, generation, index, images):
+        if generation != self._thumb_generation or index in self.results:
+            return
+        self._frame_cache[index] = images
+        while len(self._frame_cache) > 20:
+            self._frame_cache.popitem(last=False)
+        if index == self._preview_wanted:
+            self.render_frames(index)
+
+    def render_frames(self, index):
+        result = self._quality.get(index)
+        reasons = plain_reasons(result) if result else []
+        self.preview_status.setText(" · ".join(reasons) or ("Quality check passed" if result else "Checking quality…"))
+        if index not in self._frame_cache:
+            return
+        self._frame_cache.move_to_end(index)
+        frames = frame_labels(self.brackets[index], self._frame_cache[index], result)
+        split = (len(frames)+1)//2
+        self.before_pane.set_frames(frames[:split])
+        self.after_pane.set_frames(frames[split:])
+
     def show_preview(self, index):
         """Display bracket `index`, decoding it first if it is not cached yet."""
         self._preview_wanted = index
+        self._preview_pending = None
+        self.zoom.reset()
+        self._frame_pool.clear()
+        if self._compare is None:
+            self._detail_pool.clear()
         if index not in self.results:
+            self._shown = None
             self.before_pane.clear_image()
             self.after_pane.clear_image()
-            self.preview_status.setText(
-                f"Bracket {index + 1} is rejected. {plain_reasons(self._quality[index])[0]}."
-                if self.rejected(index) else f"Bracket {index + 1} has not been processed yet.")
+            self.before_caption.setText("Source frames")
+            self.after_caption.setText("Brighter exposures" if len(self.brackets[index]) > 1 else "After")
+            self.render_frames(index)
+            if index not in self._frame_cache:
+                generation, bracket, signals = self._thumb_generation, self.brackets[index], self._signals
+                self._frame_pool.start(lambda: signals.frames.emit(generation, index, load_frames(bracket)))
             self.update_sky_buttons()
             return
         if index in self._preview_cache:
@@ -1939,6 +2140,7 @@ class MainWindow(QMainWindow):
 
     def start_preview(self, index):
         before_path, after_path = self.results[index]
+        self._preview_stale = False
         worker = PreviewWorker(index, before_path, after_path)
         thread = QThread(self)
         worker.moveToThread(thread)
@@ -1953,8 +2155,12 @@ class MainWindow(QMainWindow):
 
     @Slot(int, object, object, object, str)
     def on_preview_ready(self, index, before, after, sizes, error):
+        if index not in self.results or self._preview_stale:
+            return
         if error:
             if index == self._preview_wanted:
+                self._shown = None
+                self.update_sky_buttons()
                 self.before_pane.clear_image()
                 self.after_pane.clear_image()
                 self.preview_status.setText(f"Preview failed: {error}")
@@ -1971,11 +2177,14 @@ class MainWindow(QMainWindow):
 
     def display_preview(self, index, before, after, sizes):
         before_path, after_path = self.results[index]
+        self._shown = index
+        self.zoom.reset(sizes)
         self.before_pane.set_image(before)
         self.after_pane.set_image(after)
         self._sky_display_index = None
         self._sky_display_mode = None
-        self.before_caption.setText(f"Before — {before_path.name} (middle exposure)")
+        source = "single photo" if index < len(self.brackets) and len(self.brackets[index]) == 1 else "middle exposure"
+        self.before_caption.setText(f"Before — {before_path.name} ({source})")
         self.after_caption.setText(f"After — {after_path.name}")
         # Real file dimensions, not the scaled-to-fit preview the panes are showing.
         self.preview_status.setText(describe_sizes(index, *sizes, self._results_half_size.get(index, False)))
@@ -1994,9 +2203,12 @@ class MainWindow(QMainWindow):
         before_path, after_path = self.results[index]
         if self._compare is not None:
             self._compare.close()
-        dialog = CompareDialog(self, index, f"Bracket {index + 1} · Before and after",
-                               f"{before_path.name} (middle exposure)  →  {after_path.name}", self._lined_up)
+        title = "Single photo" if index < len(self.brackets) and len(self.brackets[index]) == 1 else f"Bracket {index+1}"
+        dialog = CompareDialog(self, index, f"{title} · Before and after",
+                               f"{before_path.name}  →  {after_path.name}", self._lined_up)
         dialog.finished.connect(lambda _r, d=dialog: self._forget_compare(d))
+        self.zoom.reset(self.zoom.sizes)
+        dialog.canvas.zoom.requested.connect(self.request_detail)
         self._compare = dialog
         if not self.feed_compare(index):
             if index not in self._preview_cache and self._preview_wanted != index:
@@ -2011,10 +2223,12 @@ class MainWindow(QMainWindow):
         before, after, sizes = self._preview_cache[index]
         dialog.set_images(before, after,
                           describe_sizes(index, *sizes, self._results_half_size.get(index, False)))
+        dialog.canvas.zoom.reset((sizes[1],))
         return True
 
     def _forget_compare(self, dialog):
         if self._compare is dialog:
+            dialog.canvas.zoom.reset()
             self._compare = None
 
     # --- pipeline view (display only) -------------------------------------------
@@ -2085,6 +2299,8 @@ class MainWindow(QMainWindow):
         self._thumb_loading.discard(index)
         if image is not None:
             self._thumbs[index] = image
+            if len(self._thumbs) > 20:
+                self._thumbs.pop(next(iter(self._thumbs)))
         else:
             self._thumb_failed.add(index)
         if index == self._pipeline_focus:
@@ -2150,6 +2366,7 @@ class MainWindow(QMainWindow):
         self._pipeline = {}
         self._pipeline_focus = self._live_index = None
         self._thumbs, self._thumb_failed, self._thumb_loading = {}, set(), set()
+        self._frame_cache.clear()
         self._thumb_generation += 1
         self.refresh_pipeline_view()
 
@@ -2167,6 +2384,11 @@ class MainWindow(QMainWindow):
         self.refresh_pipeline_view()
 
     def clear_previews(self):
+        self._preview_stale = self._preview_thread is not None
+        self.zoom.reset()
+        self._shown = None
+        self._frame_pool.clear()
+        self._detail_pool.clear()
         self.results = {}
         self._preview_cache = {}
         self._fused_cache = OrderedDict()
@@ -2192,9 +2414,11 @@ class MainWindow(QMainWindow):
     def on_preview_thread_finished(self):
         self._preview_thread = self._preview_worker = None
         pending, self._preview_pending = self._preview_pending, None
-        if pending is not None and pending not in self._preview_cache:
+        if pending != self._preview_wanted or pending not in self.results:
+            return
+        if pending not in self._preview_cache:
             self.start_preview(pending)
-        elif pending is not None:
+        else:
             self.show_preview(pending)
 
     @Slot(int, int, bool)
@@ -2217,6 +2441,8 @@ class MainWindow(QMainWindow):
                 item = self.bracket_items[i]
                 if "  —" not in item.text():
                     item.setText(f"{item.text()}  — not processed: the run stopped")
+        if not self._refusing_one and self._preview_wanted in self.results:
+            self.list.setCurrentItem(self.bracket_items[self._preview_wanted])
         self.show_run_toast(fused, failed, cancelled, skipped, problems, reason, left)
 
     # --- thread management -----------------------------------------------------
@@ -2367,6 +2593,11 @@ class MainWindow(QMainWindow):
             self._preview_pending = None
             self._preview_thread.quit()
             self._preview_thread.wait()
+        self.zoom.reset()
+        self._fused_cache.clear()
+        for pool in (self._frame_pool, self._detail_pool):
+            pool.clear()
+            pool.waitForDone()
         self.reset_quality()
         self._quality_pool.waitForDone()                 # at most two brackets still being checked
         QThreadPool.globalInstance().waitForDone(3000)   # a "now processing" picture still loading
