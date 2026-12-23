@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QApplication
 from core import memory_guard, preflight, scheduler
 from core.image_io import WriteError, imwrite_any, write_image
 from core.prototype import NO_EXIF_WARNING, unsupported_warning
-from processing import datashield
+from processing import aeroswap, datashield, scenesense
 from ui import messages
 from ui.main_window import FuseSettings, FuseWorker, MainWindow
 from ui.widgets import new_pipeline_record, update_pipeline_record, PipelineView
@@ -170,7 +170,173 @@ class RunTests(TempFolder):
         self.assertEqual([r["job_id"] for r in rows], [r["job_id"] for r in new])
         self.assertEqual([r["status"] for r in new], ["complete"] * 3)
         self.assertEqual(self.sky.call_count, 4)
-        self.assertTrue(json.loads(new[0]["settings"])["align"])
+        # The last run's settings and folder were put in the window before the question was asked.
+        settings = json.loads(new[0]["settings"])
+        self.assertEqual((settings["align"], settings["clahe_clip"], settings["lighting"]), (False, 2.1, .68))
+        self.assertEqual(settings["sky_preset"], "04-Dramatic-Sunset.png")
+        self.assertEqual({Path(r["output_path"]).parent.name for r in new}, {"custom"})
+
+    def test_start_over_uses_what_is_in_the_window_now(self):
+        self.cancel_after_one()
+        self.window.use_output_folder(str(self.dir / "second"))
+        self.window.edit_batch_values()                             # not only the finished bracket's
+        self.window.contrast.setValue(180)
+        self.window.lighting.setValue(25)
+        with mock.patch.object(self.window, "ask_resume", return_value="restart"):
+            self.assertEqual(self.process(), ["done"] * 3)          # Process after Cancel asks again
+        for row in self.jobs():
+            settings = json.loads(row["settings"])
+            self.assertEqual((settings["clahe_clip"], settings["lighting"]), (1.8, .25))
+            self.assertEqual(Path(row["output_path"]).parent.name, "second")
+            self.assertTrue(Path(row["output_path"]).is_file())
+
+    def settle(self):
+        """wait(), also for the slider and sky threads."""
+        w, deadline = self.window, time.monotonic() + 60
+        while (w._busy or w._thread or w._post_thread or w._sky_thread or w._post_queue) and time.monotonic() < deadline:
+            app.processEvents()
+        self.assertFalse(w._busy or w._post_thread or w._sky_thread or w._post_queue)
+
+    def low_memory(self, answers):
+        """Free memory as the guard sees it, one answer per question: True for plenty. Waits are cut short."""
+        self.patch("ui.main_window.MEMORY_WAIT_S", new=0.01)
+        return self.patch("core.memory_guard.free_mb",
+                          side_effect=[10000 if ok else memory_guard.RESERVE_MB for ok in answers])
+
+    def test_short_memory_dip_is_waited_out(self):
+        self.scan(3)
+        guard = self.low_memory([True, False, False, False, True, True])       # the third retry fits
+        self.assertEqual(self.process(), ["done"] * 3)
+        self.assertEqual(guard.call_count, 6)
+        self.assertIn("Done: 3 processed", self.window.status.text())
+
+    def test_lasting_low_memory_pauses_the_run_and_resume_finishes_it(self):
+        self.scan(3)
+        guard = self.low_memory([True] + [False] * 4 + [True, True])
+        self.assertEqual(self.process(), ["done", "ready", "ready"])
+        self.assertEqual(guard.call_count, 5)                       # one try and three retries, no more
+        self.assertIn("Not enough free memory: close other apps, then press Resume", self.window.status.text())
+        self.assertIn("2 still to do", self.window.status.text())
+        self.assertEqual(self.window.process_button.text(), "Resume")
+        self.assertTrue(self.window.process_button.isEnabled())
+        self.assertEqual([r["status"] for r in self.jobs()], ["complete", "pending", "pending"])
+        first = Path(self.jobs()[0]["output_path"]).stat().st_mtime_ns
+        with mock.patch.object(self.window, "ask_resume") as prompt:
+            self.assertEqual(self.process(), ["done"] * 3)          # the same button, now Resume
+        prompt.assert_not_called()
+        self.assertEqual(Path(self.jobs()[0]["output_path"]).stat().st_mtime_ns, first)
+        self.assertEqual(self.window.process_button.text(), "Process")
+
+    def test_cancel_works_while_waiting_for_memory(self):
+        self.scan(2)
+        self.low_memory([False])
+        self.patch("ui.main_window.MEMORY_WAIT_S", new=60)
+        self.window._ignore_clicks_until = 0.0
+        self.window.process_or_cancel()
+        deadline = time.monotonic() + 30
+        while "low memory" not in self.window._pipeline.get(0, new_pipeline_record(None))["steps"]["memory"]["note"]:
+            app.processEvents()
+            self.assertLess(time.monotonic(), deadline)
+        self.window._ignore_clicks_until = 0.0
+        self.window.process_or_cancel()
+        self.wait()
+        self.assertEqual([self.state(i) for i in range(2)], ["ready", "ready"])
+        self.assertEqual([r["status"] for r in self.jobs()], ["pending", "pending"])
+        self.assertIn("You can resume later", self.window.status.text())
+
+    def test_failed_slider_change_keeps_the_finished_photo_and_row(self):
+        self.scan(1)
+        self.assertEqual(self.process(), ["done"])
+        w, out = self.window, self.window.results[0][1]
+        before, row, steps = out.read_bytes(), w.bracket_items[0].text(), w._pipeline[0]
+
+        def move_slider():
+            w.list.setCurrentItem(w.bracket_items[0])
+            w.contrast.setValue(250)
+            w._post_timer.stop()
+            w.run_post_queue()
+            self.settle()
+            self.assertEqual(self.state(0), "done")
+            self.assertEqual(out.read_bytes(), before)
+            self.assertEqual(w.bracket_items[0].text(), f"{row} · adjustment not applied: low memory")
+            self.assertIn("adjustment not applied: low memory", w.status.text())
+            self.assertIn(0, w.results)
+            self.assertIs(w._pipeline[0], steps)
+            self.assertEqual(w.post_settings(0), (1.5, 1.1))            # the slider shows what the photo has
+
+        with mock.patch("ui.main_window.enhance_and_save", side_effect=MemoryError):    # copy still cached
+            move_slider()
+        w._fused_cache.clear()                                                         # has to be fused again
+        self.low_memory([False] * 4)
+        move_slider()
+
+    def test_label_sky_and_tone_share_one_answer_from_before_contrast(self):
+        seen = []
+
+        def outdoors(image, db_path=None):
+            seen.append(image.copy())
+            return True, 0.9
+        self.patch("ui.main_window.is_exterior", side_effect=outdoors)
+        self.patch("ui.main_window.classify_scene", return_value=("exterior", 0.9))
+        asked_again = self.patch("ui.main_window.aeroswap.scene_verdict", return_value=False)
+        self.scan(1)
+        merged = []
+        from ui.main_window import enhance_and_save
+        self.patch("ui.main_window.enhance_and_save",
+                   side_effect=lambda image, *a: merged.append(image.copy()) or enhance_and_save(image, *a))
+        self.process()
+        self.assertEqual(len(seen), 1)
+        np.testing.assert_array_equal(seen[0][:, :, ::-1], merged[0])
+        self.assertIs(self.sky.call_args.args[2], True)
+        self.assertEqual(json.loads(self.jobs()[0]["settings"])["group"], "exterior")
+        self.window.list.setCurrentItem(self.window.bracket_items[0])
+        self.window.contrast.setValue(300)
+        self.window._post_timer.stop()
+        self.window.run_post_queue()
+        self.settle()
+        self.assertEqual(self.sky.call_count, 2)
+        self.assertIs(self.sky.call_args.args[2], True)             # the slider did not change the decision
+        asked_again.assert_not_called()
+
+    def test_scene_correction_updates_pipeline_and_brings_the_sky_back(self):
+        def sky(rgb, out, exterior, **_options):
+            if exterior is not True:
+                return SimpleNamespace(applied=False, reason="SceneSense is confident this is an interior")
+            nosky = aeroswap.nosky_path(out)
+            nosky.parent.mkdir(exist_ok=True)
+            os.replace(out, nosky)
+            imwrite_any(out, np.full_like(rgb, 200))
+            return SimpleNamespace(applied=True, image=np.full_like(rgb, 200), reason=None)
+        self.sky.side_effect = sky
+
+        def classify(image, source, db_path):
+            scenesense._log_row(db_path, "classify_scene", "exterior", 0.9, image, {}, source)
+            return "exterior", 0.9
+        self.patch("ui.main_window.classify_scene", side_effect=classify)
+        self.patch("ui.main_window.is_exterior", return_value=(True, 0.9))
+        self.scan(1)
+        self.process()
+        w, out = self.window, self.window.results[0][1]
+        steps = lambda: {s: (e["status"], e["note"]) for s, e in w._pipeline[0]["steps"].items()}
+        with_sky = out.read_bytes()
+        with mock.patch("ui.main_window.classify_scene", side_effect=AssertionError), \
+             mock.patch("ui.main_window.fuse_to_image", side_effect=AssertionError):      # no full reprocess
+            w.correct_scene(0, "kitchen")
+            self.settle()
+            self.assertNotEqual(out.read_bytes(), with_sky)
+            self.assertEqual(steps()["scene"], ("done", "kitchen · corrected"))
+            self.assertEqual(steps()["sky"], ("done", "kept: interior"))
+            plain = out.read_bytes()
+            webs = self.web.call_count
+            w.correct_scene(0, "exterior")
+            self.settle()
+        self.assertEqual(out.read_bytes(), with_sky)
+        self.assertEqual(aeroswap.nosky_path(out).read_bytes(), plain)
+        self.assertEqual(steps()["scene"], ("done", "exterior · corrected"))
+        self.assertIn("sky replaced", steps()["sky"][1])
+        self.assertEqual(self.web.call_count, webs + 1)
+        self.assertIn(" · sky replaced", w.bracket_items[0].text())
+        self.assertEqual(self.state(0), "done")
 
     def test_failed_rename_keeps_previous_jpeg_and_records_failure(self):
         self.scan(1)
@@ -258,11 +424,15 @@ class RunTests(TempFolder):
 
     def test_a_failed_bracket_does_not_stop_the_run(self):
         self.scan(3)
-        self.patch("core.memory_guard.free_mb", side_effect=[10000, memory_guard.RESERVE_MB, 10000])
+        from ui.main_window import fuse_to_image
+        damaged = ValueError("could not read f03.jpg")
+        self.patch("ui.main_window.fuse_to_image",
+                   side_effect=lambda bracket, *a, **k: fuse_to_image(bracket, *a, **k)
+                   if bracket[0]["path"].stem != "f03" else (_ for _ in ()).throw(damaged))
         self.assertEqual(self.process(), ["done", "failed", "done"])
         self.assertIn("Done: 2 processed, 1 failed.", self.window.status.text())
-        self.assertIn(memory_guard.TILES_TOO_LARGE, self.window.bracket_items[1].text())
-        self.assertEqual(self.jobs()[1]["error"], memory_guard.TILES_TOO_LARGE)
+        self.assertIn(messages.plain_error(damaged), self.window.bracket_items[1].text())
+        self.assertEqual(self.jobs()[1]["error"], messages.plain_error(damaged))
 
     def test_write_error_stops_the_run_with_one_reason(self):
         self.scan(3)

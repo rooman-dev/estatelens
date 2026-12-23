@@ -380,14 +380,17 @@ def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, satur
     else:
         out, note, (width, height), tiles = fuse_tiled_to_image(
             bracket, half_size, do_align, tile_size, overlap, warnings=warnings)
+    if replace_sky:
+        from processing import aeroswap  # imported here: torch is slow to load and benchmarks don't need it
+        # Asked before contrast and colour, like the desktop app, so they can't change the answer.
+        exterior = aeroswap.scene_verdict(cv2.cvtColor(out, cv2.COLOR_RGB2BGR))
     out = enhance(out, clahe_clip, saturation)
     if not cv2.imwrite(str(out_path), cv2.cvtColor(out, cv2.COLOR_RGB2BGR),
                        [cv2.IMWRITE_JPEG_QUALITY, JPEG_QUALITY]):
         raise OSError(f"could not write {out_path}")
     sky = web = None
     if replace_sky:
-        from processing import aeroswap  # imported here: torch is slow to load and benchmarks don't need it
-        result = aeroswap.sky_step(out, out_path, quality=JPEG_QUALITY)
+        result = aeroswap.sky_step(out, out_path, exterior, quality=JPEG_QUALITY)
         sky = "replaced" if result.applied else result.reason
         if result.applied:
             out = result.image

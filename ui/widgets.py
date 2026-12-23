@@ -743,7 +743,7 @@ class BracketDelegate(QStyledItemDelegate):
         # An outdoor photo that kept its old sky: the reason gets its own line, because after the
         # long file name, or beside the Compare button, it would be cut off.
         parts = detail.split(" · ")
-        kept = [part for part in parts if part.startswith("sky kept: mask unsure")]
+        kept = [part for part in parts if part.startswith(("sky kept: mask unsure", "adjustment not applied"))]
         if kept:
             detail = " · ".join(part for part in parts if part not in kept)
         steps, current = index.data(STEPS_ROLE) or ((), "")

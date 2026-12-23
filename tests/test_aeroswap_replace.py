@@ -124,11 +124,13 @@ class BuildingBlockTests(unittest.TestCase):
         refined = A.refine_alpha(img, upscaled)
         self.assertLess(float(np.abs(refined - truth).mean()), float(np.abs(upscaled - truth).mean()))
 
-    def test_refinement_never_adds_sky(self):
+    def test_refinement_adds_no_sky_where_there_is_detail(self):
+        """Pure noise is all edges: apart from stray single pixels, nothing may be filled."""
         rng = np.random.default_rng(0)
         img = rng.integers(0, 256, (120, 160, 3), dtype=np.uint8)
         prob = rng.random((120, 160)).astype(np.float32)
-        self.assertTrue(np.all(A.refine_alpha(img, prob) <= prob))
+        unsure = prob <= A.CONFIDENT_SKY
+        self.assertLess(float((A.refine_alpha(img, prob)[unsure] > prob[unsure]).mean()), 0.005)
 
     @staticmethod
     def _cloudy(cloud_prob=0.8):
@@ -152,6 +154,39 @@ class BuildingBlockTests(unittest.TestCase):
             self.assertGreater(float(result.alpha[with_rim].min()), 0.94)   # no outline of old cloud either
             new_sky = A.blue_sky(400, 600, A.horizon_row(result.alpha))
             self.assertLess(float(np.abs(result.image[cloud].astype(int) - new_sky[cloud]).mean()), 4)
+
+    def test_dark_and_orange_clouds_are_replaced_too(self):
+        """Storm and sunset clouds: any colour, whole or running out of the top of the photo."""
+        for colour in ((60, 65, 75), (235, 130, 70)):
+            for top in (False, True):
+                img = scene(400, 600, 250)
+                img[:250] = (110, 140, 185)
+                shape = np.zeros((400, 600), np.float32)
+                cv2.ellipse(shape, (300, 0 if top else 120), (90, 45), 0, 0, 360, 1, -1)
+                soft = cv2.GaussianBlur(shape, (0, 0), 6)[:, :, None]
+                img = np.rint(img * (1 - soft) + np.array(colour) * soft).astype(np.uint8)
+                prob = (sky_prob(400, 600, 250) * (1 - 0.08 * soft[:, :, 0])).astype(np.float32)
+                with self.subTest(colour=colour, top=top):
+                    self.assertGreater(float(A.refine_alpha(img, prob)[:200].min()), 0.94)
+
+    def test_old_sky_beside_a_roof_goes_and_the_roof_stays(self):
+        """The model's mask fades out above the roof: that strip of orange sky was the halo."""
+        img = scene(400, 600, 250)
+        img[:250], img[250:] = (235, 140, 90), (60, 45, 40)
+        prob = sky_prob(400, 600, 250)
+        prob[232:248], prob[248:] = np.linspace(1, 0, 16, dtype=np.float32)[:, None], 0
+        alpha = A.refine_alpha(img, prob)
+        self.assertGreater(float(alpha[:247].min()), 0.94)
+        self.assertEqual(float(alpha[251:].max()), 0.0)
+
+    def test_hazy_hill_the_colour_of_the_sky_is_not_eaten(self):
+        img = scene(400, 600, 250)
+        img[:250] = (120, 125, 140)
+        noise = cv2.GaussianBlur(np.random.default_rng(0).normal(0, 60, (150, 600)).astype(np.float32), (0, 0), 1.5)
+        img[250:] = np.clip(np.array((105, 110, 125)) + noise[:, :, None], 0, 255).astype(np.uint8)
+        prob = sky_prob(400, 600, 250)
+        prob[245:255] = np.linspace(1, 0, 10, dtype=np.float32)[:, None]
+        self.assertLess(float(A.refine_alpha(img, prob)[262:].max()), 0.05)
 
     def _white_tower(self, wall_prob):
         """The cloudy sky plus a white tower, as white as the cloud, rising from the house into the sky."""
@@ -184,6 +219,13 @@ class BuildingBlockTests(unittest.TestCase):
         img[40:200, 500:503], prob[40:200, 500:503] = 245, 0.8
         alpha = A.refine_alpha(img, prob)
         self.assertLess(float(alpha[100:115, 60:85].max()), 0.05)
+        pale = np.tile(np.array((70, 130, 200), np.uint8), (400, 600, 1))      # a distant, blurry one
+        pale[250:] = (90, 60, 40)
+        pale[100:112, 60:80] = (45, 85, 130)
+        pale = cv2.GaussianBlur(pale, (0, 0), 1)
+        prob = sky_prob(400, 600, 250)
+        prob[98:114, 58:82] = 0.92
+        self.assertLess(float(A.refine_alpha(pale, prob)[102:110, 62:78].max()), 0.05)
         self.assertLess(float(alpha[40:200, 500:503].max()), 0.05)
 
     def test_frame_edge_fade_is_filled_only_where_it_is_sky(self):

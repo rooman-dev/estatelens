@@ -61,7 +61,7 @@ from PySide6.QtWidgets import (
 
 from core import desktop_jobs, echolearn, scheduler
 from core.image_io import existing_extra, WriteError, imread_any, writing
-from core.memory_guard import TILED_NOTE, choose_tile_size
+from core.memory_guard import TILED_NOTE, NotEnoughMemory, choose_tile_size
 from core.preflight import bracket_bytes, check_output
 from core.prototype import (
     BRACKET_SIZE, CLAHE_CLIP, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
@@ -77,7 +77,7 @@ from ui import motion
 from ui.compare import CompareDialog, line_up
 from ui.zoom import Zoom
 from ui.sky_gallery import SkyGallery
-from ui.messages import plain_error, plain_warning, run_summary
+from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
 from ui.motion import Toast, Tween, fade_in, fade_window_in
 from ui.style import T, apply_theme
 from ui.widgets import (
@@ -96,6 +96,12 @@ SLIDER_SCALE = 100          # QSlider holds ints; value 150 means 1.50
 CONTRAST_RANGE = (1.0, 3.0, 0.1)    # min, max, step
 SATURATION_RANGE = (1.0, 2.0, 0.05)
 SLIDER_SETTLE_MS = 300      # merges bursts of wheel/arrow-key steps into one run
+MEMORY_RETRIES = 3          # when a bracket doesn't fit in memory: this many more tries,
+MEMORY_WAIT_S = 5.0         # this far apart, before the run is paused
+PAUSED_FOR_MEMORY = "Not enough free memory: close other apps, then press Resume"
+LOW_MEMORY = "low memory"
+NOT_APPLIED = "adjustment not applied"
+ASK = aeroswap._ASK_SCENESENSE      # no verdict known: AeroSwap asks SceneSense itself
 RUN_CLICK_GUARD_S = 0.6     # Process turns into Cancel: ignore the second click of a double-click
 SCENE_NAMES = {"kitchen": "Kitchen", "bathroom": "Bathroom", "bedroom-living": "Bedroom / living",
                "exterior": "Exterior", "other": "Other interior"}
@@ -457,19 +463,47 @@ class PreviewWorker(QObject):
 
 
 class SceneCorrectionWorker(QObject):
-    """Persist the correction and undo an automatic replacement for an interior."""
+    """Persist the correction, then make the saved photo match it: an interior gets its own
+    sky back, an exterior gets the new sky. Only the sky and the web copy are redone."""
     ready = Signal(int, str, str)
+    redone = Signal(int, bool, str)         # index, whether the sky and web copy worked, row note; before ready
+    step_changed = Signal(int, str, str, str)
     finished = Signal()
 
-    def __init__(self, index, label, paths):
+    def __init__(self, index, label, paths, replace_sky=True, web_export=True,
+                 sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH):
         super().__init__()
         self.index, self.label = index, label
         self.source, self.output = paths
+        self.replace_sky, self.web_export = replace_sky, web_export
+        self.sky_path, self.strength = sky_path, strength
+
+    def report(self, step, status, note=""):
+        self.step_changed.emit(self.index, step, status, note)
+
+    def apply_sky(self):
+        """Replace the sky of the saved photo. Returns (worked, note for the list row)."""
+        if existing_extra(aeroswap.nosky_path(self.output)).is_file():
+            self.report("sky", "done", "sky replaced, original kept as *_nosky.jpg")
+            return True, " · sky replaced"
+        if not self.replace_sky:
+            self.report("sky", "skipped", "off")
+            return True, ""
+        untoned = existing_extra(tonesync.untoned_path(self.output)).is_file()
+        web = self.web_export or datashield.web_path(self.output).exists()
+        errors = []
+        note, _final = finish_output(read_rgb(self.output), self.output, self.source, True, web, self.report,
+                                     errors, self.sky_path, self.strength, exterior=True)
+        if untoned:     # finish_output drops that copy: it has no new sky
+            self.report("tone", "done", "matched before the scene was corrected")
+        return not errors, note
 
     @Slot()
     def run(self):
         try:
             exterior = self.label == "exterior"
+            self.report("scene", "done", f"{self.label.replace('_', ' ')} · corrected")
+            restored = web = False
             with closing(scheduler.connect(scheduler.DEFAULT_DB)) as conn, conn:
                 scenesense.correct_scene(conn, self.output, self.label)
                 conn.execute("UPDATE jobs SET settings=json_set(settings, '$.scene', ?, '$.corrected', "
@@ -479,10 +513,21 @@ class SceneCorrectionWorker(QObject):
                 original = existing_extra(aeroswap.nosky_path(self.output))
                 if not exterior and original.is_file():
                     # Restore the actual pre-sky bytes, including after a tone pass.
-                    if datashield.web_path(self.output).exists():
+                    web = datashield.web_path(self.output).exists()
+                    if web:
                         datashield.web_step(read_rgb(original), self.source, self.output)
                     tonesync.remove_untoned(self.output)
                     original.replace(self.output)
+                    restored = True
+            if exterior:
+                self.redone.emit(self.index, *self.apply_sky())
+            else:
+                self.report("sky", *(("done", "kept: interior") if self.replace_sky else ("skipped", "off")))
+                if restored:
+                    self.report("tone", "skipped", "undone together with the sky")
+                    if web:
+                        self.report("web", "done", "web copy saved")
+                self.redone.emit(self.index, True, "")
             self.ready.emit(self.index, self.label, "")
         except Exception as exc:
             self.ready.emit(self.index, self.label, plain_error(exc))
@@ -497,11 +542,11 @@ class SkyPreviewWorker(QObject):
     finished = Signal()
 
     def __init__(self, index, after_path, sky_path=sky_presets.DEFAULT,
-                 strength=aeroswap.LIGHTING_STRENGTH, correction=None):
+                 strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK):
         super().__init__()
         self.index = index
         self.after_path = after_path
-        self.sky_path, self.strength, self.correction = sky_path, strength, correction
+        self.sky_path, self.strength, self.exterior = sky_path, strength, exterior
 
     @Slot()
     def run(self):
@@ -510,7 +555,7 @@ class SkyPreviewWorker(QObject):
             if fused is None:
                 raise ValueError(f"could not read {self.after_path.name}")
             small = downscale(fused)
-            verdict = self.correction == "exterior" if self.correction else aeroswap.scene_verdict(small)
+            verdict = aeroswap.scene_verdict(small) if self.exterior is ASK else self.exterior
             rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
             # A confident interior is skipped before the model runs.
             probability = None if verdict is False else aeroswap.sky_probability(rgb)
@@ -670,6 +715,9 @@ class FuseWorker(QObject):
     bracket_done = Signal(int, bool, str, object, object)
     fused_size_mode = Signal(int, bool)  # index, requested output resolution
     scene_ready = Signal(int, str, float, bool)   # index, label, confidence, user corrected
+    verdict_ready = Signal(int, object)  # index, outdoors: True, False or None (unsure); decides the sky step
+    returned = Signal(int)               # index; not processed after all, still to do
+    paused = Signal()                    # memory stayed too low: the rest of the run is waiting for Resume
     run_checked = Signal()               # the output folder is fine: processing starts now
     problem_found = Signal(int)          # index; an optional step failed, the photo itself is saved
     stopped = Signal(str)                # why the run ended early, in plain words; before finished
@@ -732,6 +780,29 @@ class FuseWorker(QObject):
                 conn.close()
             self.finished.emit(self.processed, self.failed, self._cancelled)
 
+    def tile_size_when_free(self, i, bracket, half_size):
+        """choose_tile_size, with a few more tries while memory is short. None if cancelled meanwhile."""
+        for attempt in range(MEMORY_RETRIES + 1):
+            try:
+                return choose_tile_size(bracket, half_size)
+            except NotEnoughMemory:
+                if attempt == MEMORY_RETRIES:
+                    raise
+            self.report(i, "memory", "running", f"low memory: trying again in {MEMORY_WAIT_S:.0f} s "
+                                                f"({attempt + 1} of {MEMORY_RETRIES})")
+            until = time.monotonic() + MEMORY_WAIT_S
+            while time.monotonic() < until:
+                if self._cancelled:
+                    return None
+                time.sleep(0.05)
+
+    def hand_back(self, conn, i):
+        """Bracket i was started but not processed: put it back in the queue."""
+        if conn:
+            scheduler.set_status(conn, self.ids[i], "pending")
+        self._running_step = None
+        self.returned.emit(i)
+
     def destination(self, i):
         if self.saved:
             return Path(self.saved.rows[i]["output_path"])
@@ -763,10 +834,27 @@ class FuseWorker(QObject):
             if conn:
                 scheduler.set_status(conn, self.ids[i], "running")
             self.bracket_started.emit(i)
+            half_size = self.settings.half_size
+            self.report(i, "memory", "running")
             try:
-                self.report(i, "memory", "running")
-                half_size = self.settings.half_size
-                tile_size = choose_tile_size(bracket, half_size)
+                tile_size = self.tile_size_when_free(i, bracket, half_size)
+            except NotEnoughMemory:
+                if self.track:      # every bracket after this one would fail the same way
+                    self.hand_back(conn, i)
+                    stop = PAUSED_FOR_MEMORY
+                    self.paused.emit()
+                    break
+                self.failed += 1
+                self.bracket_done.emit(i, False, LOW_MEMORY, None, None)
+                break
+            except Exception as e:  # an unreadable file, for example: reported below like any other failure
+                tile_size = e
+            if tile_size is None:
+                self.hand_back(conn, i)
+                break
+            try:
+                if isinstance(tile_size, Exception):
+                    raise tile_size
                 memory_note = TILED_NOTE if tile_size else None
                 self.report(i, "memory", "done", memory_note or ("half size" if half_size else "full size fits"))
                 warnings = []
@@ -795,6 +883,8 @@ class FuseWorker(QObject):
                 self.report(i, "enhance", "done", out_path.name)
             except Exception as e:
                 reason = plain_error(e)
+                if not self.track and is_low_memory(e):
+                    reason = LOW_MEMORY
                 if self._running_step is not None and self._running_step[0] == i:
                     self.report(i, self._running_step[1], "failed", reason)
                 if conn:
@@ -804,7 +894,7 @@ class FuseWorker(QObject):
                 if isinstance(e, WriteError):
                     stop = reason
             else:
-                label, confidence, correction = None, 0., None
+                label, confidence, correction, verdict = None, 0., None, None
                 group = tonesync.UNSURE_GROUP   # ToneSync group; unclassified brackets are left alone
                 self.report(i, "scene", "running")
                 try:
@@ -814,16 +904,19 @@ class FuseWorker(QObject):
                     correction = scenesense.saved_correction(out_path, scheduler.DEFAULT_DB)
                     label = correction or label
                     self.scene_ready.emit(i, label, confidence, bool(correction))
-                    group = (tonesync.scene_group(label == "exterior", 1.) if correction
-                             else tonesync.scene_group(*is_exterior(bgr, db_path=None)))
+                    # One answer, from the merged image, for the label, the sky step and tone matching:
+                    # contrast and colour come later and cannot change it.
+                    answer = (label == "exterior", 1.) if correction else is_exterior(bgr, db_path=None)
+                    group, verdict = tonesync.scene_group(*answer), aeroswap.verdict_of(*answer)
                     self.report(i, "scene", "done", str(label).replace("_", " "))
                 except Exception:
                     # Unclassified: EchoLearn just skips this bracket.
                     self.report(i, "scene", "skipped", "couldn't classify")
+                self.verdict_ready.emit(i, verdict)
                 errors = []
                 note, _final = finish_output(enhanced, out_path, middle_path,
                                              self.replace_sky, self.web_export, errors=errors,
-                                             sky_path=self.sky_path, strength=self.strength, correction=correction,
+                                             sky_path=self.sky_path, strength=self.strength, exterior=verdict,
                                              progress=lambda step, status, note, i=i: self.report(
                                                  i, step, status, note))
                 if self.tone_sync:
@@ -908,10 +1001,10 @@ class PostWorker(QObject):
 
     def __init__(self, index, image, clahe_clip, saturation, out_path, source_path=None,
                  replace_sky=True, web_export=True, sky_path=sky_presets.DEFAULT,
-                 strength=aeroswap.LIGHTING_STRENGTH, correction=None):
+                 strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK):
         super().__init__()
         self.index = index
-        self.sky_path, self.strength, self.correction = sky_path, strength, correction
+        self.sky_path, self.strength, self.exterior = sky_path, strength, exterior
         self.image = image
         self.clahe_clip = clahe_clip
         self.saturation = saturation
@@ -930,13 +1023,13 @@ class PostWorker(QObject):
             errors = []
             note, out = finish_output(out, self.out_path, self.source_path or self.out_path,
                                       self.replace_sky, self.web_export, errors=errors, sky_path=self.sky_path,
-                                      strength=self.strength, correction=self.correction)
+                                      strength=self.strength, exterior=self.exterior)
             self.redone.emit(self.index, not errors, Path(self.out_path).name + note)
             # Build the preview from the array we already have instead of re-reading the JPEG.
             after = to_qimage(downscale(out))
             self.done.emit(self.index, after, time.perf_counter() - start, "")
         except Exception as e:
-            self.done.emit(self.index, None, 0.0, plain_error(e))
+            self.done.emit(self.index, None, 0.0, LOW_MEMORY if is_low_memory(e) else plain_error(e))
         finally:
             self.finished.emit()
 
@@ -963,12 +1056,13 @@ def straighten_note(note):
 
 
 def finish_output(enhanced, out_path, source_path, replace_sky, web_export, progress=None, errors=None,
-                  sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH, correction=None):
+                  sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK):
     """The steps after the processed JPEG is written: AeroSwap sky step, then DataShield web export.
 
     Returns (short note for the list row, final RGB image). A failing step is
     reported in the note and its exception added to the list `errors`, if given; the
     processed JPEG already on disk is kept either way.
+    `exterior` is SceneSense's verdict on the merged image (see aeroswap.sky_step).
     `progress`, if given, is told as each step starts and ends (see FuseWorker.step_changed).
     """
     report = progress or (lambda step, status, note="": None)
@@ -988,8 +1082,7 @@ def finish_output(enhanced, out_path, source_path, replace_sky, web_export, prog
     if replace_sky:
         report("sky", "running", "looking for real sky")
         try:
-            override = {"exterior": correction == "exterior"} if correction else {}
-            result = aeroswap.sky_step(enhanced, out_path, sky_path=sky_path, strength=strength, **override)
+            result = aeroswap.sky_step(enhanced, out_path, exterior, sky_path=sky_path, strength=strength)
             if result.applied:
                 final = result.image
                 notes.append("sky replaced")
@@ -1035,6 +1128,17 @@ def make_slider(value_range, value):
     return slider
 
 
+def ended(thread):
+    """Clean up after a QThread that said it finished, before its worker is let go of.
+
+    Only here, in the window's own thread and once it has really stopped: when the thread deleted
+    itself and its worker on its way out, Python could delete them too, which crashed the app now and then.
+    """
+    if thread is not None:
+        thread.wait()
+        thread.deleteLater()
+
+
 def same_folder(a, b):
     """True if two paths are the same folder, however they are written."""
     try:
@@ -1066,6 +1170,9 @@ class MainWindow(QMainWindow):
         self._recovery = None
         self._resuming = None
         self._cancelled_run = False
+        self._paused = False             # the last run waits for memory; Process says Resume
+        self._folder_just_opened = False
+        self._before_adjustment = None   # (index, row text, colour, pipeline record) before a slider re-run
         # Pipeline view (display only): what each bracket went through in this session.
         self._pipeline = {}           # bracket index -> record from new_pipeline_record()
         self._pipeline_focus = None   # bracket the Pipeline tab shows
@@ -1109,6 +1216,8 @@ class MainWindow(QMainWindow):
         self._results_half_size = {}     # bracket index -> half-size option its output was fused with
         self._corrections = {}
         self._scene_types = {}           # bracket index -> SceneSense label
+        self._verdicts = {}              # bracket index -> outdoors? True, False or None (unsure)
+        self._applied_sliders = {}       # bracket index -> slider values its file was last made with
         self._sky_thread = None
         self._sky_worker = None
         self._sky_cache = {}             # bracket index -> SkyPreview
@@ -1560,6 +1669,7 @@ class MainWindow(QMainWindow):
         self.input_label.setText(str(folder))
         self.output_dir = folder / "fused"
         self.output_label.setText(str(self.output_dir))
+        self._folder_just_opened = True
         self.list.clear()
         self.brackets = []
         self.clear_previews()
@@ -1573,7 +1683,7 @@ class MainWindow(QMainWindow):
         self.reset_quality()
         self._recovery = None
         self._resuming = None
-        self._cancelled_run = False
+        self._cancelled_run = self._paused = False
         self.status.setText("Scanning…")
         self.start_worker(ScanWorker(self.input_dir, self.frames_per_bracket.value()))
 
@@ -1705,6 +1815,9 @@ class MainWindow(QMainWindow):
             self.process_button.setEnabled(False)
             self.status.setText("Cancelling after the current bracket. You can resume later.")
             return
+        if self._paused:
+            self.resume_paused()
+            return
         if self._cancelled_run:
             self.scan()
             return
@@ -1718,7 +1831,9 @@ class MainWindow(QMainWindow):
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Unfinished run")
         dialog.setText(f"Last run stopped after {len(saved.done)} of {len(saved.rows)} brackets.")
-        dialog.setInformativeText("Resume uses the settings saved with the last run.")
+        dialog.setInformativeText("Resume continues with the settings saved with the last run.\n"
+                                  "Start over processes every bracket with the settings and output folder "
+                                  "in the window now.")
         resume = dialog.addButton("Resume", QMessageBox.AcceptRole)
         restart = dialog.addButton("Start over", QMessageBox.DestructiveRole)
         dialog.setDefaultButton(resume)
@@ -1731,23 +1846,51 @@ class MainWindow(QMainWindow):
 
     def offer_resume(self):
         # Neither scanner nor quality worker can still be updating the list.
-        if not self._recovery or self._thread is not None or self._checks_left or self._close_pending:
+        if self._thread is not None or self._checks_left or self._close_pending:
+            return
+        just_opened, self._folder_just_opened = self._folder_just_opened, False
+        if not self._recovery:
             return
         saved, self._recovery = self._recovery, None
+        # A folder just opened: show the last run's settings before asking, so both answers are about
+        # what is on screen. Later the window is left alone, as the user may have changed it since.
+        if just_opened:
+            self.show_saved_settings(saved)
         choice = self.ask_resume(saved)
         if not choice:
             self._cancelled_run = True
             return
-        options = saved.settings
         self.frames_per_bracket.blockSignals(True)
-        self.frames_per_bracket.setValue(options["frames_per_bracket"])
+        self.frames_per_bracket.setValue(saved.settings["frames_per_bracket"])
         self.frames_per_bracket.blockSignals(False)
         if choice == "restart":
             self.start_batch()
             return
+        self.resume_batch(saved)
+
+    def resume_batch(self, saved):
         if any(self.rejected(i) for i in saved.pending):
             self.status.setText("An unfinished bracket failed the quality check. Check the source photos.")
             return
+        self.show_saved_settings(saved)
+        self.toast.show_message("Resuming with the settings saved with the last run.", "success")
+        self.start_batch(saved)
+
+    def resume_paused(self):
+        """Continue a run that was paused for memory, without asking again."""
+        try:
+            saved = desktop_jobs.match(desktop_jobs.lookup(self.input_dir), self.brackets)
+        except Exception as e:
+            self.status.setText(plain_error(e))
+            return
+        if saved:
+            self.resume_batch(saved)
+        else:
+            self.scan()                     # the photos or the saved run have changed: start from what is there
+
+    def show_saved_settings(self, saved):
+        """Put the settings and output folder of a saved run in the window."""
+        options = saved.settings
         for switch, name in ((self.half_size, "half_size"), (self.align, "align"),
                              (self.straighten, "straighten"), (self.replace_skies, "replace_sky"),
                              (self.web_export, "web_export"), (self.tone_sync, "tone_sync")):
@@ -1760,10 +1903,9 @@ class MainWindow(QMainWindow):
         self.sync_sliders()
         self.output_dir = Path(next(iter(saved.rows.values()))["output_path"]).parent
         self.output_label.setText(str(self.output_dir))
-        self.toast.show_message("Resuming with the settings saved with the last run.", "success")
-        self.start_batch(saved)
 
     def start_batch(self, saved=None):
+        self._paused = False
         self._resuming = saved
         indices = saved.pending if saved else self.processable()
         if not indices and not saved:
@@ -1798,12 +1940,13 @@ class MainWindow(QMainWindow):
                 paths = json.loads(row["bracket_files"])
                 settings = json.loads(row["settings"])
                 self._results_half_size[i] = settings["actual_half"]
+                self._verdicts[i] = {"exterior": True, "interior": False}.get(settings["group"])
                 if settings["scene"]:
                     self.on_scene_ready(i, settings["scene"], settings.get("confidence") or 0.,
                                         settings.get("corrected", False))
                 out = Path(row["output_path"])
                 self.results[i] = (Path(paths[len(paths)//2]), out)
-                self._bracket_sliders[i] = self._batch_sliders
+                self._bracket_sliders[i] = self._applied_sliders[i] = self._batch_sliders
                 item = self.bracket_items[i]
                 item.setText(f"{item.text().split('  —')[0]}  — ✓ {row['warnings'] or ''}{out.name}")
                 item.setForeground(OK_COLOR)
@@ -1875,11 +2018,56 @@ class MainWindow(QMainWindow):
         while len(self._fused_cache) > FUSED_CACHE_SIZE:
             self._fused_cache.popitem(last=False)
 
+    @Slot(int)
+    def on_bracket_returned(self, i):
+        """Started but not processed (paused or cancelled while waiting for memory): still to do."""
+        if self._refusing_one:
+            return                      # on_fuse_finished puts its finished row back
+        item = self.bracket_items[i]
+        item.setText(item.text().split("  —")[0])
+        self._pipeline[i] = new_pipeline_record(None)
+        self.set_pipeline_row(i)
+
+    @Slot()
+    def on_run_paused(self):
+        self._paused = True
+
+    @Slot(int, object)
+    def on_verdict_ready(self, i, exterior):
+        self._verdicts[i] = exterior
+
+    def keep_adjusted_row(self, reason):
+        """A slider change could not be applied: the photo is as it was, so its row stays as it was too."""
+        i, text, colour, record = self._before_adjustment
+        item = self.bracket_items[i]
+        item.setText(text)
+        item.setForeground(colour)
+        if record is None:
+            self._pipeline.pop(i, None)
+        else:
+            self._pipeline[i] = record
+        self.set_pipeline_row(i)
+        self.refresh_pipeline_view()
+        self.on_adjustment_failed(i, reason)
+
+    def on_adjustment_failed(self, i, reason):
+        """Say so on the row, and put the sliders back to what the photo was made with."""
+        note = f"{NOT_APPLIED}: {reason}"
+        item = self.bracket_items[i]
+        item.setText(f"{item.text().split(f' · {NOT_APPLIED}')[0]} · {note}")
+        if i in self._applied_sliders and i not in self._post_queue:
+            self._bracket_sliders[i] = self._applied_sliders[i]
+        self.sync_sliders()
+        self.status.setText(f"Bracket {i + 1}: {note}. The photo is unchanged.")
+        self.toast.show_message(f"Bracket {i + 1}: {note}", "warning")
+
     @Slot(int, bool, str, object, object)
     def on_bracket_done(self, i, ok, message, before_path, after_path):
         item = self.bracket_items[i]
         if not ok:
             self._fail_reasons.append(message)
+            if self._refusing_one:
+                return                  # the photo from before is still there: see keep_adjusted_row
         base = item.text().split("  —")[0]
         item.setText(f"{base}  — ✓ {message}" if ok else f"{base}  — ✗ failed: {message}")
         item.setForeground(OK_COLOR if ok else FAIL_COLOR)
@@ -1893,6 +2081,7 @@ class MainWindow(QMainWindow):
         if ok:
             self.results[i] = (before_path, after_path)
             self._bracket_sliders.setdefault(i, self._batch_sliders)   # what it was just made with
+            self._applied_sliders[i] = self._bracket_sliders[i]
             if i == self.selected_index():
                 self.sync_sliders()
             # Re-fused after a slider move, but the user has gone on to another bracket: keep that one on screen.
@@ -1982,8 +2171,29 @@ class MainWindow(QMainWindow):
         menu.popup(self.list.viewport().mapToGlobal(rect.bottomLeft()))
 
     def correct_scene(self, index, label):
-        worker = SceneCorrectionWorker(index, label, self.results[index])
+        worker = SceneCorrectionWorker(index, label, self.results[index], self.replace_skies.isChecked(),
+                                       self.web_export.isChecked(), self.batch_gallery.path(),
+                                       self.lighting.value() / 100)
+        worker.step_changed.connect(self.on_correction_step)
+        worker.redone.connect(self.on_correction_redone)
         self.start_sky_task(worker, worker.ready, self.on_scene_corrected, "Updating the scene…")
+
+    @Slot(int, str, str, str)
+    def on_correction_step(self, index, step, status, note):
+        """Like on_step_changed, but the step already ran once: time it again from now."""
+        record = self._pipeline.get(index)
+        if record is not None:
+            entry = record["steps"][step]
+            if status == "running" or entry["status"] != "running":
+                entry["t0"] = entry["secs"] = None
+            self.on_step_changed(index, step, status, note)
+
+    @Slot(int, bool, str)
+    def on_correction_redone(self, index, ok, note):
+        item = self.bracket_items[index]
+        mark, colour = ("✓", OK_COLOR) if ok else ("⚠", WARNING_COLOR)
+        item.setText(f"{item.text().split('  —')[0]}  — {mark} {self.results[index][1].name}{note}")
+        item.setForeground(colour)
 
     @Slot(int, str, str)
     def on_scene_corrected(self, index, label, error):
@@ -1991,13 +2201,12 @@ class MainWindow(QMainWindow):
             self.status.setText(f"Scene correction failed: {error}")
             return
         self.on_scene_ready(index, label, corrected=True)
+        self._verdicts[index] = label == "exterior"
         self._sky_cache.pop(index, None)
         self._sky_composite_cache.pop(index, None)
         self._preview_cache.pop(index, None)
         if self._preview_worker is not None and self._preview_worker.index == index:
             self._preview_stale = True
-        item = self.bracket_items[index]
-        item.setText(item.text().split("  —")[0] + "  — ✓ " + self.results[index][1].name)
         if index == self.selected_index():
             self._sky_display_index = self._sky_display_mode = None
             self.show_preview(index)
@@ -2092,6 +2301,8 @@ class MainWindow(QMainWindow):
             reason = "no cached copy" if cached is None else "options changed since it was processed"
             self.status.setText(f"Processing bracket {index + 1} again ({reason})…")
             self._refusing_one = True
+            item = self.bracket_items[index]
+            self._before_adjustment = (index, item.text(), item.foreground(), self._pipeline.get(index))
             self.progress.setMaximum(1)
             self.progress.setValue(0)
             self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
@@ -2105,7 +2316,7 @@ class MainWindow(QMainWindow):
         worker = PostWorker(index, cached[1], clahe_clip, saturation, self.results[index][1],
                             source_path=self.results[index][0],
                             replace_sky=self.replace_skies.isChecked(),
-                            web_export=self.web_export.isChecked(), correction=self._corrections.get(index),
+                            web_export=self.web_export.isChecked(), exterior=self._verdicts.get(index, ASK),
                             sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100)
         thread = QThread(self)
         worker.moveToThread(thread)
@@ -2113,8 +2324,6 @@ class MainWindow(QMainWindow):
         worker.redone.connect(self.on_output_redone)
         worker.done.connect(self.on_post_done)
         worker.finished.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self.on_post_thread_finished)
         self._post_thread, self._post_worker = thread, worker
         self.process_button.setEnabled(False)
@@ -2131,8 +2340,12 @@ class MainWindow(QMainWindow):
             self._sky_display_index = None
             self._sky_display_mode = None
         if error:
-            self.status.setText(f"Contrast and saturation could not be applied to bracket {index + 1}: {error}")
+            self.on_adjustment_failed(index, error)
             return
+        self._applied_sliders[index] = tuple(round(v * SLIDER_SCALE) for v in
+                                             (self._post_worker.clahe_clip, self._post_worker.saturation))
+        item = self.bracket_items[index]
+        item.setText(item.text().split(f" · {NOT_APPLIED}")[0])
         if index in self._preview_cache:
             before, _old_after, sizes = self._preview_cache[index]
             self._preview_cache[index] = (before, after, sizes)  # same pixels size, so sizes still hold
@@ -2142,6 +2355,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def on_post_thread_finished(self):
+        ended(self._post_thread)
         self._post_thread = self._post_worker = None
         self.set_busy(self._busy)
         if self._close_pending:
@@ -2180,8 +2394,6 @@ class MainWindow(QMainWindow):
         thread.started.connect(worker.run)
         result_signal.connect(result_slot)
         worker.finished.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self.on_sky_thread_finished)
         self._sky_thread, self._sky_worker = thread, worker
         self.set_busy(self._busy)
@@ -2198,7 +2410,7 @@ class MainWindow(QMainWindow):
             self.show_sky_result(index)
             return
         worker = SkyPreviewWorker(index, self.sky_source(index), self.sky_gallery.path(),
-                                  self.lighting.value()/100, self._corrections.get(index))
+                                  self.lighting.value()/100, self._verdicts.get(index, ASK))
         self.start_sky_task(worker, worker.ready, self.on_sky_ready,
                             f"Checking for sky in bracket {index + 1}… original photo unchanged.")
 
@@ -2344,6 +2556,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def on_sky_thread_finished(self):
+        ended(self._sky_thread)
         self._sky_thread = self._sky_worker = None
         self.set_busy(self._busy)
         if self._close_pending:
@@ -2454,8 +2667,6 @@ class MainWindow(QMainWindow):
         thread.started.connect(worker.run)
         worker.ready.connect(self.on_preview_ready)
         worker.finished.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self.on_preview_thread_finished)
         self._preview_thread, self._preview_worker = thread, worker
         thread.start()
@@ -2706,6 +2917,8 @@ class MainWindow(QMainWindow):
         self._results_half_size = {}
         self._corrections = {}
         self._scene_types = {}
+        self._verdicts = {}
+        self._applied_sliders = {}
         self._sky_cache = {}
         self._sky_composite_cache = {}
         self._sky_display_index = None
@@ -2720,6 +2933,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def on_preview_thread_finished(self):
+        ended(self._preview_thread)
         self._preview_thread = self._preview_worker = None
         pending, self._preview_pending = self._preview_pending, None
         if pending != self._preview_wanted or pending not in self.results:
@@ -2731,13 +2945,25 @@ class MainWindow(QMainWindow):
 
     @Slot(int, int, bool)
     def on_fuse_finished(self, fused, failed, cancelled):
+        if self._refusing_one and not fused:
+            reasons = self._fail_reasons + [self._stop_reason, "cancelled" if cancelled else "the run stopped"]
+            self._run_started = None
+            self.keep_adjusted_row(next(reason for reason in reasons if reason))
+            return
         skipped = 0 if self._refusing_one else len(self.brackets) - len(self.processable())
         problems, reason = len(self._problems), self._stop_reason
         left = len(self._run_indices) - fused - failed if reason else 0
         if self._resuming and not self._refusing_one:
             fused += len(self._resuming.done)
             self._resuming = None
-        self._cancelled_run = cancelled and not self._refusing_one
+        if not self._refusing_one:
+            self._cancelled_run = cancelled
+        if self._paused and not self._refusing_one:
+            done = run_summary(fused - problems, problems, failed)
+            self.status.setText(f"{PAUSED_FOR_MEMORY}. {done}, {left} still to do.")
+            self._run_started = None
+            self.toast.show_message(PAUSED_FOR_MEMORY, "warning")
+            return
         if not fused and not cancelled:
             reason = reason or (self._fail_reasons[0] if self._fail_reasons else "No bracket could be used.")
             self.status.setText(f"Nothing was processed: {reason}")
@@ -2765,8 +2991,6 @@ class MainWindow(QMainWindow):
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.finished.connect(thread.quit)
-        thread.finished.connect(worker.deleteLater)
-        thread.finished.connect(thread.deleteLater)
         thread.finished.connect(self.on_thread_finished)
 
         if isinstance(worker, ScanWorker):
@@ -2785,6 +3009,9 @@ class MainWindow(QMainWindow):
             worker.run_checked.connect(self.on_run_checked)
             worker.problem_found.connect(self.on_problem_found)
             worker.stopped.connect(self.on_run_stopped)
+            worker.paused.connect(self.on_run_paused)
+            worker.returned.connect(self.on_bracket_returned)
+            worker.verdict_ready.connect(self.on_verdict_ready)
             worker.finished.connect(self.on_fuse_finished)
             # Pipeline view only: these slots read the reports and change no state the run uses.
             worker.bracket_started.connect(self.on_pipeline_started)
@@ -2809,6 +3036,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def on_thread_finished(self):
+        ended(self._thread)
         self._thread = self._worker = None
         self.offer_resume()
         self.run_post_queue()
@@ -2833,7 +3061,7 @@ class MainWindow(QMainWindow):
         self.saturation.setEnabled(not locked)
         self.edit_all_button.setEnabled(not locked)
         self.update_suggestion_button()
-        self.process_button.setText("Cancel" if processing else "Process")
+        self.process_button.setText("Cancel" if processing else "Resume" if self._paused else "Process")
         # Look only: Cancel is drawn red with a stop icon, Process blue with a play icon.
         self.process_button.setIcon(icon("stop", "#FFFFFF") if processing else QIcon())
         self.process_button.set_trailing(None if processing else "arrow")

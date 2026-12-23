@@ -65,6 +65,12 @@ _TECHNICAL = re.compile(r"\[(WinError|Errno)|OpenCV\(|error: \(|Traceback|torch|
                         r"argument|broadcast|shape|array|dtype|unpack|0x[0-9a-f]+|[A-Za-z]:\\|\w+Error\b", re.I)
 
 
+def is_low_memory(error):
+    text = f"{type(error).__name__} {error}".lower()
+    return isinstance(error, (MemoryError, NotEnoughMemory)) or any(
+        key in text for key, sentence in _TEXTS if sentence == _NO_MEMORY)
+
+
 def plain_error(error):
     """`error` (an exception, or text) as one plain sentence."""
     text = str(error).strip()

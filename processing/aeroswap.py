@@ -73,11 +73,23 @@ LOCAL_SKY_FRACTION = 0.03          # neighbourhood for the local sky colour, fra
 FRAME_EDGE = 7 / 512               # the model's output fades over about this much of each side
 FRAME_COLOUR_TOLERANCE = 40.0      # RGB distance from the pixel just inside at which the fill stops
 
-# Clouds that refine_alpha must not thin out.
-CLOUD_MIN_SIZE = 0.01              # narrower than this (fraction of the long edge) is a pole or wire
-CLOUD_MAX_SATURATION = 0.25        # median HSV saturation of the region
-CLOUD_MAX_TEXTURE = 6.0            # median Laplacian of the region
+# Clouds that refine_alpha must not thin out. Gradients are colour levels per pixel, measured after
+# scaling to EDGE_SCALE pixels on the long side so they mean the same at every photo size.
+EDGE_SCALE = 1800
+OBJECT_EDGE = 40.0                 # an outline sharper than this is a thing (wire, pole), not a cloud
+OBJECT_OUTLINE = 13.5              # nor is a small one with an edge this strong nearly all the way round: a
+OBJECT_SIZE = (0.006, 0.05)        # pale bird measured 15, small clouds 12 or less. Fractions of the long edge
+OBJECT_CALM = 3.0                  # upper-quartile gradient of the sky around it: 1 around that bird, while
+                                   # scraps of cloud among other clouds have 5 or more
+OBJECT_SOLID = 0.25                # share of its box it fills: less is a stray line, not a bird
+CLOUD_MAX_TEXTURE = 14.0           # median gradient inside a cloud; leaves and needles are far busier
 CLOUD_MIN_ENCLOSED = 0.97          # share of its outline that must be sky; a wall also meets the building
+# Old sky left beside a roofline, where the model's mask fades out too early.
+FRINGE_REACH = 0.03                # twice how far from the mask it may be filled, fraction of the long edge
+FRINGE_COLOUR = 55.0               # RGB distance from the nearby sky that still counts as sky
+FRINGE_EDGE = 9.0                  # filling stops at gradients above this
+FRINGE_SMOOTH = 4.0                # Where the model says "not sky", also stop where more than FRINGE_ROUGH of
+FRINGE_ROUGH = 0.45                # the neighbourhood is above this: a hazy hill (half of it is; sky under a tenth)
 
 # Replacement sky and lighting.
 SKY_TOP_RGB = (70, 130, 200)       # deep blue at the top of the frame
@@ -137,13 +149,17 @@ def sky_probability(rgb, model=None):
 # ---------------------------------------------------------------- 2. safety
 
 def scene_verdict(bgr):
-    """SceneSense's answer as True (exterior), False (confident interior) or None (unsure).
+    """SceneSense's answer about a photo, as verdict_of() puts it."""
+    from processing.scenesense import is_exterior
+
+    return verdict_of(*is_exterior(bgr, db_path=None))
+
+
+def verdict_of(exterior, confidence):
+    """is_exterior()'s answer as True (exterior), False (confident interior) or None (unsure).
 
     SceneSense reports unsure as (False, 0.2); a confidence >= 0.5 is a clear decision.
     """
-    from processing.scenesense import is_exterior
-
-    exterior, confidence = is_exterior(bgr, db_path=None)
     if exterior:
         return True
     return False if confidence >= 0.5 else None
@@ -216,47 +232,124 @@ def fill_frame_edge(rgb, prob):
     return out
 
 
-def cloud_area(rgb, prob, local_sky):
-    """Pixels of clouds: whiter than the sky beside them, smooth, wide, and enclosed by sky.
+def edge_strength(rgb):
+    """Gradient per pixel at EDGE_SCALE size, the strongest of the three colour channels."""
+    sigma = max(rgb.shape[:2]) / EDGE_SCALE
+    soft = cv2.GaussianBlur(rgb, (0, 0), sigma) if sigma > 1 else rgb
+    gx = np.abs(cv2.Sobel(soft, cv2.CV_16S, 1, 0)).max(axis=2).astype(np.float32)
+    gy = np.abs(cv2.Sobel(soft, cv2.CV_16S, 0, 1)).max(axis=2).astype(np.float32)
+    return cv2.magnitude(gx, gy) / 8 * max(sigma, 1.0)
 
-    Colour cannot tell a white wall from a white cloud, but a wall meets the
-    building somewhere, so a region counts only if sky surrounds it. A cloud that
-    touches a roof or tree is therefore left as it was. Only pixels the model
-    already calls sky (> 0.5) are considered.
-    """
-    img = rgb.astype(np.float32)
-    sky = prob > 0.5
-    whiter = (img >= local_sky - 8).all(axis=2) & (img.sum(axis=2) > local_sky.sum(axis=2) + 15)
-    # The same reach as refine_alpha's zone, so everything it can thin is considered.
-    thinned = cv2.dilate((prob < REFINE_BAND[1]).astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
-    candidate = (sky & thinned & whiter).astype(np.uint8)
-    found = np.zeros(prob.shape, bool)
-    size = max(3, int(CLOUD_MIN_SIZE * max(prob.shape)) | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
-    wide = cv2.morphologyEx(candidate, cv2.MORPH_OPEN, kernel)
-    if not wide.any():
-        return found
-    # Regrow the soft rim that opening removed, but not a whole pole attached to the cloud. The rim may
-    # match the local sky or be confident sky already; it must only not be darker (a bird, a branch).
-    not_darker = (img >= local_sky - 8).all(axis=2)
-    region = cv2.dilate(wide, kernel) & (sky & not_darker).astype(np.uint8)
-    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    texture = np.abs(cv2.Laplacian(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), cv2.CV_32F))
-    count, labels, stats, _ = cv2.connectedComponentsWithStats(region, connectivity=8)
+
+def _enclosed(area, sky):
+    """Yield (box, region, rim) for each connected piece of `area` whose surroundings are sky."""
+    count, labels, stats, _ = cv2.connectedComponentsWithStats((area & sky).astype(np.uint8), connectivity=8)
+    kernel = np.ones((3, 3), np.uint8)
     for i in range(1, count):
-        x, y, w, h, area = stats[i]
-        if area < size * size // 2:
+        x, y, w, h, _area = stats[i]
+        box = (slice(max(0, y - 2), y + h + 2), slice(max(0, x - 2), x + w + 2))
+        region = labels[box] == i
+        grown = cv2.dilate(region.astype(np.uint8), kernel).astype(bool)
+        outline = grown & ~region
+        if not outline.any() or sky[box][outline].mean() >= CLOUD_MIN_ENCLOSED:
+            yield box, region, grown & ~cv2.erode(region.astype(np.uint8), kernel).astype(bool)
+
+
+def _sky_to_the_frame(prob):
+    """Where the model says sky. Its output fades at the frame, so there the row just inside decides."""
+    m = max(1, round(FRAME_EDGE * max(prob.shape)))
+    sky = prob > 0.5
+    if min(prob.shape) > 4 * m:
+        sky |= np.pad(sky[m:-m, m:-m], m, mode="edge")
+    return sky
+
+
+def object_area(prob, alpha, edges):
+    """Small things in the sky, such as a bird: unlike the sky, with an edge nearly all the way round.
+
+    A faint one only counts in calm sky: among clouds it can't be told from a scrap of cloud.
+    """
+    found = np.zeros(prob.shape, np.uint8)
+    reach = max(3, 2 * round(2 * max(prob.shape) / EDGE_SCALE) + 1)
+    kernel = np.ones((reach, reach), np.uint8)
+    beside = cv2.dilate(edges, kernel)                      # strongest edge close to each pixel
+    unit = max(prob.shape) / EDGE_SCALE
+
+    def calm_around(box, region):
+        margin = round(20 * unit)
+        wide = tuple(slice(max(0, s.start - margin), s.stop + margin) for s in box)
+        inside = np.zeros(edges[wide].shape, np.uint8)
+        top, left = (s.start - w.start for s, w in zip(box, wide))
+        inside[top:top + region.shape[0], left:left + region.shape[1]] = region
+        away = cv2.distanceTransform(1 - inside, cv2.DIST_L2, 5)
+        ring = edges[wide][(away > 6 * unit) & (away < 18 * unit)]
+        return ring.size > 0 and np.percentile(ring, 75) < OBJECT_CALM
+
+    for box, region, rim in _enclosed(alpha < 0.5, _sky_to_the_frame(prob)):
+        small, large = (f * max(prob.shape) for f in OBJECT_SIZE)
+        if not small <= max(region.shape) - 4 <= large or region.mean() < OBJECT_SOLID:
             continue
-        box = (slice(max(0, y - 1), y + h + 1), slice(max(0, x - 1), x + w + 1))
-        inside = labels[box] == i
-        outline = cv2.dilate(inside.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & ~inside
-        if not outline.any() or sky[box][outline].mean() < CLOUD_MIN_ENCLOSED:
-            continue
-        core = inside & (wide[box] > 0)
-        if (core.any() and np.median(hsv[box][core][:, 1]) / 255 <= CLOUD_MAX_SATURATION
-                and np.median(texture[box][core]) <= CLOUD_MAX_TEXTURE):
-            found[box] |= inside
+        outline = np.percentile(beside[box][rim], 10)
+        if outline >= OBJECT_EDGE or (outline >= OBJECT_OUTLINE and calm_around(box, region)):
+            found[box] |= region
+    return cv2.dilate(found, kernel).astype(bool)           # with its soft outline
+
+
+def cloud_area(prob, thinned, edges):
+    """Which of the `thinned` pixels are cloud: smooth, soft-edged and enclosed by sky, in any colour.
+
+    `thinned` marks what refine_alpha made more transparent because its colour is unlike the
+    sky around it. That is right for a branch, which has a sharp outline, and for a
+    wall or roof, which meets the building somewhere. A cloud has neither. Only pixels
+    the model itself calls sky (> 0.5) are considered.
+    """
+    found = np.zeros(prob.shape, bool)
+    for box, region, rim in _enclosed(thinned, _sky_to_the_frame(prob)):
+        if np.percentile(edges[box][rim], 75) < OBJECT_EDGE and np.median(edges[box][region]) < CLOUD_MAX_TEXTURE:
+            found[box] |= region
     return found
+
+
+def fringe_area(prob, alpha, distance, edges):
+    """Old sky beside a roofline that the model's soft mask edge left half-visible.
+
+    Filled from sure sky (`alpha`: the mask after the colour check) outwards, a short way only and never across an edge: through
+    pixels of the nearby sky's colour (`distance`), or of any colour where the model itself
+    says sky (a sunset cloud that touches the building).
+    """
+    sure = alpha > CONFIDENT_SKY
+    reach = max(3, int(FRINGE_REACH * max(prob.shape)) | 1)
+    near = cv2.dilate((prob > 0.5).astype(np.uint8), np.ones((reach, reach), np.uint8)).astype(bool)
+    alike = (distance < FRINGE_COLOUR) & near
+    barrier = cv2.dilate((edges > FRINGE_EDGE).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    doubtful = alike & ~barrier & (prob <= 0.5)
+    window = (max(3, 2 * round(8 * max(prob.shape) / EDGE_SCALE) + 1),) * 2
+    textured = cv2.blur((doubtful & (edges > FRINGE_SMOOTH)).astype(np.float32), window)
+    barrier |= doubtful & (textured > FRINGE_ROUGH * cv2.blur(doubtful.astype(np.float32), window))
+    open_sky = sure | ((alike | (prob > 0.5)) & ~barrier)
+    _count, labels = cv2.connectedComponents(open_sky.astype(np.uint8), connectivity=4)
+    reached = np.zeros(labels.max() + 1, bool)
+    reached[np.unique(labels[sure])] = True
+    reached[0] = False
+    area = reached[labels]
+    # The barrier is wider than the edge itself: take back the pixels on the sky's side of it.
+    # Only those of the sky's own colour, so the step cannot land on a wall.
+    return area | (cv2.dilate(area.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & alike)
+
+
+def _wide_sky(rgb, confident, k):
+    """Mean colour of the sure sky within k/2 pixels, worked out on a small copy; far away where there is none."""
+    height, width = confident.shape
+    scale = min(1.0, 1024 / max(height, width))
+    size = (max(1, round(width * scale)), max(1, round(height * scale)))
+    sure = cv2.resize(confident, size, interpolation=cv2.INTER_AREA)
+    sure[sure < 1] = 0
+    img = cv2.resize(rgb, size, interpolation=cv2.INTER_AREA).astype(np.float32)
+    k = max(3, int(k * scale) | 1)
+    weight = cv2.blur(sure, (k, k))
+    sky = cv2.blur(img * sure[:, :, None], (k, k)) / np.maximum(weight, 1e-6)[:, :, None]
+    sky[weight <= 1e-3] = 1e4
+    return cv2.resize(sky, (width, height), interpolation=cv2.INTER_LINEAR)
 
 
 def refine_alpha(rgb, prob):
@@ -265,10 +358,11 @@ def refine_alpha(rgb, prob):
     The model sees a 512 px copy, so a thin branch or a roof edge becomes a blurry
     in-between value once scaled up. Here the local sky colour is estimated from
     confidently-sky pixels around each point; inside the uncertain band, a pixel's
-    alpha is capped by how similar its colour is to that sky. This never adds sky.
-    The one exception is a cloud (see cloud_area): its colour differs from blue sky
-    too, so it was thinned and showed through; it is made opaque instead. That needs
-    sky on all sides, so a white wall cannot become sky through this step.
+    alpha is capped by how similar its colour is to that sky.
+
+    Two exceptions make alpha 1 instead, so no old sky shows through: clouds, whose colour
+    also differs from the sky (see cloud_area), and the strip of old sky beside a
+    roofline (see fringe_area). Neither crosses an edge, so a wall cannot become sky.
 
     A guided filter was tried first and measured: it did not improve upscaled
     masks (it needs the mask to already hint at the detail; a 2 px branch leaves
@@ -280,18 +374,23 @@ def refine_alpha(rgb, prob):
     k = max(3, int(LOCAL_SKY_FRACTION * max(prob.shape)) | 1)
     weight = cv2.blur(confident, (k, k))
     local_sky = cv2.blur(img * confident[:, :, None], (k, k)) / np.maximum(weight, 1e-6)[:, :, None]
-    similarity = np.clip(1.0 - np.linalg.norm(img - local_sky, axis=2) / SKY_COLOUR_TOLERANCE, 0.0, 1.0)
+    distance = np.linalg.norm(img - local_sky, axis=2)
+    similarity = np.clip(1.0 - distance / SKY_COLOUR_TOLERANCE, 0.0, 1.0)
     lo, hi = REFINE_BAND
     band = ((prob > lo) & (prob < hi)).astype(np.uint8)
     zone = cv2.dilate(band, np.ones((5, 5), np.uint8)).astype(bool) & (weight > 1e-3)
     alpha = prob.copy()
     alpha[zone] = np.minimum(prob[zone], similarity[zone])
     if confident.any():
-        # Near a cloud the "nearby sky" is partly the cloud itself, and inside a big one there is none:
-        # compare with whichever is darker, the nearby sky or the whole sky.
-        overall = np.array(cv2.mean(rgb, mask=confident.astype(np.uint8))[:3], np.float32)
-        nearby = np.where((weight > 1e-3)[:, :, None], local_sky, overall)
-        alpha[cloud_area(rgb, prob, np.minimum(nearby, overall))] = 1.0
+        edges = edge_strength(rgb)
+        far = weight <= 1e-3                        # no sure sky close by: compare with a wider area
+        distance[far] = np.linalg.norm(img[far] - _wide_sky(rgb, confident, 3 * k)[far], axis=1)
+        objects = object_area(prob, alpha, edges)
+        thinned = (alpha < CONFIDENT_SKY) & ~objects
+        filled = (fringe_area(prob, alpha, distance, edges) & ~objects) | cloud_area(prob, thinned, edges)
+        # The fill stops at a cloud's own edges: judge the thin outlines it left behind as well.
+        filled |= cloud_area(prob, thinned & ~filled, edges)
+        alpha[filled] = 1.0
     return alpha
 
 
@@ -502,7 +601,8 @@ def sky_step(rgb, out_path, exterior=_ASK_SCENESENSE, prob=None, model=None, qua
     sky version, so nothing is lost and a bad replacement is easy to undo.
     Skipped: out_path is left as written, and a stale _nosky file from an earlier run
     of the same bracket is deleted so it cannot be mistaken for this run's original.
-    `exterior` defaults to asking SceneSense; tests may pass a verdict and `prob`.
+    `exterior` is SceneSense's verdict on the merged image, before contrast and colour, so that a
+    slider cannot change the decision. Without it, SceneSense is asked about `rgb`.
     Returns the SkyResult.
     """
     out_path = Path(out_path)

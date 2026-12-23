@@ -1,6 +1,5 @@
 """Preset selection, bounded lighting, backups and user scene overrides."""
 
-import hashlib
 import os
 import tempfile
 import time
@@ -33,17 +32,17 @@ def mask():
 
 
 class LightingTests(unittest.TestCase):
-    def test_zero_strength_byte_identical_to_pre_library_jpegs(self):
+    def test_zero_strength_only_swaps_the_sky(self):
         rng = np.random.default_rng(17)
         image = rng.integers(80, 220, (200, 300, 3), np.uint8)
         custom = rng.integers(0, 255, (123, 100, 3), np.uint8)
-        for photo, digest in [
-            (None, "96aeccc043fda7b07919d10b4287613732e00dbb764c197160d8ac99597dc54e"),
-            (custom, "59de67d71332cd492b875873c627e2f95cdfc4612914d2c4f4fe912ec1ee1ff6"),
-        ]:
+        from processing.sky_replace import fill_frame
+        for photo in (None, custom):
             result = sky.replace_sky(image, True, photo, mask(), strength=0)
-            jpeg = cv2.imencode(".jpg", result.image[:, :, ::-1])[1]
-            self.assertEqual(hashlib.sha256(jpeg).hexdigest(), digest)
+            new_sky = (sky.blue_sky(200, 300, sky.horizon_row(result.alpha)) if photo is None
+                       else fill_frame(photo, 300, 200))
+            np.testing.assert_array_equal(result.image, sky.composite(image, new_sky, result.alpha))
+            np.testing.assert_array_equal(result.image[result.alpha == 0], image[result.alpha == 0])
 
     def test_strength_caps_feather_and_evening_warmth(self):
         image = np.full((200, 300, 3), 160, np.uint8)
