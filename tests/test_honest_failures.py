@@ -115,6 +115,13 @@ class RunTests(TempFolder):
         self.assertEqual([r["status"] for r in rows], ["complete", "pending", "pending"])
         return rows
 
+    def test_row_says_why_an_outdoor_sky_was_kept(self):
+        self.sky.return_value = SimpleNamespace(
+            applied=False, reason="mask is unsure around trees (51% of the sky area)")
+        self.scan(1)
+        self.assertEqual(self.process(), ["done"])
+        self.assertIn(" · sky kept: mask unsure around trees (51%)", self.window.bracket_items[0].text())
+
     def reopen(self, choice):
         self.window.close()
         self.window = MainWindow()

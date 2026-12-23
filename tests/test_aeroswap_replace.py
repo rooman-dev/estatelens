@@ -130,6 +130,81 @@ class BuildingBlockTests(unittest.TestCase):
         prob = rng.random((120, 160)).astype(np.float32)
         self.assertTrue(np.all(A.refine_alpha(img, prob) <= prob))
 
+    @staticmethod
+    def _cloudy(cloud_prob=0.8):
+        """Blue sky over a brown house, with a soft white cloud the model is only fairly sure of."""
+        img = scene(400, 600, 250)
+        img[:250] = (70, 130, 200)
+        shape = np.zeros((400, 600), np.float32)
+        cv2.ellipse(shape, (300, 120), (90, 45), 0, 0, 360, 1, -1)
+        soft = cv2.GaussianBlur(shape, (0, 0), 3)[:, :, None]
+        img = np.rint(img * (1 - soft) + 245 * soft).astype(np.uint8)
+        prob = sky_prob(400, 600, 250)
+        prob = prob * (1 - cv2.GaussianBlur(shape, (0, 0), 3) * (1 - cloud_prob))
+        return img, prob.astype(np.float32), shape > 0
+
+    def test_cloud_inside_the_sky_is_replaced(self):
+        for cloud_prob in (0.6, 0.8, 0.95):
+            img, prob, cloud = self._cloudy(cloud_prob)
+            result = A.replace_sky(img, True, prob=prob, strength=0)
+            self.assertTrue(result.applied, result.reason)
+            with_rim = cv2.dilate(cloud.astype(np.uint8), np.ones((17, 17), np.uint8)) > 0
+            self.assertGreater(float(result.alpha[with_rim].min()), 0.94)   # no outline of old cloud either
+            new_sky = A.blue_sky(400, 600, A.horizon_row(result.alpha))
+            self.assertLess(float(np.abs(result.image[cloud].astype(int) - new_sky[cloud]).mean()), 4)
+
+    def _white_tower(self, wall_prob):
+        """The cloudy sky plus a white tower, as white as the cloud, rising from the house into the sky."""
+        img, prob, cloud = self._cloudy()
+        wall = np.zeros(prob.shape, bool)
+        wall[60:, 420:520] = True
+        img[wall] = 245
+        prob[wall & (prob > 0)] = wall_prob
+        return img, prob, wall, cloud
+
+    def test_white_wall_touching_the_sky_is_not_replaced(self):
+        img, prob, wall, cloud = self._white_tower(0)
+        prob = self._as_if_from_small_mask(prob)                    # soft edges, like the real model's mask
+        self.assertGreater(float(prob[wall].max()), 0.3)            # which spill onto the wall
+        result = A.replace_sky(img, True, prob=prob, strength=0)
+        self.assertTrue(result.applied, result.reason)
+        self.assertLess(float(result.alpha[wall].max()), 0.05)
+        self.assertLessEqual(int(np.abs(result.image[wall].astype(int) - 245).max()), 8)
+        self.assertGreater(float(result.alpha[cloud].mean()), 0.98)  # the cloud beside it still goes
+
+    def test_wall_mistaken_for_sky_is_not_treated_as_a_cloud(self):
+        for wall_prob in (0.6, 0.9):
+            img, prob, wall, _ = self._white_tower(wall_prob)
+            alpha = A.refine_alpha(img, prob)
+            self.assertTrue(np.all(alpha[wall] <= prob[wall]))      # never more sky than the model said
+
+    def test_dark_bird_and_white_pole_are_not_clouds(self):
+        img, prob, _ = self._cloudy()
+        img[100:115, 60:85], prob[100:115, 60:85] = (40, 40, 40), 0.8
+        img[40:200, 500:503], prob[40:200, 500:503] = 245, 0.8
+        alpha = A.refine_alpha(img, prob)
+        self.assertLess(float(alpha[100:115, 60:85].max()), 0.05)
+        self.assertLess(float(alpha[40:200, 500:503].max()), 0.05)
+
+    def test_frame_edge_fade_is_filled_only_where_it_is_sky(self):
+        img, prob = scene(512, 512, 200), sky_prob(512, 512, 200)
+        img[:200, 505:] = (90, 60, 40)             # something brown at the right edge
+        fade = np.array([.5, .85, .93, .96, .98], np.float32)
+        prob[:5] *= fade[:, None]
+        prob[:, :5] *= fade
+        prob[:, -5:] *= fade[::-1]
+        filled = A.fill_frame_edge(img, prob)
+        self.assertGreater(float(filled[:200, :505].min()), 0.97)
+        np.testing.assert_array_equal(filled[10:200, 505:], prob[10:200, 505:])
+        np.testing.assert_array_equal(filled[200:], prob[200:])
+
+    def test_unsure_reason_mentions_trees_only_when_there_is_fine_detail(self):
+        img, prob = scene(), sky_prob()
+        prob[:80, :150] = 0.55
+        self.assertNotIn("trees", A.check_safe(prob, True, img))
+        img[:80, :150] = np.random.default_rng(0).integers(0, 256, (80, 150, 1), dtype=np.uint8)
+        self.assertIn("unsure around trees (", A.check_safe(prob, True, img))
+
     def test_lighting_strength_zero_changes_nothing(self):
         img = scene()
         alpha = sky_prob()
@@ -256,7 +331,9 @@ class PipelineStepTests(unittest.TestCase):
         self.assertEqual(A.short_reason("SceneSense is confident this is an interior"), "interior")
         self.assertEqual(A.short_reason("too little sky (0.0%)"), "no sky")
         self.assertEqual(A.short_reason("sky does not reach the top edge (13%)"), "sky not at top")
-        self.assertEqual(A.short_reason("mask is unsure (49% of the sky area)"), "unsure mask")
+        self.assertEqual(A.short_reason("mask is unsure (49% of the sky area)"), "mask unsure (49%)")
+        self.assertEqual(A.short_reason("mask is unsure around trees (51% of the sky area)"),
+                         "mask unsure around trees (51%)")
         self.assertEqual(A.short_reason("SceneSense is not sure this is outdoors"), "scene unsure")
 
 

@@ -55,6 +55,13 @@ class BracketRowTests(unittest.TestCase):
         row = parse("Bracket 1  (?)  — ⚠ some_long_file.jpg · web copy failed: disk full", 0)
         self.assertTrue(row["detail"].startswith("⚠ web copy failed"))
 
+    def test_reason_for_keeping_an_outdoor_sky_gets_its_own_line(self):
+        note = "sky kept: mask unsure around trees (51%)"
+        row = parse(f"Bracket 4  (1/50 ISO97)  — ✓ long_fused.jpg · level · {note} · web ✓", 3)
+        self.assertEqual((row["note"], row["detail"]), (note, "long_fused.jpg · level · web ✓"))
+        interior = parse("Bracket 1  (1/50 ISO97)  — ✓ long_fused.jpg · sky kept: interior", 0)
+        self.assertEqual((interior["note"], interior["detail"]), ("", "long_fused.jpg · sky kept: interior"))
+
     def test_other_rows(self):
         self.assertEqual(parse("      IMG_0001.CR3", 0), {"kind": "file", "text": "IMG_0001.CR3"})
         self.assertEqual(parse("⚠ no RAW or TIFF files found", None)["kind"], "warning")

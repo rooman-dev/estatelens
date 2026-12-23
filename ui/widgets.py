@@ -682,7 +682,7 @@ class BracketDelegate(QStyledItemDelegate):
         if row.get("kind") != "header" or row.get("state") not in ("done", "problem"):
             return QRectF()
         inner = rect.adjusted(self.PAD + 4, 9, -self.PAD, -8)
-        line_top = inner.top() + 39 + (12 if row["steps"] else 0)
+        line_top = inner.top() + 39 + (12 if row["steps"] else 0) + (18 if row["note"] else 0)
         return QRectF(inner.right() - self.COMPARE_W, line_top - 5, self.COMPARE_W, self.COMPARE_H)
 
     def compare_rect_for(self, option_rect, index):
@@ -740,8 +740,15 @@ class BracketDelegate(QStyledItemDelegate):
             parts = detail.split(" · ")
             issues = [part for part in parts if "failed" in part or "couldn't" in part or "didn't finish" in part]
             detail = "⚠ " + " · ".join(issues + [part for part in parts if part not in issues]).lstrip("⚠ ")
+        # An outdoor photo that kept its old sky: the reason gets its own line, because after the
+        # long file name, or beside the Compare button, it would be cut off.
+        parts = detail.split(" · ")
+        kept = [part for part in parts if part.startswith("sky kept: mask unsure")]
+        if kept:
+            detail = " · ".join(part for part in parts if part not in kept)
         steps, current = index.data(STEPS_ROLE) or ((), "")
         return {"kind": "header", "title": title.strip(), "sub": detail_line, "state": state, "detail": detail,
+                "note": " · ".join(kept),
                 "steps": steps, "current": current if state == "working" else "",
                 "quality": quality, "scene": index.data(SCENE_ROLE)}
 
@@ -755,6 +762,8 @@ class BracketDelegate(QStyledItemDelegate):
         height = 54 + (29 if row["scene"] else 0)
         if row["steps"]:
             height += 12                       # the step strip
+        if row["note"]:
+            height += 18
         if row["detail"] or row["current"]:
             height += 18
         if row["state"] in ("done", "problem"):
@@ -904,6 +913,11 @@ class BracketDelegate(QStyledItemDelegate):
                                   if status != "pending" else T.HOVER))
                 p.drawRoundedRect(QRectF(inner.left() + n * (seg_w + gap), inner.top() + 42, seg_w, 4), 2, 2)
             line_top += 12
+        if row["note"]:
+            p.setPen(QColor(T.WARNING))
+            p.drawText(QRectF(inner.left(), line_top, inner.width(), 16), Qt.AlignVCenter | Qt.AlignLeft,
+                       fm.elidedText(row["note"], Qt.ElideRight, int(inner.width())))
+            line_top += 18
         text = row["current"] or row["detail"]
         button = self._compare_rect(rect, row)
         text_w = inner.width() - (button.width() + 10 if not button.isNull() else 0)

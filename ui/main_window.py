@@ -995,7 +995,7 @@ def finish_output(enhanced, out_path, source_path, replace_sky, web_export, prog
                 notes.append("sky replaced")
                 report("sky", "done", "sky replaced, original kept as *_nosky.jpg")
             else:
-                notes.append(f"sky kept ({aeroswap.short_reason(result.reason)})")
+                notes.append(f"sky kept: {aeroswap.short_reason(result.reason)}")
                 report("sky", "done", f"kept: {aeroswap.short_reason(result.reason)}")
         except Exception as e:
             reason = plain_error(e)

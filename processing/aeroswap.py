@@ -11,8 +11,10 @@ problem, a sky on somebody's ceiling is not.
 Steps, one function each so every step can be tested and tuned on its own:
   1. sky_probability  the model's per-pixel sky probability, scaled to full size
   2. check_safe       skip instead of guessing: not an exterior, little sky, unsure mask, night
-  3. refine_alpha     near uncertain edges, drop pixels whose colour is far from the
-                      nearby sky (branches, roof edges); never adds sky
+  3. fill_frame_edge  undo the model's fade along the outer edge of the photo
+     refine_alpha     near uncertain edges, drop pixels whose colour is far from the
+                      nearby sky (branches, roof edges), but make clouds the model
+                      already called sky fully opaque
   4. blue_sky         clear-sky gradient, deep blue at the top, pale at the skyline
   5. match_lighting   small colour shift of the house toward the new sky
   6. composite        photo * (1 - alpha) + sky * alpha
@@ -51,6 +53,9 @@ TOP_BAND_FRACTION = 0.05       # height of the strip along the top edge that is 
 MIN_TOP_SKY = 0.30             # sky must cover at least this much of that strip
 UNSURE_RANGE = (0.2, 0.8)      # probabilities in here count as "the model is unsure"
 MAX_UNSURE_RATIO = 0.25        # unsure pixels, relative to the sky area
+# Fine detail in the unsure area (median Laplacian on a 1024 px copy) that means foliage. On our
+# 17 shoot photos: 24 and 42 where the sky is seen through trees, 5 or less everywhere else.
+FOLIAGE_TEXTURE = 12.0
 # There used to be a rule that sky must be brighter than the scene, to catch ceilings. SceneSense now
 # does that, and the rule rejected real deep-blue skies: on the ADE20K training photos removing it
 # replaced 17 more real skies of 373, for 1 more false one of 870.
@@ -65,6 +70,14 @@ CONFIDENT_SKY = 0.95               # pixels above this define the local sky colo
 REFINE_BAND = (0.02, 0.98)         # only pixels the model is unsure about are refined
 SKY_COLOUR_TOLERANCE = 60.0        # RGB distance from the local sky colour at which alpha reaches 0
 LOCAL_SKY_FRACTION = 0.03          # neighbourhood for the local sky colour, fraction of the long edge
+FRAME_EDGE = 7 / 512               # the model's output fades over about this much of each side
+FRAME_COLOUR_TOLERANCE = 40.0      # RGB distance from the pixel just inside at which the fill stops
+
+# Clouds that refine_alpha must not thin out.
+CLOUD_MIN_SIZE = 0.01              # narrower than this (fraction of the long edge) is a pole or wire
+CLOUD_MAX_SATURATION = 0.25        # median HSV saturation of the region
+CLOUD_MAX_TEXTURE = 6.0            # median Laplacian of the region
+CLOUD_MIN_ENCLOSED = 0.97          # share of its outline that must be sky; a wall also meets the building
 
 # Replacement sky and lighting.
 SKY_TOP_RGB = (70, 130, 200)       # deep blue at the top of the frame
@@ -136,6 +149,15 @@ def scene_verdict(bgr):
     return False if confidence >= 0.5 else None
 
 
+def _is_foliage(rgb, area):
+    """True if `area` is full of fine detail, as sky seen through branches is."""
+    scale = min(1.0, 1024 / max(area.shape))
+    size = (max(1, round(area.shape[1] * scale)), max(1, round(area.shape[0] * scale)))
+    grey = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), size, interpolation=cv2.INTER_AREA)
+    small = cv2.resize(area.astype(np.uint8), size, interpolation=cv2.INTER_NEAREST).astype(bool)
+    return bool(small.any()) and float(np.median(np.abs(cv2.Laplacian(grey, cv2.CV_32F))[small])) > FOLIAGE_TEXTURE
+
+
 def check_safe(prob, exterior, rgb=None):
     """Return a reason to skip, or None if real sky is present and can be replaced.
 
@@ -159,7 +181,8 @@ def check_safe(prob, exterior, rgb=None):
     lo, hi = UNSURE_RANGE
     unsure = float(((prob > lo) & (prob < hi)).sum()) / max(int(sky.sum()), 1)
     if unsure > MAX_UNSURE_RATIO:
-        return f"mask is unsure ({unsure:.0%} of the sky area)"
+        where = " around trees" if rgb is not None and _is_foliage(rgb, (prob > lo) & (prob < hi)) else ""
+        return f"mask is unsure{where} ({unsure:.0%} of the sky area)"
     if rgb is not None:
         lightness = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[:, :, 0]
         sky_l = float(np.median(lightness[sky]))
@@ -170,15 +193,82 @@ def check_safe(prob, exterior, rgb=None):
 
 # ---------------------------------------------------------------- 3. edges
 
+def fill_frame_edge(rgb, prob):
+    """Undo the model's fade along the photo's outer edge, which left a line of old sky there.
+
+    Each strip takes the probability found just inside it, but only where that is
+    confident sky and the pixel has the same colour, so a wall or branch at the
+    edge of the frame is not filled. Never lowers a probability.
+    """
+    out = prob.astype(np.float32).copy()
+    height, width = out.shape
+    # Views, not copies: writing to a view (transposed or flipped) writes to `out`.
+    for alpha, img, size in ((out, rgb, height), (out[::-1], rgb[::-1], height),
+                             (out.T, rgb.transpose(1, 0, 2), width),
+                             (out.T[::-1], rgb.transpose(1, 0, 2)[::-1], width)):
+        depth = max(1, round(size * FRAME_EDGE))
+        if depth >= size:
+            continue
+        inner = alpha[depth]
+        distance = np.linalg.norm(img[:depth].astype(np.float32) - img[depth].astype(np.float32), axis=2)
+        fill = (inner > CONFIDENT_SKY) & (distance < FRAME_COLOUR_TOLERANCE)
+        alpha[:depth] = np.where(fill, np.maximum(alpha[:depth], inner), alpha[:depth])
+    return out
+
+
+def cloud_area(rgb, prob, local_sky):
+    """Pixels of clouds: whiter than the sky beside them, smooth, wide, and enclosed by sky.
+
+    Colour cannot tell a white wall from a white cloud, but a wall meets the
+    building somewhere, so a region counts only if sky surrounds it. A cloud that
+    touches a roof or tree is therefore left as it was. Only pixels the model
+    already calls sky (> 0.5) are considered.
+    """
+    img = rgb.astype(np.float32)
+    sky = prob > 0.5
+    whiter = (img >= local_sky - 8).all(axis=2) & (img.sum(axis=2) > local_sky.sum(axis=2) + 15)
+    # The same reach as refine_alpha's zone, so everything it can thin is considered.
+    thinned = cv2.dilate((prob < REFINE_BAND[1]).astype(np.uint8), np.ones((5, 5), np.uint8)).astype(bool)
+    candidate = (sky & thinned & whiter).astype(np.uint8)
+    found = np.zeros(prob.shape, bool)
+    size = max(3, int(CLOUD_MIN_SIZE * max(prob.shape)) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (size, size))
+    wide = cv2.morphologyEx(candidate, cv2.MORPH_OPEN, kernel)
+    if not wide.any():
+        return found
+    # Regrow the soft rim that opening removed, but not a whole pole attached to the cloud. The rim may
+    # match the local sky or be confident sky already; it must only not be darker (a bird, a branch).
+    not_darker = (img >= local_sky - 8).all(axis=2)
+    region = cv2.dilate(wide, kernel) & (sky & not_darker).astype(np.uint8)
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    texture = np.abs(cv2.Laplacian(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), cv2.CV_32F))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(region, connectivity=8)
+    for i in range(1, count):
+        x, y, w, h, area = stats[i]
+        if area < size * size // 2:
+            continue
+        box = (slice(max(0, y - 1), y + h + 1), slice(max(0, x - 1), x + w + 1))
+        inside = labels[box] == i
+        outline = cv2.dilate(inside.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool) & ~inside
+        if not outline.any() or sky[box][outline].mean() < CLOUD_MIN_ENCLOSED:
+            continue
+        core = inside & (wide[box] > 0)
+        if (core.any() and np.median(hsv[box][core][:, 1]) / 255 <= CLOUD_MAX_SATURATION
+                and np.median(texture[box][core]) <= CLOUD_MAX_TEXTURE):
+            found[box] |= inside
+    return found
+
+
 def refine_alpha(rgb, prob):
     """Lower alpha where a pixel near an uncertain edge doesn't look like the nearby sky.
 
     The model sees a 512 px copy, so a thin branch or a roof edge becomes a blurry
     in-between value once scaled up. Here the local sky colour is estimated from
     confidently-sky pixels around each point; inside the uncertain band, a pixel's
-    alpha is capped by how similar its colour is to that sky. Remove-only: alpha
-    never rises above the model's probability, so a white wall next to a white
-    overcast sky cannot become sky through this step.
+    alpha is capped by how similar its colour is to that sky. This never adds sky.
+    The one exception is a cloud (see cloud_area): its colour differs from blue sky
+    too, so it was thinned and showed through; it is made opaque instead. That needs
+    sky on all sides, so a white wall cannot become sky through this step.
 
     A guided filter was tried first and measured: it did not improve upscaled
     masks (it needs the mask to already hint at the detail; a 2 px branch leaves
@@ -196,6 +286,12 @@ def refine_alpha(rgb, prob):
     zone = cv2.dilate(band, np.ones((5, 5), np.uint8)).astype(bool) & (weight > 1e-3)
     alpha = prob.copy()
     alpha[zone] = np.minimum(prob[zone], similarity[zone])
+    if confident.any():
+        # Near a cloud the "nearby sky" is partly the cloud itself, and inside a big one there is none:
+        # compare with whichever is darker, the nearby sky or the whole sky.
+        overall = np.array(cv2.mean(rgb, mask=confident.astype(np.uint8))[:3], np.float32)
+        nearby = np.where((weight > 1e-3)[:, :, None], local_sky, overall)
+        alpha[cloud_area(rgb, prob, np.minimum(nearby, overall))] = 1.0
     return alpha
 
 
@@ -308,7 +404,8 @@ def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIG
     if reason:
         return SkyResult(None, False, reason, fraction)
 
-    alpha = refine_alpha(rgb, prob)
+    # After check_safe, which judges the model's own mask: these steps never change which photos qualify.
+    alpha = refine_alpha(rgb, fill_frame_edge(rgb, prob))
     height, width = rgb.shape[:2]
     path = Path(sky_path) if sky_path else None
     kind = sky_presets.kind(path)
@@ -377,7 +474,6 @@ SHORT_REASONS = (                 # list labels for why a sky was not replaced
     ("too little sky", "no sky"),
     ("almost all sky", "mostly sky"),
     ("top edge", "sky not at top"),
-    ("unsure", "unsure mask"),
     ("not sure", "scene unsure"),
     ("too dark", "night or dusk"),
 )
@@ -385,6 +481,8 @@ SHORT_REASONS = (                 # list labels for why a sky was not replaced
 
 def short_reason(reason):
     """A few words for a skip reason, for a list row; the full reason stays in SkyResult."""
+    if (reason or "").startswith("mask is unsure"):      # "mask unsure around trees (51%)"
+        return reason.replace("mask is unsure", "mask unsure").replace(" of the sky area", "")
     for key, label in SHORT_REASONS:
         if key in (reason or ""):
             return label
