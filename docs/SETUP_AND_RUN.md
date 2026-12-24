@@ -68,15 +68,12 @@ photos in the middle, and the **Processing** switches and **Adjustments** slider
 
 The look (colours, fonts) is in `ui/style.py`; the buttons, tabs, switches, list rows,
 picture card and icons are drawn in `ui/widgets.py`; the animation timings are in
-`ui/motion.py`. The colours are warm near-black with one gold accent (dark text on it); the
-shapes, type and motion follow governex.vercel.app: pill-shaped buttons, rounded cards and
-small condensed uppercase labels. The large surfaces stay dark and close to neutral so the
-photos' own colours are judged fairly.
+`ui/motion.py`. The ground is black with light text and thin lines, corners are 2 px, and the
+one accent colour only marks the steps that use AI.
 
-Fonts: Plus Jakarta Sans (text and headings) and Archivo Narrow (small uppercase labels),
-both from Google Fonts under the SIL Open Font License. They ship in `ui/assets/fonts/` with
-their licence files and are loaded when the app starts, so nothing needs installing. If the
-files are missing, the app falls back to Windows' Segoe UI Variable and Bahnschrift.
+Font: Archivo, from Google Fonts under the SIL Open Font License. It ships in
+`ui/assets/fonts/` with its licence and is loaded when the app starts, so nothing needs
+installing. If the file is missing, the app falls back to Windows' Segoe UI.
 
 Small movements show what reacts to the mouse: buttons lift 2 px on hover (the arrow on
 Process slides a little), folder cards rise 3 px, list rows fade in on hover, the

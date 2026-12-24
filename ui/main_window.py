@@ -3168,8 +3168,8 @@ class MainWindow(QMainWindow):
         self.edit_all_button.setEnabled(not locked)
         self.update_suggestion_button()
         self.process_button.setText("Cancel" if processing else "Resume" if self._paused else "Process")
-        # Look only: Cancel is drawn red with a stop icon, Process blue with a play icon.
-        self.process_button.setIcon(icon("stop", "#FFFFFF") if processing else QIcon())
+        # Look only: Cancel is an outline with a stop icon, Process is white.
+        self.process_button.setIcon(icon("stop", T.TEXT) if processing else QIcon())
         self.process_button.set_trailing(None if processing else "arrow")
         self.process_button.setProperty("danger", processing)
         self.process_button.style().unpolish(self.process_button)

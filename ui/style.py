@@ -5,12 +5,8 @@ Contains ONLY colours, fonts and a Qt stylesheet (QSS). Zero processing logic
 lives here. Nothing in this file touches ChromaRaw, LumaMerge, TrueVertical,
 AeroSwap, SceneSense, ToneSync, EchoLearn, IronCore, or DataShield.
 
-Look: warm black and gold for the colours; shapes, type and motion after
-governex.vercel.app (the user's reference): pill-shaped buttons, rounded cards,
-condensed uppercase labels, one soft ease-out. The chrome stays dark and close to
-neutral so the photos carry the colour, with one gold accent. Colour is kept for
-meaning: gold for the main action and selection, green done, peach warning, red
-failed. Text colours meet WCAG AA contrast (4.5:1); tests/test_ui_widgets.py checks.
+Look: black ground, light text, thin lines, 2 px corners. The only accent colour marks
+the steps that use AI. Text colours meet WCAG AA contrast (4.5:1); tests/test_ui_widgets.py checks.
 
 Usage (already wired into main_window.py):
     from ui.style import apply_theme
@@ -28,53 +24,39 @@ FONT_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
 class T:
     """Design tokens. Use these names, never raw hex, in widget code."""
 
-    # Surfaces, darkest to lightest. Graphite with the faintest warm tint (R-B at most 7).
-    CANVAS = "#0A0908"         # image wells: darkest, so the photo carries the contrast
-    APP = "#0F0D0B"            # header and status bar
-    PANEL = "#151311"          # sidebar, viewer, inspector
-    RAISED = "#1E1B18"         # buttons, inputs, cards
-    HOVER = "#27231F"
-    PRESSED = "#312C27"
-    BORDER = "#2B2723"
-    BORDER_STRONG = "#3D3731"
+    # One black ground; areas are separated by lines, not by shades.
+    CANVAS = APP = PANEL = "#000000"
+    RAISED = "#000000"         # buttons and inputs: black with a line around them
+    HOVER = "#1C1C1C"
+    PRESSED = "#2A2A2A"
+    BORDER = BORDER_STRONG = "#333333"
 
-    # Warm off-white text.
-    TEXT = "#F5F1EA"
-    TEXT_2 = "#B5AEA4"
-    TEXT_3 = "#948D84"         # hints and placeholders
-    TEXT_OFF = "#5E5850"       # disabled controls only (exempt from contrast rules)
+    TEXT = "#F2F2F2"
+    TEXT_2 = TEXT_3 = "#A8A8A8"
+    TEXT_OFF = "#6A6A6A"       # disabled controls only (exempt from contrast rules)
 
-    # One accent: gold, with dark ink on it.
-    ACCENT = "#C9A45A"
-    ACCENT_HOVER = "#D8B56C"
-    ACCENT_PRESSED = "#B38F48"
-    ACCENT_INK = "#14100A"     # text and icons on ACCENT
-    ACCENT_TEXT = "#E0BE74"    # gold used as text or a thin line on dark
-    ACCENT_SOFT = "#2B2316"    # tinted ground for selected and "working" states
-    ACCENT_GLOW = "#C9A45A"    # the soft light under the main button
+    AI = "#9CC9F2"             # the one accent: only for the "AI" label
 
-    # States: the text colour, and a dark tint behind it for pills. Warnings are peach,
-    # not amber, so they never read as the gold accent.
-    SUCCESS = "#7FD69A"
-    SUCCESS_SOFT = "#17261B"
-    WARNING = "#F4A26B"
-    WARNING_SOFT = "#33210F"
-    DANGER = "#F27B7B"
-    DANGER_SOFT = "#331818"
-    DANGER_SOLID = "#B93A30"   # white text on it
+    # The main button, keyboard focus and selection are white.
+    ACCENT = "#FFFFFF"
+    ACCENT_HOVER = "#E2E2E2"
+    ACCENT_PRESSED = "#C8C8C8"
+    ACCENT_INK = "#000000"     # text and icons on ACCENT
+    ACCENT_TEXT = "#F2F2F2"
+    ACCENT_SOFT = "#1C1C1C"    # ground of a selected item
 
-    # Type. The reference uses Plus Jakarta Sans and Archivo Narrow; if their .ttf files are put
-    # in ui/assets/fonts they are loaded and used, otherwise Windows' own Segoe UI Variable and
-    # Bahnschrift SemiCondensed (a close condensed match for the small uppercase labels).
-    FONT_FAMILIES = ["Plus Jakarta Sans", "Segoe UI Variable Text", "Segoe UI", "Arial"]
-    FONT_DISPLAY = ["Plus Jakarta Sans", "Segoe UI Variable Display", "Segoe UI Semibold", "Segoe UI"]
-    FONT_LABEL = ["Archivo Narrow", "Bahnschrift SemiBold SemiCondensed", "Bahnschrift", "Segoe UI"]
-    FONT_MONO = ["Cascadia Mono", "Consolas", "Courier New"]
-    FONT_PX = 13               # dense desktop tool: 13 px body, 12 px secondary, 11 px labels
+    # Finished is plain text; only a problem gets a muted colour, always beside words.
+    SUCCESS = "#F2F2F2"
+    WARNING = "#D9B38C"
+    DANGER = "#E58F8F"
+    SUCCESS_SOFT = WARNING_SOFT = DANGER_SOFT = "#000000"
 
-    RADIUS = 10                # buttons' inner shapes, inputs, list rows
-    RADIUS_LG = 16             # cards and image wells
-    PILL = 999                 # buttons and tabs are fully rounded
+    # Archivo ships in ui/assets/fonts with its licence.
+    FONT_FAMILIES = ["Archivo", "Segoe UI Variable Text", "Segoe UI", "Arial"]
+    FONT_DISPLAY = FONT_LABEL = FONT_FAMILIES
+    FONT_PX = 13               # 13 px body, 12 px secondary
+
+    RADIUS = RADIUS_LG = 2
 
 
 def _families(names):
@@ -82,22 +64,19 @@ def _families(names):
 
 
 def label_font(px=11, base=None):
-    """The condensed uppercase label face (section titles, captions, module tags)."""
+    """Small labels: captions and module names."""
     font = QFont(base) if base is not None else QFont()
     font.setFamilies(T.FONT_LABEL)
     font.setPixelSize(px)
-    font.setWeight(QFont.DemiBold)
-    font.setLetterSpacing(QFont.AbsoluteSpacing, 0.9)
     return font
 
 
-def display_font(px, weight=QFont.Bold, base=None):
-    """The heading face: heavy and slightly tight, like the reference's headlines."""
+def display_font(px, weight=QFont.DemiBold, base=None):
+    """The heading face."""
     font = QFont(base) if base is not None else QFont()
     font.setFamilies(T.FONT_DISPLAY)
     font.setPixelSize(px)
     font.setWeight(weight)
-    font.setLetterSpacing(QFont.AbsoluteSpacing, -0.3)
     return font
 
 
@@ -127,8 +106,7 @@ QToolTip {{
     color: {T.TEXT};
     font-family: {_families(T.FONT_DISPLAY)};
     font-size: 17px;
-    font-weight: 800;
-    letter-spacing: -0.4px;
+    font-weight: 600;
 }}
 #AppSubtitleLabel {{
     color: {T.TEXT_3};
@@ -145,7 +123,6 @@ QLabel#SectionTitle {{
     color: {T.TEXT_3};
     font-family: {_families(T.FONT_LABEL)};
     font-size: 12px;
-    letter-spacing: 1.2px;
     padding: 0px;
 }}
 QLabel#FieldLabel {{
@@ -269,20 +246,13 @@ QPushButton#PrimaryButton:disabled {{
     color: {T.TEXT_OFF};
     border: 1px solid {T.BORDER};
 }}
-QPushButton#PrimaryButton[danger="true"] {{
-    background-color: {T.DANGER_SOLID};
-    border-color: {T.DANGER_SOLID};
-    color: #FFFFFF;
-}}
-QPushButton#PrimaryButton[danger="true"]:hover {{ background-color: #C9463B; border-color: #C9463B; }}
-
 /* ---------- Segmented tabs (Settings | Pipeline) ----------
    SegmentBar paints the track and the sliding pill itself; the buttons only carry the text. */
 QPushButton[segment="true"] {{
     background-color: transparent;
     color: {T.TEXT_3};
     border: none;
-    border-radius: 15px;
+    border-radius: 2px;
     padding: 7px 12px;
     font-weight: 700;
 }}
@@ -306,13 +276,13 @@ QSpinBox:disabled {{ color: {T.TEXT_OFF}; border-color: {T.BORDER}; }}
 QProgressBar#MainProgress {{
     background-color: {T.RAISED};
     border: none;
-    border-radius: 3px;
+    border-radius: 2px;
     max-height: 6px;
     min-height: 6px;
 }}
 QProgressBar#MainProgress::chunk {{
     background-color: {T.ACCENT};
-    border-radius: 3px;
+    border-radius: 2px;
 }}
 
 /* ---------- Sliders ---------- */
@@ -327,12 +297,12 @@ QSlider::sub-page:horizontal {{
     border-radius: 2px;
 }}
 QSlider::handle:horizontal {{
-    background: {T.ACCENT_INK};
-    border: 3px solid {T.ACCENT};
+    background: {T.ACCENT};
+    border: 1px solid {T.ACCENT};
     width: 10px;
     height: 10px;
     margin: -6px 0;
-    border-radius: 8px;
+    border-radius: 2px;
 }}
 QSlider::handle:horizontal:hover {{ background: {T.ACCENT_HOVER}; border-color: {T.ACCENT_HOVER}; }}
 QSlider:focus::handle:horizontal {{ border-color: {T.ACCENT_TEXT}; }}
@@ -348,7 +318,7 @@ QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
 QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
 QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
     background: {T.BORDER_STRONG};
-    border-radius: 3px;
+    border-radius: 2px;
 }}
 QScrollBar::handle:vertical {{ min-height: 28px; }}
 QScrollBar::handle:horizontal {{ min-width: 28px; }}

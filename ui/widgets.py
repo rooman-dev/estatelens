@@ -95,9 +95,9 @@ def app_logo(size=28, ratio=2.0):
     p.setRenderHint(QPainter.Antialiasing)
     p.setPen(Qt.NoPen)
     p.setBrush(QColor(T.ACCENT))
-    p.drawRoundedRect(QRectF(0, 0, size, size), size * 0.26, size * 0.26)
+    p.drawRoundedRect(QRectF(0, 0, size, size), 2, 2)
     s = size / 28.0
-    ink = QColor(T.ACCENT_INK)                          # dark ink on gold, like the Process button
+    ink = QColor(T.ACCENT_INK)                          # black on white, like the Process button
     pen = QPen(ink, 2.1 * s, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
     p.setPen(pen)
     roof = QPainterPath(QPointF(6 * s, 13 * s))
@@ -144,8 +144,8 @@ class ElidedLabel(QLabel):
 
 
 def section_title(text):
-    """Small uppercase heading for a panel section (SOURCE, PROCESSING, ...)."""
-    label = QLabel(text.upper())
+    """Small heading for a panel section."""
+    label = QLabel(text)
     label.setObjectName("SectionTitle")
     return label
 
@@ -332,21 +332,19 @@ class ToggleSwitch(QCheckBox):
 # --- buttons and tabs that move ---------------------------------------------------
 
 class AnimatedButton(QPushButton):
-    """A QPushButton painted by hand as a pill, so hover and press can move.
+    """A flat QPushButton painted by hand, so hover and press can fade.
 
     Still a QPushButton: clicked, setText, setIcon, setEnabled, setShortcut and the
-    "danger" property behave as before. Variants, after the reference site's buttons:
-      "primary"  gold pill with dark ink and a soft gold glow (Process);
-                 setProperty("danger", True) turns it red (Cancel)
-      "tool"     glassy pill: 4 % white fill, faint gold outline (the sky tools)
-      "ghost"    gold text only, a soft fill on hover (Follow live)
-    Hover lifts the button 2 px and nudges a trailing arrow 3 px to the right; pressing
-    sinks it and shrinks it to 98 %. The leading icon is QPushButton's own icon().
+    "danger" property behave as before. Variants:
+      "primary"  white with black text (Process);
+                 setProperty("danger", True) turns it into an outline (Cancel)
+      "tool"     black with a line around it
+      "ghost"    text only
     """
 
-    PAD = {"primary": 22, "tool": 12, "ghost": 12}
-    HEIGHT = {"primary": 40, "tool": 34, "ghost": 32}
-    MARGIN = {"primary": 7, "tool": 3, "ghost": 2}      # room above/below to lift, sink and glow
+    PAD = {"primary": 20, "tool": 12, "ghost": 8}
+    HEIGHT = {"primary": 36, "tool": 30, "ghost": 26}
+    MARGIN = {"primary": 1, "tool": 1, "ghost": 1}
 
     def __init__(self, text="", parent=None, variant="tool", trailing=None):
         super().__init__(text, parent)
@@ -370,8 +368,8 @@ class AnimatedButton(QPushButton):
     def _font(self):
         font = QFont(self.font())
         font.setFamilies(T.FONT_DISPLAY if self.variant == "primary" else T.FONT_FAMILIES)
-        font.setPixelSize(14 if self.variant == "primary" else 12)
-        font.setWeight(QFont.Bold if self.variant != "tool" else QFont.DemiBold)
+        font.setPixelSize(13 if self.variant == "primary" else 12)
+        font.setWeight(QFont.DemiBold if self.variant == "primary" else QFont.Medium)
         return font
 
     def _extras(self):
@@ -402,25 +400,15 @@ class AnimatedButton(QPushButton):
         super().changeEvent(event)
 
     def _colours(self, h, pr):
-        """(fill, border or None, text, glow or None) for the current hover/press/danger mix."""
+        """(fill, border or None, text) for the current hover/press/danger mix."""
         if not self.isEnabled():
-            if self.variant == "ghost":
-                return None, None, QColor(T.TEXT_OFF), None
-            return QColor(T.RAISED), QColor(T.BORDER), QColor(T.TEXT_OFF), None
+            return QColor(T.RAISED), None if self.variant == "ghost" else QColor(T.BORDER), QColor(T.TEXT_OFF)
+        dark = blend(blend(T.RAISED, T.HOVER, h), T.PRESSED, pr)
         if self.variant == "primary":
-            gold = blend(blend(T.ACCENT, T.ACCENT_HOVER, h), T.ACCENT_PRESSED, pr)
-            red = blend(blend(T.DANGER_SOLID, "#C9463B", h), "#A3322A", pr)
             d = self._danger.value
-            glow = blend(T.ACCENT_GLOW, T.DANGER_SOLID, d)
-            return blend(gold, red, d), None, blend(T.ACCENT_INK, "#FFFFFF", d), glow
-        if self.variant == "ghost":
-            soft = QColor(T.ACCENT_SOFT)
-            soft.setAlphaF(min(1.0, 0.9 * h + 0.1 * pr))
-            return soft, None, blend(T.ACCENT_TEXT, T.ACCENT_HOVER, h), None
-        fill = QColor(255, 255, 255, round(10 + 12 * h + 10 * pr))           # 4 % -> 9 % white
-        border = QColor(T.ACCENT)
-        border.setAlphaF(0.22 + 0.2 * h)
-        return fill, border, blend(T.TEXT_2, T.TEXT, h), None
+            light = blend(blend(T.ACCENT, T.ACCENT_HOVER, h), T.ACCENT_PRESSED, pr)
+            return blend(light, dark, d), QColor(T.ACCENT), blend(T.ACCENT_INK, T.TEXT, d)
+        return dark, None if self.variant == "ghost" else QColor(T.BORDER), QColor(T.TEXT)
 
     def paintEvent(self, _event):
         p = QPainter(self)
@@ -430,38 +418,14 @@ class AnimatedButton(QPushButton):
         pr = self._press.value if enabled else 0.0
         m = self.MARGIN[self.variant]
         body = QRectF(self.rect()).adjusted(1, m, -1, -m)
-        radius = body.height() / 2
-        fill, border, text, glow = self._colours(h, pr)
-
-        # The glow under the main button: a few stacked, fading pills (Qt has no cheap blur).
-        if glow is not None:
-            for spread, alpha in ((-5, 0.16), (-3, 0.12), (-1, 0.08), (1, 0.05), (3, 0.03)):
-                shade = QColor(glow)
-                shade.setAlphaF(alpha * (0.6 + 0.6 * h) * (1 - 0.5 * pr))
-                p.setPen(Qt.NoPen)
-                p.setBrush(shade)
-                lift = 4 + 2 * h
-                r = body.adjusted(-spread + 6, lift - spread, spread - 6, lift + spread)
-                p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
-
-        # Lift 2 px on hover; sink and shrink on press.
-        p.translate(0, -2.0 * h + 1.0 * pr)
-        scale = 1 - 0.02 * pr
-        c = body.center()
-        p.translate(c)
-        p.scale(scale, scale)
-        p.translate(-c)
-
-        if fill is not None:
-            p.setPen(QPen(border, 1) if border is not None else Qt.NoPen)
-            p.setBrush(fill)
-            p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
-
+        fill, border, text = self._colours(h, pr)
+        p.setPen(QPen(border, 1) if border is not None else Qt.NoPen)
+        p.setBrush(fill)
+        p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), T.RADIUS, T.RADIUS)
         if self.hasFocus():
-            ring = QColor(T.ACCENT_INK if self.variant == "primary" and not self.property("danger") else T.ACCENT)
-            p.setPen(QPen(ring, 2))
+            p.setPen(QPen(text, 1))
             p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(body.adjusted(2.5, 2.5, -2.5, -2.5), radius - 2.5, radius - 2.5)
+            p.drawRoundedRect(body.adjusted(3.5, 3.5, -3.5, -3.5), T.RADIUS, T.RADIUS)
 
         # Leading icon, text, trailing arrow: centred together.
         font = self._font()
@@ -539,11 +503,7 @@ class SegmentBar(QWidget):
         p.drawRoundedRect(track, track.height() / 2, track.height() / 2)
         pill = self._pill()
         if not pill.isNull():
-            glow = QColor(T.ACCENT_GLOW)
-            glow.setAlphaF(0.18)
             p.setPen(Qt.NoPen)
-            p.setBrush(glow)
-            p.drawRoundedRect(pill.adjusted(2, 3, -2, 3), pill.height() / 2, pill.height() / 2)
             p.setBrush(QColor(T.ACCENT))
             p.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
         for button in self._buttons:
@@ -793,7 +753,7 @@ class BracketDelegate(QStyledItemDelegate):
         if selected or hover > 0:
             p.setPen(Qt.NoPen)
             if selected:
-                p.setBrush(blend(T.ACCENT_SOFT, "#3A2F1D", hover * 0.6))
+                p.setBrush(QColor(T.ACCENT_SOFT))
             else:
                 ground = QColor(T.RAISED)
                 ground.setAlphaF(hover)
@@ -860,7 +820,7 @@ class BracketDelegate(QStyledItemDelegate):
         pill = QRectF(right - width, top, width, 18)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(bg))
-        p.drawRoundedRect(pill, 9, 9)
+        p.drawRoundedRect(pill, T.RADIUS, T.RADIUS)
         p.setFont(font)
         p.setPen(QColor(fg))
         p.drawText(pill, Qt.AlignCenter, label)
@@ -1214,7 +1174,7 @@ class FolderCard(QAbstractButton):
         # Line 1: caption, e.g. INPUT FOLDER.
         p.setFont(caption_font)
         p.setPen(QColor(T.ACCENT_TEXT if self._drag == "accept" else T.TEXT_3))
-        p.drawText(QRectF(x, top, width, 16), Qt.AlignLeft | Qt.AlignVCenter, self._caption.upper())
+        p.drawText(QRectF(x, top, width, 16), Qt.AlignLeft | Qt.AlignVCenter, self._caption)
 
         # Line 2: the folder name, or what to do.
         if self._drag == "accept":

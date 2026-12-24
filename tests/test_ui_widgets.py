@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton, QStyleOption
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
-from PySide6.QtGui import QImage  # noqa: E402
+from PySide6.QtGui import QColor, QImage  # noqa: E402
 
 from PySide6.QtCore import QEvent  # noqa: E402
 from PySide6.QtGui import QWheelEvent, QFontDatabase, QKeyEvent, QMouseEvent  # noqa: E402
@@ -211,7 +211,7 @@ class ThemeTests(unittest.TestCase):
         pairs = [(T.TEXT, T.PANEL), (T.TEXT_2, T.PANEL), (T.TEXT_3, T.PANEL), (T.TEXT_3, T.APP),
                  (T.TEXT_3, T.RAISED), (T.TEXT_2, T.HOVER), (T.TEXT_2, T.ACCENT_SOFT),
                  (T.ACCENT_TEXT, T.PANEL), (T.ACCENT_TEXT, T.ACCENT_SOFT),
-                 (T.ACCENT_INK, T.ACCENT), (T.ACCENT_INK, T.ACCENT_PRESSED), ("#FFFFFF", T.DANGER_SOLID),
+                 (T.ACCENT_INK, T.ACCENT), (T.ACCENT_INK, T.ACCENT_PRESSED), (T.AI, T.PANEL),
                  (T.SUCCESS, T.SUCCESS_SOFT), (T.WARNING, T.WARNING_SOFT), (T.DANGER, T.DANGER_SOFT)]
         for fg, bg in pairs:
             with self.subTest(fg=fg, bg=bg):
@@ -545,7 +545,7 @@ class LineUpTests(unittest.TestCase):
         canvas = CompareCanvas()
         canvas.resize(600, 400)
         before = QImage(200, 200, QImage.Format_RGB888)          # square, unlike the 3:2 result
-        before.fill(Qt.black)
+        before.fill(QColor(20, 20, 20))         # not the canvas black
         after = QImage(300, 200, QImage.Format_RGB888)
         after.fill(Qt.white)
         canvas.set_images(before, after)
@@ -562,15 +562,13 @@ class LineUpTests(unittest.TestCase):
 
 
 class FontTests(unittest.TestCase):
-    def test_reference_fonts_ship_and_load(self):
+    def test_archivo_ships_with_its_licence_and_loads(self):
         fonts = Path(__file__).resolve().parents[1] / "ui" / "assets" / "fonts"
-        self.assertTrue((fonts / "PlusJakartaSans[wght].ttf").is_file())
-        self.assertTrue((fonts / "ArchivoNarrow[wght].ttf").is_file())
-        self.assertTrue((fonts / "OFL-PlusJakartaSans.txt").is_file())        # the licence travels with them
+        self.assertTrue((fonts / "Archivo[wdth,wght].ttf").is_file())
+        self.assertIn("SIL Open Font License", (fonts / "OFL-Archivo.txt").read_text(encoding="utf-8"))
         apply_theme(app)
-        families = QFontDatabase.families()
-        self.assertIn("Plus Jakarta Sans", families)
-        self.assertIn("Archivo Narrow", families)
+        self.assertIn("Archivo", QFontDatabase.families())
+        self.assertEqual(T.FONT_FAMILIES[0], "Archivo")
 
 
 if __name__ == "__main__":

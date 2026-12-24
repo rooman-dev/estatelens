@@ -211,12 +211,8 @@ class Toast(QWidget):
         r = self.rect().adjusted(0, 0, -1, -1)
         p.setPen(QColor(T.BORDER_STRONG))
         p.setBrush(QColor(T.RAISED))
-        p.drawRoundedRect(r, r.height() / 2, r.height() / 2)               # a pill, like the buttons
+        p.drawRoundedRect(r, T.RADIUS, T.RADIUS)
         p.setPen(Qt.NoPen)
-        ring = QColor(colour)
-        ring.setAlphaF(0.22)
-        p.setBrush(ring)
-        p.drawEllipse(QPointF(24, r.center().y() + 0.5), 8, 8)
         p.setBrush(QColor(colour))
         p.drawEllipse(QPointF(24, r.center().y() + 0.5), 4, 4)
         p.setPen(QColor(T.TEXT))

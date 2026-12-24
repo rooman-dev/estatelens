@@ -25,6 +25,7 @@ data/
 !assets/skies/*.[pP][nN][gG]
 !assets/skies/*.[jJ][pP][gG]
 !eval/figures/**
+!docs/ui/**
 
 # Browser profiles left by page checks (can hold cookies and logins): never commit
 website/.taste-skill/
