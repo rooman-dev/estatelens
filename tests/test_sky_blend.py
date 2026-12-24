@@ -165,9 +165,26 @@ class HouseTests(unittest.TestCase):
         np.testing.assert_array_equal(grainy, again)
 
 
+class ThreadTests(unittest.TestCase):
+    def test_same_photo_gives_the_same_file_every_time(self):
+        cover, prob = tree(900)
+        photo = mixed(cover)
+        photo = np.clip(photo + np.random.default_rng(2).normal(0, 4, photo.shape), 0, 255).astype(np.uint8)
+        first, again = (A.replace_sky(photo, True, prob=prob, sky_path=P.DEFAULT) for _ in range(2))
+        self.assertTrue(first.applied, first.reason)
+        np.testing.assert_array_equal(first.image, again.image)
+
+    def test_an_error_in_a_thread_is_not_lost(self):
+        def fail(y, end):
+            raise RuntimeError("no memory")
+        with self.assertRaisesRegex(RuntimeError, "no memory"):
+            B.each(fail, B.strips(2000))
+
+
 class NightAndLightTests(unittest.TestCase):
     def photo(self, sky_colour):
         photo = np.full((200, 300, 3), (15, 15, 18), np.uint8)
+        photo[120:160, 40:200] = (150, 120, 80)                 # a lit house front
         photo[:80] = sky_colour
         prob = np.zeros((200, 300), np.float32)
         prob[:80] = 1
@@ -184,6 +201,14 @@ class NightAndLightTests(unittest.TestCase):
                     self.assertEqual(A.short_reason(by_itself.reason), "night or dusk")
                     by_hand = A.replace_sky(photo, True, prob=prob, sky_path=path, chosen=True)
                     self.assertEqual(by_hand.applied, path == BLUE_HOUR)
+
+    def test_nearly_black_photo_is_offered_no_sky_at_all(self):
+        photo, prob = self.photo((25, 25, 40))
+        photo[80:] = (20, 20, 22)
+        for path in (None, *P.PRESETS):
+            result = A.replace_sky(photo, True, prob=prob, sky_path=path, chosen=True)
+            self.assertEqual((result.applied, result.reason), (False, "Too dark to replace the sky cleanly"))
+            self.assertFalse(A.is_night(result.reason))
 
     def test_saving_refuses_a_day_sky_on_a_night_photo(self):
         photo, prob = self.photo((40, 45, 70))

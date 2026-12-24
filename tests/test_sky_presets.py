@@ -183,6 +183,7 @@ class SceneAndBackupTests(unittest.TestCase):
     def test_night_photo_keeps_its_sky_and_offers_only_blue_hour(self):
         image = np.full((200, 300, 3), 12, np.uint8)
         image[:80] = (90, 45, 40)
+        image[120:160, 40:200] = (80, 120, 150)                 # a lit house front
         imwrite_any(self.root / "house.jpg", image)
         w = MainWindow()
         self.addCleanup(w.close)
@@ -216,6 +217,27 @@ class SceneAndBackupTests(unittest.TestCase):
             self.assertEqual(w._sky_composite_cache[0][1], blue)
             self.assertTrue(w.save_sky_button.isEnabled())
             self.assertEqual(output.read_bytes(), before)
+
+    def test_nearly_black_photo_offers_no_sky(self):
+        image = np.full((200, 300, 3), 22, np.uint8)
+        image[:80] = (45, 30, 28)
+        imwrite_any(self.root / "house.jpg", image)
+        w = MainWindow()
+        self.addCleanup(w.close)
+        w.show()
+        with patch.object(scenesense, "_probabilities", return_value=(.87, {})), \
+             patch.object(sky, "sky_probability", return_value=mask()), \
+             patch("ui.main_window.check_bracket", return_value={"verdict": "ok", "reasons": [], "metrics": {}}):
+            w.set_input(self.root)
+            self.wait(w)
+            w.straighten.setChecked(False)
+            w.web_export.setChecked(False)
+            w.process_or_cancel()
+            self.wait(w)
+            w.preview_sky_selected()
+            self.wait(w)
+        self.assertIn("Too dark to replace the sky cleanly", w.preview_status.text())
+        self.assertFalse(w.sky_gallery.isEnabled() or w.choose_sky_button.isEnabled() or w.save_sky_button.isEnabled())
 
     def test_backup_scan_and_legacy_resume_lookup(self):
         output = self.root / "house_fused.jpg"

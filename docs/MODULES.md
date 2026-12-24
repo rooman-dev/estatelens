@@ -60,7 +60,7 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 **Code:** `processing/aeroswap.py`, model `models/aeroswap.py`, weights `models/checkpoints/aeroswap_ade_v2.pt`
 
 - A segmentation network marks which pixels are sky, then the sky is replaced (Morning Cirrus by default). At leaves and rooflines each pixel's old sky light is exchanged for the new sky's in linear light (`processing/sky_blend.py`), so dark leaves stay dark and no pale rim is left. The new sky gets the photo's own blur and noise. Windows and other separate patches of "sky" are left alone.
-- Runs only when **SceneSense is confident it's outside**, the sky covers 3–90% of the image and reaches the top edge, and the sky is not too dark (night, dusk and sunset photos keep their real sky; only a blue-hour sky can be chosen for them, by hand). Where the mask is unsure around trees, the result is tried and kept only if it has no halo.
+- Runs only when **SceneSense is confident it's outside**, the sky covers 3–90% of the image and reaches the top edge, and the sky is not too dark (night, dusk and sunset photos keep their real sky; only a blue-hour sky can be chosen for them, by hand; nearly black photos are offered no sky). Where the mask is unsure around trees, the result is tried and kept only if it has no halo.
 - Warns, without blocking, when a strong sun or sunset sky is put on a photo with flat grey light.
 - Your own `.jpg`/`.png` skies can be added to `assets/skies/`; put `blue-hour`, `sunset`, `golden` or `overcast` in the file name to set the type.
 - Keeps the untouched version as `*_nosky.jpg`.

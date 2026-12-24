@@ -72,6 +72,7 @@ class SafetyTests(unittest.TestCase):
         night = np.empty((200, 300, 3), np.uint8)
         night[:80] = (40, 45, 70)     # dim dusk sky (LAB L ~ 20/100)
         night[80:] = (10, 10, 12)     # near-black ground
+        night[120:160, 40:200] = (150, 120, 80)     # lit house front
         reason = A.check_safe(sky_prob(), True, night)
         self.assertIn("too dark", reason)
         self.assertEqual(A.short_reason(reason), "night or dusk")

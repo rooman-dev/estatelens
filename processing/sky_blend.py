@@ -18,6 +18,8 @@ Mixing happens in the lens, so the sums are done in linear light, not in sRGB va
     halo_share(...), spill_share(...)      the two checks for photos the model is unsure about
 """
 
+from concurrent.futures import ThreadPoolExecutor
+
 import cv2
 import numpy as np
 
@@ -51,6 +53,8 @@ SPECK = 7                          # px on the work copy: smaller dots floating 
 FULL_SKY = 0.92                    # coverage read above this is sky with noise on it
 MAX_FLOOR = 0.45                   # leaves are never assumed to be brighter than this share of the sky
 STRIP = 512
+THREADS = 4                        # tiles don't overlap, so the order they finish in changes nothing
+TILE = 256                         # px: tiles of clear sky or solid building are skipped
 
 HORIZON_LIFT = 0.10                # how far the sky moves toward white at the horizon
 SHARP = 0.8                        # px: the edge blur of a sharp photo, which needs no blur in the sky
@@ -72,6 +76,45 @@ def to_srgb(light):
     light = np.clip(light, 0, 1)
     v = np.where(light <= 0.0031308, light * 12.92, 1.055 * np.maximum(light, 1e-6) ** (1 / 2.4) - 0.055)
     return np.rint(v * 255).astype(np.uint8)
+
+
+def low(image):
+    """Smallest of the three colours of each pixel (much faster than .min(axis=2))."""
+    a, b, c = cv2.split(image)
+    return cv2.min(cv2.min(a, b), c)
+
+
+def high(image):
+    a, b, c = cv2.split(image)
+    return cv2.max(cv2.max(a, b), c)
+
+
+def each(work, boxes):
+    """Run work(*box) for every box on a few threads (numpy and OpenCV let threads run side by side)."""
+    boxes = list(boxes)
+    if len(boxes) < 2:
+        for box in boxes:
+            work(*box)
+        return
+    with ThreadPoolExecutor(THREADS) as pool:
+        for _ in pool.map(lambda box: work(*box), boxes):    # reading the results passes errors on
+            pass
+
+
+def strips(height):
+    return [(y, min(y + STRIP // 2, height)) for y in range(0, height, STRIP // 2)]
+
+
+def _tiles(active):
+    """Boxes (y, y end, x, x end) that hold at least one `active` pixel, joined along each row."""
+    height, width = active.shape
+    for y in range(0, height, TILE):
+        end = min(y + TILE, height)
+        columns = np.flatnonzero(active[y:end].any(axis=0))
+        used = np.unique(columns // TILE)
+        for run in np.split(used, np.flatnonzero(np.diff(used) > 1) + 1):
+            if run.size:
+                yield y, end, int(run[0]) * TILE, min((int(run[-1]) + 1) * TILE, width)
 
 
 def ramp(x, limits):
@@ -101,25 +144,28 @@ def open_sky(prob, faint=CLEAR_FAINT):
 
 def _spread(values, weight, sigmas):
     """Weighted local mean, from the smallest neighbourhood that has enough weight in it."""
-    out = have = None
     height, width = weight.shape
-    stack = np.dstack([values * weight[:, :, None], weight])
+    stack = np.dstack([values * weight[:, :, None], weight]).astype(np.float32)
+    total = cv2.sumElems(stack)
+    whole = np.array(total[:3], np.float32) / max(total[3], 1e-6)
+    out, have = np.zeros((height, width, 3), np.float32), np.zeros((height, width), np.float32)
     for sigma in sigmas:
+        if have.min() >= 1:
+            return out                                      # every pixel already has its answer
         shrink = max(1, int(sigma / 4))                     # a wide blur needs no detail: do it on a tiny copy
         size = (max(1, width // shrink), max(1, height // shrink))
         soft = cv2.resize(stack, size, interpolation=cv2.INTER_AREA) if shrink > 1 else stack
         soft = cv2.GaussianBlur(soft, (0, 0), sigma / shrink)
         if shrink > 1:
             soft = cv2.resize(soft, (width, height), interpolation=cv2.INTER_LINEAR)
-        w = soft[:, :, 3]
-        mean = soft[:, :, :3] / np.maximum(w, 1e-6)[:, :, None]
-        trust = np.clip(w / 0.05, 0, 1)
-        if out is None:
-            out, have = mean * trust[:, :, None], trust
-        else:
-            add = (1 - have) * trust
-            out, have = out + mean * add[:, :, None], have + add
-    whole = (values * weight[:, :, None]).sum((0, 1)) / max(float(weight.sum()), 1e-6)
+
+        def add(y, end, soft=soft):
+            w = soft[y:end, :, 3]
+            part = (1 - have[y:end]) * np.minimum(w * 20, 1)     # 5% of the neighbourhood is enough
+            out[y:end] += soft[y:end, :, :3] * (part / np.maximum(w, 1e-6))[:, :, None]
+            have[y:end] = np.minimum(have[y:end] + part, 1)
+
+        each(add, strips(height))
     return out + whole * (1 - have)[:, :, None]
 
 
@@ -139,6 +185,12 @@ class Edges:
         closed = cv2.morphologyEx(light, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
         # Thin dark detail in front of something as bright as the sky (so not the tiles of a roof).
         sky_level = _spread(small, (p > SURE).astype(np.float32) + 1e-6, (40 * unit, 200 * unit)).mean(axis=2)
+        # The solid thing beside a clean edge (a wall, a roof), taken from just past the soft pixels.
+        # It depends on nothing below, so it is worked out at the same time.
+        solid = cv2.erode((a < 0.02).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.float32)
+        pool = ThreadPoolExecutor(1)
+        front = pool.submit(_spread, small, solid, (2 * unit, 5 * unit, 20 * unit))
+        pool.shutdown(wait=False)
         thin = ((closed - light) > LEAF_DARKER * closed) & (closed > 0.6 * sky_level)
         # Leaves have sharp outlines. Dark blue sky between white clouds is as dark, but its edges are soft.
         jump = cv2.dilate(light, np.ones((3, 3), np.uint8)) - light
@@ -155,11 +207,11 @@ class Edges:
         old = _spread(small, sure.astype(np.float32), (6 * unit, 24 * unit, 96 * unit, 300 * unit))
         # Gaps between leaves add their own brightness (the merge makes sky glow beside dark things),
         # each trusted as far as the model does. Otherwise a pale wall would vote for itself.
-        share = (small / np.maximum(old, 1e-3)).min(axis=2)
+        share = low(small / np.maximum(old, 1e-3))
         gaps = np.maximum(sure.astype(np.float32), ramp(share, SKY_LIKE) * foliage * p * p)
         old = _spread(small, gaps, (4 * unit, 12 * unit, 40 * unit, 160 * unit, 400 * unit))
-        share = (small / np.maximum(old, 1e-3)).min(axis=2)
-        most = (small / np.maximum(old, 1e-3)).max(axis=2)
+        ratio = small / np.maximum(old, 1e-3)
+        share, most = low(ratio), high(ratio)
         # A smooth area darker than the sky is a wall or roof behind the leaves: in a mixture of leaves
         # and sky neighbouring pixels always differ. One brighter than the sky is a wall in the sun.
         near = np.ones((max(3, 2 * round(2 * unit) + 1),) * 2, np.uint8)
@@ -167,7 +219,7 @@ class Edges:
         solid = calm & (p < 0.6) & ((share < SKY_LIKE[1]) | (most > TOO_BRIGHT))
         wall = cv2.morphologyEx(solid.astype(np.uint8), cv2.MORPH_OPEN, near)
         wall = cv2.GaussianBlur(cv2.dilate(wall, near).astype(np.float32), (0, 0), unit)
-        share = np.minimum((small / np.maximum(old, 1e-3)).min(axis=2), 1)
+        share = np.minimum(share, 1)
         # A tree against the sky always has almost black parts. A sunlit rocky hill, just as busy, has none.
         dark = cv2.GaussianBlur((share < BLACK).astype(np.float32), (0, 0), 14 * unit)
         foliage = foliage * ramp(dark, BLACK_PART)
@@ -180,67 +232,73 @@ class Edges:
         wall = np.maximum(wall, 1 - gap).astype(np.float32)
         floor = cv2.erode(share, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
         floor = np.minimum(cv2.GaussianBlur(floor, (0, 0), k / 2), MAX_FLOOR)
-        # The solid thing beside a clean edge (a wall, a roof), taken from just past the soft pixels.
-        solid = cv2.erode((a < 0.02).astype(np.uint8), np.ones((3, 3), np.uint8)).astype(np.float32)
-        front = _spread(small, solid, (2 * unit, 5 * unit, 20 * unit))
         clear = cv2.GaussianBlur((calm & (p > 0.9)).astype(np.float32), (0, 0), unit)      # open sky, no leaves in it
-        self.maps = {"twig": twig, "clear": clear, "old": old.astype(np.float32), "front": front.astype(np.float32),
+        self.maps = {"twig": twig, "clear": clear, "old": old.astype(np.float32), "front": front.result().astype(np.float32),
                      "floor": floor.astype(np.float32), "foliage": (foliage * allowed).astype(np.float32),
                      "wall": wall, "allowed": allowed.astype(np.float32)}
 
-    def strip(self, name, top, bottom):
+    def strip(self, name, top, bottom, left=0, right=None):
         small = self.maps[name]
         height, width = self.shape
         sy, sx = small.shape[0] / height, small.shape[1] / width
-        matrix = np.float32([[sx, 0, sx / 2 - 0.5], [0, sy, (top + 0.5) * sy - 0.5]])
-        return cv2.warpAffine(small, matrix, (width, bottom - top), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+        matrix = np.float32([[sx, 0, (left + 0.5) * sx - 0.5], [0, sy, (top + 0.5) * sy - 0.5]])
+        return cv2.warpAffine(small, matrix, ((right or width) - left, bottom - top), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
                               borderMode=cv2.BORDER_REPLICATE)
 
 
-def coverage(rgb, prob, alpha, edges):
+def coverage(rgb, prob, alpha, edges, strength=None):
     """How much of each pixel is sky, 0-1, full size.
 
     In foliage it is read from the pixel itself: a pixel can't hold more sky than its weakest colour
     allows (leaves reflect little blue), and the leaves' own darkness is taken off. Along a clean
     edge it is where the pixel lies between the colours on the two sides.
+    `strength`: aeroswap.edge_strength(rgb), if it is already known.
     """
     out = alpha.astype(np.float32).copy()
     ends = cv2.dilate((alpha > 0.5).astype(np.uint8), np.ones((7, 7), np.uint8)) \
         - cv2.erode((alpha > 0.5).astype(np.uint8), np.ones((5, 5), np.uint8))
-    for y in range(0, len(rgb), STRIP):
-        end = min(y + STRIP, len(rgb))
-        light = to_linear(rgb[y:end])
-        old = np.maximum(edges.strip("old", y, end), 1e-3)
-        front, a = edges.strip("front", y, end), out[y:end]
+    # Away from edges and leaves the mask already is the answer: 0, or 1 where the model agrees.
+    leafy = np.vstack([edges.strip("foliage", y, min(y + STRIP, len(rgb))) > 0 for y in range(0, len(rgb), STRIP)])
+    decided = (alpha <= 0) | ((alpha >= 0.98) & (prob >= 0.7))
+    out[decided & (alpha > 0)] = 1
+    def read_tile(y, end, x, stop):
+        box = np.s_[y:end, x:stop]
+        prob_, alpha_ = prob[box], alpha[box]
+        light = to_linear(rgb[box])
+        old = np.maximum(edges.strip("old", y, end, x, stop), 1e-3)
+        front, a = edges.strip("front", y, end, x, stop), alpha_
         # Clean edges, only where the two sides differ enough to tell them apart.
         gap = old - front
         length = (gap * gap).sum(axis=2)
         between = np.clip(((light - front) * gap).sum(axis=2) / np.maximum(length, 1e-6), 0, 1)
         clear = ramp(length / np.maximum((old * old).sum(axis=2), 1e-6), (0.03, 0.15))
-        rim = (ends[y:end] > 0) & (prob[y:end] > edges.faint[0])
+        rim = (ends[box] > 0) & (prob_ > edges.faint[0])
         # Half-believed sky on a hill or a wall would leave a veil there: decide one way or the other.
-        a = np.where(a < 0.9, a * ramp(prob[y:end], VEIL), a)
+        a = np.where(a < 0.9, a * ramp(prob_, VEIL), a)
         a = np.where(rim, a * (1 - clear) + between * clear, a)
         # Foliage.
-        share = (light / old).min(axis=2)
-        floor = edges.strip("floor", y, end)
+        ratio = light / old
+        share = low(ratio)
+        floor = edges.strip("floor", y, end, x, stop)
         read = np.clip((share - floor) / np.maximum(FULL_SKY - floor, 0.1), 0, 1)
-        walls = 1 - np.clip(edges.strip("wall", y, end), 0, 1)
-        read = np.maximum(read * walls, ramp(edges.strip("clear", y, end), (0.6, 0.95)))
+        walls = 1 - np.clip(edges.strip("wall", y, end, x, stop), 0, 1)
+        read = np.maximum(read * walls, ramp(edges.strip("clear", y, end, x, stop), (0.6, 0.95)))
         # Leaves and shade dim all colours of the sky alike: a different colour balance is something else.
-        most = (light / old).max(axis=2)
+        most = high(ratio)
         hue = 1 - ramp((most - share) / np.maximum(most, 1e-3), OTHER_HUE)
-        hue = np.maximum(hue, ramp(prob[y:end], (0.6, 0.9)))
+        hue = np.maximum(hue, ramp(prob_, (0.6, 0.9)))
         read *= hue
-        a = np.where(alpha[y:end] < 0.9, a * walls * hue, a)
+        a = np.where(alpha_ < 0.9, a * walls * hue, a)
         # A lone twig, where the mask is only fairly sure: no more sky than the pixel has light for.
-        twig = np.clip(edges.strip("twig", y, end) * 1.5, 0, 1)
-        a = np.where(alpha[y:end] < 0.98, a * (1 - twig) + np.minimum(a, ramp(share, TWIG)) * twig, a)
-        leaves = edges.strip("foliage", y, end)
+        twig = np.clip(edges.strip("twig", y, end, x, stop) * 1.5, 0, 1)
+        a = np.where(alpha_ < 0.98, a * (1 - twig) + np.minimum(a, ramp(share, TWIG)) * twig, a)
+        leaves = edges.strip("foliage", y, end, x, stop)
         c = a * (1 - leaves) + read * leaves
         # Faint marks where the model is sure of sky and there are no leaves: sharpening, not things.
-        out[y:end] = np.minimum(c / (1 - FAINT_MARK * (1 - leaves) * ramp(prob[y:end], (0.3, 0.7))), 1)
-    _add_glow(out, rgb, prob, edges)
+        out[box] = np.minimum(c / (1 - FAINT_MARK * (1 - leaves) * ramp(prob_, (0.3, 0.7))), 1)
+
+    each(read_tile, _tiles(leafy | (ends > 0) | ~decided))
+    _add_glow(out, rgb, prob, edges, strength)
     # Dots beside a roofline (sharpening and merging leave them there) are not things in the sky.
     limit = SPECK * max(1.0, max(prob.shape) / WORK_EDGE)
     count, labels, stats, _ = cv2.connectedComponentsWithStats((out < 0.6).astype(np.uint8), connectivity=8)
@@ -253,7 +311,7 @@ def coverage(rgb, prob, alpha, edges):
     return out
 
 
-def _add_glow(cover, rgb, prob, edges):
+def _add_glow(cover, rgb, prob, edges, strength=None):
     """Mark the glow above a dark roof as sky, in place.
 
     Merging exposures leaves the sky brighter just above a dark edge. The model stops short of that
@@ -269,17 +327,18 @@ def _add_glow(cover, rgb, prob, edges):
     if not near.any():
         return
     bright = np.zeros(prob.shape, bool)
-    for y in range(0, len(rgb), STRIP):
-        end = min(y + STRIP, len(rgb))
-        if near[y:end].any():
-            light = to_linear(rgb[y:end])
-            share = light / np.maximum(edges.strip("old", y, end), 1e-3)
-            low, high = share.min(axis=2), share.max(axis=2)
-            leaves = edges.strip("foliage", y, end) > 0.5
-            bright[y:end] = near[y:end] & (light.min(axis=2) > GLOW_LIGHT) & (low > 0.93) & (high - low < OTHER_HUE[0] * high) & ~leaves
+    def mark(y, end, x, stop):
+        light = to_linear(rgb[y:end, x:stop])
+        share = light / np.maximum(edges.strip("old", y, end, x, stop), 1e-3)
+        weakest, strongest = low(share), high(share)
+        leaves = edges.strip("foliage", y, end, x, stop) > 0.5
+        bright[y:end, x:stop] = (near[y:end, x:stop] & (low(light) > GLOW_LIGHT) & (weakest > 0.93)
+                                 & (strongest - weakest < OTHER_HUE[0] * strongest) & ~leaves)
+
+    each(mark, _tiles(near))
     if not bright.any():
         return
-    soft = edge_strength(rgb) < GLOW_EDGE
+    soft = (edge_strength(rgb) if strength is None else strength) < GLOW_EDGE
     _count, labels = cv2.connectedComponents(((bright & soft) | (sure > 0)).astype(np.uint8), connectivity=4)
     joined = np.zeros(labels.max() + 1, bool)
     joined[np.unique(labels[sure > 0])] = True
@@ -302,20 +361,21 @@ def recolour(rgb, lit, sky, cover, edges):
 
     Never brighter than the brighter of the old pixel and the new sky, so nothing can glow.
     """
-    out = np.empty_like(rgb)
-    for y in range(0, len(rgb), STRIP):
-        end = min(y + STRIP, len(rgb))
-        c = cover[y:end, :, None]
-        out[y:end] = lit[y:end]
-        touched = cover[y:end] > 0
-        if not touched.any():
-            continue
-        light, old, new = to_linear(rgb[y:end]), edges.strip("old", y, end), to_linear(sky[y:end])
-        front = edges.strip("front", y, end)
-        relit = np.clip(to_linear(lit[y:end]) / np.maximum(light, 1e-3), 0.5, 2)
+    whole = cover >= 1
+    out = lit.copy()
+    cv2.copyTo(sky, whole.astype(np.uint8), out)               # nothing of the photo is left in these
+    def blend(y, end, x, stop):
+        box = np.s_[y:end, x:stop]
+        c = cover[box][:, :, None]
+        touched = (c > 0) & (c < 1)
+        light, old, new = to_linear(rgb[box]), edges.strip("old", y, end, x, stop), to_linear(sky[box])
+        front = edges.strip("front", y, end, x, stop)
+        relit = np.clip(to_linear(lit[box]) / np.maximum(light, 1e-3), 0.5, 2)
         rest = np.minimum(np.maximum(light - c * old, 0), (1 - c) * np.maximum(light, front)) * relit
         mixed = np.minimum(c * new + rest, np.maximum(light * relit, new))
-        np.copyto(out[y:end], to_srgb(mixed), where=touched[:, :, None])
+        np.copyto(out[box], to_srgb(mixed), where=touched)
+
+    each(blend, _tiles((cover > 0) & ~whole))
     return out
 
 
@@ -357,14 +417,22 @@ def match_photo(sky, rgb, cover, horizon, lift=HORIZON_LIFT):
     if missing < 0.3 and not lift:
         return sky
     random = np.random.default_rng(0)
-    out = np.empty_like(sky)
-    for y in range(0, len(sky), STRIP):
-        part = sky[y:y + STRIP].astype(np.float32)
-        t = np.clip(np.arange(y, y + len(part), dtype=np.float32) / max(horizon, 1), 0, 1)[:, None, None]
+    out = sky.copy()
+    used = np.flatnonzero(cover.any(axis=1))
+    rows = [(y, min(y + STRIP, len(sky))) for y in range(0, int(used[-1]) + 1 if used.size else 0, STRIP)]
+    # Drawn in order, before the threads start: the same photo must always give the same noise.
+    grain = {y: random.normal(0, min(missing, 8), (end - y, sky.shape[1])).astype(np.float32)
+             for y, end in rows} if missing >= 0.3 else {}
+
+    def finish(y, end):                                     # nothing below the sky is ever seen
+        part = sky[y:end].astype(np.float32)
+        t = np.clip(np.arange(y, end, dtype=np.float32) / max(horizon, 1), 0, 1)[:, None, None]
         part += (255 - part) * lift * t * t
-        if missing >= 0.3:
-            part += random.normal(0, min(missing, 8), part.shape[:2]).astype(np.float32)[:, :, None]
-        out[y:y + STRIP] = np.clip(np.rint(part), 0, 255)
+        if grain:
+            part += grain.pop(y)[:, :, None]
+        out[y:end] = np.clip(np.rint(part), 0, 255)
+
+    each(finish, rows)
     return out
 
 

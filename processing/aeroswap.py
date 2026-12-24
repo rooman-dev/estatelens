@@ -71,6 +71,11 @@ MIN_SKY_LIGHTNESS = 40.0
 # A sky already in sunset colours (median LAB a*, b*): the sunset photo measured 18 and 9, the day skies
 # a* of 2 or less. Its light would not fit a day sky.
 SUNSET_SKY = (10.0, 4.0)
+# Nearly everything black: the brightest parts of the house (95th percentile, LAB L) are darker than this.
+# The nearly black test photo measured 12; night photos with a lit house 36 or more.
+MIN_HOUSE_LIGHTNESS = 20.0
+TOO_DARK = "Too dark to replace the sky cleanly"
+
 NIGHT = "night or dusk photo"      # in the reason of both rules; the interface looks for it
 
 # A grey sky (median LAB chroma: 3 on the overcast photos, 8-16 under open skies) means soft, flat light.
@@ -222,7 +227,7 @@ def check_safe(prob, exterior, rgb=None):
 
 
 def _sky_lab(rgb, sky):
-    """L*, a*, b* of the sky's pixels; a sample is enough for a median."""
+    """L*, a*, b* of the pixels in `sky`; a sample is enough for a median."""
     pixels = rgb[sky]
     pixels = pixels[::max(1, len(pixels) // 200_000)]
     return cv2.cvtColor(pixels[None].astype(np.float32) / 255, cv2.COLOR_RGB2LAB)[0]
@@ -231,6 +236,10 @@ def _sky_lab(rgb, sky):
 def night_reason(rgb, sky):
     """Why a day sky would be wrong here: a dark sky, or one already in sunset colours. None if neither."""
     lightness, a, b = np.median(_sky_lab(rgb, sky), axis=0)
+    if lightness < MIN_SKY_LIGHTNESS and not sky.all():
+        house = _sky_lab(rgb, ~sky)[:, 0]
+        if np.percentile(house, 95) < MIN_HOUSE_LIGHTNESS:
+            return TOO_DARK                       # the house can't be told from the sky: offer nothing
     if lightness < MIN_SKY_LIGHTNESS:
         return f"sky too dark for a daytime sky ({lightness:.0f}/100); {NIGHT}"
     if a > SUNSET_SKY[0] and b > SUNSET_SKY[1]:
@@ -278,9 +287,15 @@ def edge_strength(rgb):
     """Gradient per pixel at EDGE_SCALE size, the strongest of the three colour channels."""
     sigma = max(rgb.shape[:2]) / EDGE_SCALE
     soft = cv2.GaussianBlur(rgb, (0, 0), sigma) if sigma > 1 else rgb
-    gx = np.abs(cv2.Sobel(soft, cv2.CV_16S, 1, 0)).max(axis=2).astype(np.float32)
-    gy = np.abs(cv2.Sobel(soft, cv2.CV_16S, 0, 1)).max(axis=2).astype(np.float32)
-    return cv2.magnitude(gx, gy) / 8 * max(sigma, 1.0)
+    slopes = [cv2.Sobel(soft, cv2.CV_16S, *axis) for axis in ((1, 0), (0, 1))]
+    out = np.empty(rgb.shape[:2], np.float32)
+
+    def measure(y, end):
+        gx, gy = (sky_blend.high(np.abs(slope[y:end])).astype(np.float32) for slope in slopes)
+        out[y:end] = cv2.magnitude(gx, gy) / 8 * max(sigma, 1.0)
+
+    sky_blend.each(measure, sky_blend.strips(len(rgb)))
+    return out
 
 
 def _enclosed(area, sky):
@@ -394,7 +409,7 @@ def _wide_sky(rgb, confident, k):
     return cv2.resize(sky, (width, height), interpolation=cv2.INTER_LINEAR)
 
 
-def refine_alpha(rgb, prob):
+def refine_alpha(rgb, prob, strength=None):
     """Lower alpha where a pixel near an uncertain edge doesn't look like the nearby sky.
 
     The model sees a 512 px copy, so a thin branch or a roof edge becomes a blurry
@@ -411,12 +426,28 @@ def refine_alpha(rgb, prob):
     no trace in a 512 px mask).
     """
     prob = prob.astype(np.float32)
-    img = rgb.astype(np.float32)
     confident = (prob > CONFIDENT_SKY).astype(np.float32)
     k = max(3, int(LOCAL_SKY_FRACTION * max(prob.shape)) | 1)
     weight = cv2.blur(confident, (k, k))
-    local_sky = cv2.blur(img * confident[:, :, None], (k, k)) / np.maximum(weight, 1e-6)[:, :, None]
-    distance = np.linalg.norm(img - local_sky, axis=2)
+    far = weight <= 1e-3                            # no sure sky close by: compare with a wider area
+    wide = _wide_sky(rgb, confident, 3 * k) if confident.any() and far.any() else None
+    total = np.empty(rgb.shape, np.float32)
+    distance = np.empty(prob.shape, np.float32)
+
+    def weigh(y, end):
+        total[y:end] = rgb[y:end] * confident[y:end, :, None]
+
+    def compare(y, end):
+        local_sky = total[y:end] / np.maximum(weight[y:end], 1e-6)[:, :, None]
+        if wide is not None:
+            np.copyto(local_sky, wide[y:end], where=far[y:end, :, None])
+        away = rgb[y:end] - local_sky
+        distance[y:end] = np.sqrt((away[:, :, 0] ** 2 + away[:, :, 1] ** 2) + away[:, :, 2] ** 2)
+
+    sky_blend.each(weigh, sky_blend.strips(len(rgb)))
+    total = cv2.blur(total, (k, k))
+    sky_blend.each(compare, sky_blend.strips(len(rgb)))
+    del total, wide
     similarity = np.clip(1.0 - distance / SKY_COLOUR_TOLERANCE, 0.0, 1.0)
     lo, hi = REFINE_BAND
     band = ((prob > lo) & (prob < hi)).astype(np.uint8)
@@ -424,9 +455,7 @@ def refine_alpha(rgb, prob):
     alpha = prob.copy()
     alpha[zone] = np.minimum(prob[zone], similarity[zone])
     if confident.any():
-        edges = edge_strength(rgb)
-        far = weight <= 1e-3                        # no sure sky close by: compare with a wider area
-        distance[far] = np.linalg.norm(img[far] - _wide_sky(rgb, confident, 3 * k)[far], axis=1)
+        edges = edge_strength(rgb) if strength is None else strength
         objects = object_area(prob, alpha, edges)
         thinned = (alpha < CONFIDENT_SKY) & ~objects
         filled = (fringe_area(prob, alpha, distance, edges) & ~objects) | cloud_area(prob, thinned, edges)
@@ -487,16 +516,19 @@ def match_lighting(rgb, alpha, sky_rgb, strength=LIGHTING_STRENGTH, kind=None):
         return rgb.copy()
     softened = cv2.GaussianBlur(alpha, (0, 0), max(1., min(alpha.shape) / 350))
     out = rgb.copy()
-    for y in range(0, len(rgb), STRIP_ROWS):
-        section = slice(y, y + STRIP_ROWS)
+
+    def relight(y, end):
+        section = slice(y, end)
         weight = 1 - np.maximum(alpha[section], softened[section])
         if not weight.any():
-            continue
+            return
         lab = cv2.cvtColor(rgb[section].astype(np.float32) / 255, cv2.COLOR_RGB2LAB)
         lab += weight[:, :, None] * delta
         result = cv2.cvtColor(lab, cv2.COLOR_LAB2RGB)
         out[section] = np.clip(np.rint(result * 255), 0, 255).astype(np.uint8)
         np.copyto(out[section], rgb[section], where=(weight == 0)[:, :, None])
+
+    sky_blend.each(relight, sky_blend.strips(len(rgb)))
     return out
 
 
@@ -557,14 +589,15 @@ def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIG
     # After check_safe, which judges the model's own mask: these steps never change which photos qualify.
     faint = sky_blend.FAINT_SKY if trees else sky_blend.CLEAR_FAINT
     joined = sky_blend.open_sky(prob, faint)          # without windows and other islands of "sky"
-    alpha = refine_alpha(rgb, fill_frame_edge(rgb, joined))
+    strength_map = edge_strength(rgb)
+    alpha = refine_alpha(rgb, fill_frame_edge(rgb, joined), strength_map)
     if not (alpha > .5).any():
         return SkyResult(None, False, "No visible sky after edge refinement", fraction)
     edges = sky_blend.Edges(rgb, joined, alpha, faint)
-    cover = sky_blend.coverage(rgb, joined, alpha, edges)
+    cover = sky_blend.coverage(rgb, joined, alpha, edges, strength_map)
     if not (cover > .5).any():
         return SkyResult(None, False, "No visible sky after edge refinement", fraction)
-    del alpha
+    del alpha, strength_map
     height, width = rgb.shape[:2]
     horizon = horizon_row(cover)
     kind = sky_presets.kind(path)
@@ -643,6 +676,7 @@ SHORT_REASONS = (                 # list labels for why a sky was not replaced
     ("top edge", "sky not at top"),
     ("not sure", "scene unsure"),
     (NIGHT, "night or dusk"),
+    (TOO_DARK, "too dark to replace cleanly"),
 )
 
 

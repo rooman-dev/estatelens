@@ -2463,8 +2463,8 @@ class MainWindow(QMainWindow):
                  and self._sky_thread is None and not self._post_timer.isActive())
         ready = ready and self._corrections.get(index, "exterior") == "exterior"
         self.sky_button.setEnabled(ready)
-        self.sky_gallery.setEnabled(ready)
         found = self._sky_cache.get(index)
+        self.sky_gallery.setEnabled(ready and not (found is not None and found.reason == aeroswap.TOO_DARK))
         self.sky_gallery.only("blue-hour" if found is not None and found.night else None)
         sky_found = found is not None and found.can_choose
         self.choose_sky_button.setEnabled(ready and sky_found)
@@ -2526,6 +2526,10 @@ class MainWindow(QMainWindow):
             self.after_caption.setText("After — detected sky highlighted (not replaced)")
             self._sky_display_index = index
             self._sky_display_mode = "mask"
+        if preview.reason == aeroswap.TOO_DARK:
+            self.preview_status.setText(f"{aeroswap.TOO_DARK}. Original output unchanged.")
+            self.update_sky_buttons()
+            return
         choice = " You can still pick a blue-hour sky below." if preview.night else ""
         self.preview_status.setText(f"Sky not replaced: {preview.reason}. Original output unchanged.{choice}")
         self.update_sky_buttons()
