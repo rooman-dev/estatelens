@@ -23,10 +23,10 @@ class SkyGallery(QListWidget):
         self.setAccessibleName("Default batch sky" if batch else "Preview sky presets")
         self.setViewMode(QListWidget.IconMode)
         self.setMovement(QListWidget.Static)
-        self.setIconSize(QSize(160, 90))
-        self.setGridSize(QSize(178, 118))
+        self.setIconSize(QSize(118, 66))
+        self.setGridSize(QSize(130, 92))
         self.setWrapping(batch)
-        self.setFixedHeight(248 if batch else 142)
+        self.setFixedHeight(196 if batch else 114)
         self.setHorizontalScrollMode(QListWidget.ScrollPerPixel)
         self.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         for path in sky_presets.PRESETS:

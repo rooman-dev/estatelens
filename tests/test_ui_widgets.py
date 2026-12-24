@@ -22,9 +22,10 @@ from PySide6.QtGui import QWheelEvent, QFontDatabase, QKeyEvent, QMouseEvent  # 
 
 from ui.compare import CompareCanvas, line_up, qimage_to_rgb, rgb_to_qimage  # noqa: E402
 from ui.main_window import MainWindow, fit_preview, load_thumbnail  # noqa: E402
+from ui.steps import STEPS, Photo, tell  # noqa: E402
 from ui.style import T, apply_theme  # noqa: E402
 from ui.widgets import (  # noqa: E402
-    PIPELINE_STEPS, STEPS_ROLE, AnimatedButton, BracketDelegate, BracketPreviewCard, FolderCard, ProgressBar, SegmentBar, count_photos,
+    PIPELINE_STEPS, STEPS_ROLE, THUMB_ROLE, AnimatedButton, BracketDelegate, FolderCard, ProgressBar, count_photos,
     describe_output, new_pipeline_record, pipeline_summary, update_pipeline_record,
 )
 
@@ -66,21 +67,20 @@ class BracketRowTests(unittest.TestCase):
         row = parse("Bracket 1  (1/50)  — ✓ long_fused.jpg · level · sky kept: scene unsure · web ✓", 0)
         self.assertEqual((row["note"], row["detail"]), ("sky kept: scene unsure", "long_fused.jpg · level · web ✓"))
 
-    def test_compare_button_stays_clear_of_the_note_and_inside_the_row(self):
-        delegate, card = BracketDelegate(), QRectF(6, 1, 300, 0)
-        for note in ("", "sky kept: scene unsure", "sky kept: mask unsure around trees (51%)", "Updating…"):
-            for steps in ((), ("done",) * 10):
-                model = QStandardItemModel()
-                item = QStandardItem(f"Bracket 1  (1/50)  — ✓ long_fused.jpg · {note}")
-                item.setData(0, Qt.UserRole)
-                item.setData((steps, ""), STEPS_ROLE)
-                model.appendRow(item)
-                index, option = model.index(0, 0), QStyleOptionViewItem()
-                card.setHeight(delegate.sizeHint(option, index).height() - 2)
-                button = delegate._compare_rect(card, delegate._parse(index))
-                above = 39 + 16 if note else 37             # the note line, or the exposures line
-                self.assertGreaterEqual(button.top(), card.top() + 9 + above + (12 if steps else 0))
-                self.assertLessEqual(button.bottom(), card.bottom())
+    def test_compare_button_and_scene_tag_do_not_overlap_and_stay_in_the_cell(self):
+        delegate = BracketDelegate()
+        model = QStandardItemModel()
+        item = QStandardItem("Bracket 1  (1/50)  — ✓ long_fused.jpg")
+        item.setData(0, Qt.UserRole)
+        model.appendRow(item)
+        index, option = model.index(0, 0), QStyleOptionViewItem()
+        for room in (150, 300, 500):
+            option.rect.setWidth(room)
+            cell = delegate._cell(QRectF(QPointF(0, 0), delegate.sizeHint(option, index)))
+            button, tag = delegate._compare_rect(cell, delegate._parse(index)), delegate._scene_rect(cell)
+            self.assertTrue(delegate._picture_rect(cell).contains(button))
+            self.assertTrue(cell.contains(tag))
+            self.assertGreater(tag.top(), delegate._picture_rect(cell).bottom() + 38)     # below the two text lines
 
     def test_other_rows(self):
         self.assertEqual(parse("      IMG_0001.CR3", 0), {"kind": "file", "text": "IMG_0001.CR3"})
@@ -145,19 +145,29 @@ class PipelineRecordTests(unittest.TestCase):
         update_pipeline_record(record, "unknown-step", "done", "", 12.0)   # ignored, no error
 
     def test_window_shows_a_live_run(self):
-        """Feed the window the same signals a FuseWorker sends; the row and the Pipeline tab follow."""
+        """Feed the window the same signals a FuseWorker sends; the row and the step strip follow."""
         window = MainWindow()
         try:
             window.brackets = [[{}], [{}]]
             window.bracket_items = [window.add_item("Bracket 1  (1/50)", index=0),
                                     window.add_item("Bracket 2  (1/50)", index=1)]
             window.on_pipeline_run_queued([0, 1])
-            self.assertEqual(window.right_stack.currentIndex(), 1)       # switched to Pipeline
             window.on_pipeline_started(0)
+            cells = window.strip.cells
+            self.assertEqual(cells["sky"].told.result, "Not run")
             window.on_step_changed(0, "straighten", "done", "perspective 2.5 deg")
             window.on_step_changed(0, "sky", "running", "looking for real sky")
             statuses, text = window.bracket_items[0].data(STEPS_ROLE)
             self.assertEqual(window._pipeline[0]["steps"]["straighten"]["note"], "straightened 2.5°")
+            self.assertEqual(cells["straighten"].told.result, "Turned 2.5°")
+            self.assertEqual((cells["sky"].told.status, cells["sky"].told.result), ("running", "Looking for real sky"))
+            self.assertEqual(window._step, "sky")                         # walks along with the run
+            window.pick_step("merge")
+            window.on_step_changed(0, "sky", "done", "kept: interior")
+            window.on_step_changed(0, "web", "running", "resizing")
+            self.assertEqual(window._step, "merge")                       # until the user picks a step
+            self.assertEqual(cells["sky"].told.result, "Indoors, left alone")
+            self.assertTrue(cells["sky"].told.dimmed)
             self.assertTrue(text.startswith("Step 8 of 10 · AeroSwap"))
             self.assertIsNone(window.bracket_items[1].data(STEPS_ROLE)[1] or None)   # queued: no step yet
             window.on_pipeline_bracket_done(0, True, "", None, None)
@@ -166,6 +176,96 @@ class PipelineRecordTests(unittest.TestCase):
             self.assertIsNone(window.bracket_items[1].data(STEPS_ROLE))
         finally:
             window.close()
+
+
+class StepTests(unittest.TestCase):
+    def photo(self, **notes):
+        record = new_pipeline_record(0.0)
+        for step, (status, note) in notes.items():
+            update_pipeline_record(record, step, status, note, 1.0)
+        return Photo(frames=[("Dark", "a"), ("Middle", "b"), ("Bright", "c")], quality=("ok", []),
+                     steps=record["steps"])
+
+    def test_nine_steps_in_the_real_order_three_words_never_invented(self):
+        self.assertEqual([s.name for s in STEPS], ["Exposures", "Check", "Merge", "Straighten", "Colour", "Scene",
+                                                   "Sky", "Match", "Export"])
+        self.assertEqual([s.name for s in STEPS if s.ai], ["Scene", "Sky"])
+        self.assertEqual({r for s in STEPS for r in s.reports}, {sid for sid, _m, _n in PIPELINE_STEPS})
+        fresh = Photo(frames=[("Dark", "a")] * 3, quality=("warn", ["a is blurred"]))
+        self.assertEqual([tell(s.id, fresh).result for s in STEPS],
+                         ["3 exposures", "Warning: a is blurred"] + ["Not run"] * 7)
+        self.assertEqual({tell(s.id, None).result for s in STEPS}, {"Not run"})
+
+    def test_results_in_plain_words(self):
+        for step, report, status, note, words, look in (
+                ("straighten", "straighten", "done", "straightened 1.0°", "Turned 1.0°", "done"),
+                ("straighten", "straighten", "done", "already straight", "Already straight", "idle"),
+                ("straighten", "straighten", "done", "not straightened: too few lines", "Left alone, too few lines", "idle"),
+                ("sky", "sky", "done", "kept: interior", "Indoors, left alone", "idle"),
+                ("sky", "sky", "done", "kept: scene unsure", "Left alone, scene unsure", "idle"),
+                ("sky", "sky", "done", "sky replaced, original kept as *_nosky.jpg", "Sky replaced", "done"),
+                ("match", "tone", "waiting", "runs after the whole shoot", "Waits for the whole shoot", "waiting"),
+                ("match", "tone", "skipped", "off", "Off", "idle"),
+                ("export", "web", "failed", "disk full", "Failed: disk full", "failed")):
+            with self.subTest(step=step, note=note):
+                told = tell(step, self.photo(**{report: (status, note)}))
+                self.assertEqual((told.result, told.status), (words, look))
+
+    def test_merge_is_not_done_while_only_the_alignment_is(self):
+        self.assertEqual(tell("merge", self.photo(align=("done", "frames line up"))).status, "running")
+
+    def test_a_photo_from_an_earlier_session_says_no_preview_saved(self):
+        old = Photo(frames=[("Dark", "a")] * 3, quality=("ok", []), earlier=True, scene="Kitchen 97%",
+                    sliders=(1.5, 1.1), output="a_fused.jpg", web="a_fused_web.jpg")
+        self.assertEqual([tell(s.id, old).result for s in STEPS],
+                         ["3 exposures", "Passed", "No preview saved", "No preview saved", "Contrast 1.5, colour 1.10",
+                          "Kitchen 97%", "No preview saved", "No preview saved", "Web copy saved"])
+
+    def test_before_is_the_previous_steps_true_output(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        frames = [{"path": Path(f"{n}.jpg"), "exposure": t, "f_number": 4, "iso": 100}
+                  for n, t in enumerate((0.01, 0.1, 1))]
+        window.brackets = [frames]
+        window.bracket_items = [window.add_item("Bracket 1  (1/50)", index=0)]
+        record = window._pipeline[0] = new_pipeline_record(0.0)
+        for step, note in (("read", ""), ("align", ""), ("merge", "merged"),
+                           ("straighten", "not straightened: too few lines"),
+                           ("enhance", "x"), ("scene", "exterior"), ("sky", "sky replaced"), ("web", "saved")):
+            update_pipeline_record(record, step, "done", note, 1.0)
+        update_pipeline_record(record, "tone", "skipped", "off", 1.0)
+        for step, level in (("merge", 10), ("enhance", 60), ("sky", 120), ("web", 180)):
+            window.step_previews.put(0, step, np.full((40, 60, 3), level, np.uint8))
+        window._pipeline_focus = window._preview_wanted = 0
+
+        def level(pane):
+            return None if pane._image is None else round(pane._image.pixelColor(5, 5).red(), -1)
+        for step, before, after in (("straighten", 10, 10), ("colour", 10, 60), ("sky", 60, 120),
+                                    ("match", 120, 120), ("export", 120, 180)):
+            window.pick_step(step)
+            self.assertEqual((step, level(window.before_pane), level(window.after_pane)), (step, before, after))
+        window.pick_step("scene")
+        self.assertEqual(level(window.before_pane), 60)
+        self.assertTrue(window.after_column.isHidden())
+        window.pick_step("merge")
+        self.assertEqual(level(window.after_pane), 10)
+        window.step_previews.drop(0, "enhance")            # it ran, but its picture is gone: say so, don't guess
+        window.pick_step("colour")
+        self.assertEqual(window.after_pane.text(), "No preview saved")
+
+    def test_every_old_control_is_on_its_step(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        for step, widgets in {
+                "exposures": [window.half_size], "merge": [window.align], "straighten": [window.straighten],
+                "colour": [window.contrast, window.saturation, window.edit_all_button, window.suggestion_button],
+                "scene": [window.scene_button], "match": [window.tone_sync], "export": [window.web_export],
+                "sky": [window.replace_skies, window.lighting, window.batch_gallery, window.sky_gallery,
+                        window.sky_button, window.photo_button, window.choose_sky_button, window.save_sky_button]}.items():
+            for widget in widgets:
+                self.assertTrue(window.panel.pages[step].isAncestorOf(widget), (step, widget))
+            window.pick_step(step)
+            self.assertEqual([name for name, page in window.panel.pages.items() if not page.isHidden()], [step])
 
 
 class WindowTests(unittest.TestCase):
@@ -234,17 +334,6 @@ class MotionWidgetTests(unittest.TestCase):
         button.setEnabled(False)
         self.assertFalse(button.isEnabled())
 
-    def test_segment_bar_pill_follows_the_checked_button(self):
-        bar = SegmentBar()
-        first, second = QPushButton("Settings"), QPushButton("Pipeline")
-        for b in (first, second):
-            b.setCheckable(True)
-            bar.add_button(b)
-        first.setChecked(True)
-        self.assertEqual(bar._pos.value, 0.0)
-        second.setChecked(True)               # hidden widget: jumps straight there
-        self.assertEqual(bar._pos.value, 1.0)
-
     def test_progress_bar_value_is_unchanged_by_the_animation(self):
         bar = ProgressBar()
         bar.setMaximum(4)
@@ -283,52 +372,35 @@ class NowProcessingTests(unittest.TestCase):
         self.assertLessEqual(max(image.width(), image.height()), 720)
         self.assertGreater(image.height(), image.width())
 
-    def test_card_states(self):
-        card = BracketPreviewCard()
-        self.assertFalse(card.isVisibleTo(None) and card.isVisible())
-        card.set_bracket("Bracket 1 of 3", "a.dng", None, "loading", live=True)
-        self.assertEqual(card.state(), "loading")
-        card.set_bracket("Bracket 1 of 3", "a.dng", QImage(40, 30, QImage.Format_RGB888), "ready", live=True)
-        self.assertEqual(card.state(), "ready")
-        card.clear()
-        self.assertEqual(card.state(), "empty")
-
-    def test_window_shows_the_bracket_being_processed(self):
+    def test_grid_and_strip_show_the_middle_exposure(self):
         frames = []
         for n in range(3):
             path = self.dir / f"f{n}.jpg"
             cv2.imwrite(str(path), np.full((60, 80, 3), 40 * (n + 1), np.uint8))
-            frames.append({"path": path})
+            frames.append({"path": path, "exposure": 0.01 * (n + 1), "f_number": 4, "iso": 100})
         window = MainWindow()
         try:
             window.brackets = [frames]
-            window.bracket_items = []
+            window.bracket_items = [window.add_item("Bracket 1  (1/50)", index=0)]
             window.on_pipeline_run_queued([0])
             window.on_pipeline_started(0)
-            card = window.bracket_card
-            self.assertIn(card.state(), ("loading", "ready"))   # loads off the GUI thread
-            self.assertTrue(card._live)
-            self.assertEqual(card._file, "f1.jpg")              # the middle frame, as the worker uses
-            for _ in range(200):                                 # let the pool thread deliver the picture
-                app.processEvents()
-                if card.state() == "ready":
-                    break
-                QThreadPool.globalInstance().waitForDone(20)
-            self.assertEqual(card.state(), "ready")
-            window.on_pipeline_reset()                           # a new folder: the card goes away
-            self.assertEqual(card.state(), "empty")
+            self.assertTrue(window._thumb_pool.waitForDone(5000))          # loads off the GUI thread
+            app.processEvents()
+            picture = window.bracket_items[0].data(THUMB_ROLE)
+            self.assertAlmostEqual(picture.toImage().pixelColor(5, 5).red(), 80, delta=2)      # the middle frame
+            self.assertIsNotNone(window.strip.cells["exposures"]._image)
+            window.on_pipeline_reset()                                     # a new folder: nothing is left over
+            self.assertIsNone(window.strip.cells["exposures"]._image)
         finally:
             window.close()
 
-    def test_process_button_arrow_only_when_idle(self):
+    def test_process_button_turns_into_cancel(self):
         window = MainWindow()
         try:
-            self.assertEqual(window.process_button._trailing, "arrow")
             window.set_busy(True, processing=True)
-            self.assertIsNone(window.process_button._trailing)
             self.assertEqual(window.process_button.text(), "Cancel")
             window.set_busy(False)
-            self.assertEqual(window.process_button._trailing, "arrow")
+            self.assertEqual(window.process_button.text(), "Process")
         finally:
             window.close()
 
@@ -421,6 +493,7 @@ class CompareTests(unittest.TestCase):
             self.assertEqual(native, (2000, 1000))
             window.results[0] = (path, path)
             window._preview_cache[0] = (small, small, ((2000, 1000), (2000, 1000)))
+            window.whole_button.setChecked(True)      # "First and final": the only view with full-size photos
             window.show_preview(0)
             pane = window.before_pane
             self.assertIsNone(pane.zoom.full)

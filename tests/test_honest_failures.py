@@ -26,7 +26,8 @@ from core.prototype import NO_EXIF_WARNING, unsupported_warning
 from processing import aeroswap, datashield, scenesense
 from ui import messages
 from ui.main_window import FuseSettings, FuseWorker, MainWindow
-from ui.widgets import new_pipeline_record, update_pipeline_record, PipelineView
+from ui.steps import Photo, tell
+from ui.widgets import new_pipeline_record, update_pipeline_record
 
 app = QApplication.instance() or QApplication([])
 EXIFTOOL = shutil.which("exiftool")
@@ -271,23 +272,22 @@ class RunTests(TempFolder):
         self.low_memory([False] * 4)
         move_slider()
 
-    def test_slider_on_an_uncached_photo_updates_its_row_and_leaves_the_tab_alone(self):
+    def test_slider_on_an_uncached_photo_updates_its_row_and_leaves_the_step_alone(self):
         self.scan(1)
         self.assertEqual(self.process(), ["done"])
         w, seen = self.window, []
         w._fused_cache.clear()
-        w.settings_tab.click()
+        w.pick_step("straighten")
         w.list.setCurrentItem(w.bracket_items[0])
         w.contrast.setValue(250)
         w._post_timer.stop()
         real = self.sky.return_value
-        self.sky.side_effect = lambda *a, **k: seen.append((w.bracket_items[0].text(), w.right_stack.currentIndex())) or real
+        self.sky.side_effect = lambda *a, **k: seen.append((w.bracket_items[0].text(), w._step)) or real
         w.run_post_queue()
         self.settle()
         self.assertEqual(len(seen), 1)
         self.assertTrue(seen[0][0].endswith(" · Updating…"), seen)
-        self.assertEqual((seen[0][1], w.right_stack.currentIndex()), (0, 0))
-        self.assertTrue(w.settings_tab.isChecked())
+        self.assertEqual((seen[0][1], w._step), ("straighten", "straighten"))
         self.assertEqual(self.state(0), "done")
         self.assertNotIn("Updating", w.bracket_items[0].text())
 
@@ -648,14 +648,14 @@ class MessageTests(unittest.TestCase):
         self.assertEqual(messages.run_summary(10, 2, 1), "10 processed, 2 with problems, 1 failed")
         self.assertEqual(messages.run_summary(3, 0, 0), "3 processed")
 
-    def test_pipeline_header_is_not_red_for_an_optional_step(self):
-        view, record = PipelineView(), new_pipeline_record(0.0)
+    def test_a_failed_optional_step_is_only_red_on_that_step(self):
+        record = new_pipeline_record(0.0)
+        for step in ("merge", "enhance"):
+            update_pipeline_record(record, step, "done", "ok", 1.0)
         update_pipeline_record(record, "sky", "failed", "x", 1.0)
-        record["t1"], record["ok"] = 2.0, True
-        view.set_record("Bracket 1", record)
-        self.assertTrue(view._headline(3.0)[0].startswith("Done with problems (AeroSwap)"))
-        record["ok"] = False
-        self.assertTrue(view._headline(3.0)[0].startswith("Failed"))
+        photo = Photo(steps=record["steps"])
+        self.assertEqual((tell("sky", photo).status, tell("sky", photo).result), ("failed", "Failed: x"))
+        self.assertEqual(tell("colour", photo).status, "done")
 
 
 class UnsupportedTests(TempFolder):

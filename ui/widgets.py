@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QByteArray, QEasingCurve, QEvent, QPoint, QPointF, QRectF, QSize, Qt, QTimer, QUrl, QVariantAnimation, Signal,
+    QByteArray, QEasingCurve, QEvent, QPoint, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, QUrl, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen,
@@ -449,80 +449,23 @@ class AnimatedButton(QPushButton):
                          icon_pixmap(self._trailing, text.name(), 16))
 
 
-class SegmentBar(QWidget):
-    """A row of checkable buttons on a pill track, with a gold pill behind the checked one.
-
-    The buttons stay ordinary QPushButtons (add them with add_button and group them in a
-    QButtonGroup as before); this widget only paints the track and slides the pill to
-    whichever button is checked.
-    """
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._buttons = []
-        self._pos = Tween(self, curve=EASE_IO)     # fractional index of the checked button
-        self._row = QHBoxLayout(self)
-        self._row.setContentsMargins(4, 4, 4, 4)
-        self._row.setSpacing(4)
-
-    def add_button(self, button):
-        index = len(self._buttons)
-        self._buttons.append(button)
-        self._row.addWidget(button, 1)
-        button.toggled.connect(lambda on, i=index: on and self._slide_to(i))
-        button.installEventFilter(self)
-        if button.isChecked():
-            self._pos.set(index)
-
-    def _slide_to(self, index):
-        if self.isVisible():
-            self._pos.to(float(index), motion.SLIDE)
-        else:
-            self._pos.set(float(index))
-
-    def eventFilter(self, obj, event):
-        if event.type() in (QEvent.FocusIn, QEvent.FocusOut):
-            self.update()
-        return False
-
-    def _pill(self):
-        if not self._buttons:
-            return QRectF()
-        pos = max(0.0, min(len(self._buttons) - 1.0, self._pos.value))
-        lo, hi = int(math.floor(pos)), int(math.ceil(pos))
-        a, b = QRectF(self._buttons[lo].geometry()), QRectF(self._buttons[hi].geometry())
-        t = pos - lo
-        return QRectF(a.x() + (b.x() - a.x()) * t, a.y(), a.width() + (b.width() - a.width()) * t, a.height())
-
-    def paintEvent(self, _event):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        track = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        p.setPen(QPen(QColor(T.BORDER), 1))
-        p.setBrush(QColor(T.APP))
-        p.drawRoundedRect(track, track.height() / 2, track.height() / 2)
-        pill = self._pill()
-        if not pill.isNull():
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(T.ACCENT))
-            p.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
-        for button in self._buttons:
-            if button.hasFocus():
-                p.setPen(QPen(QColor(T.ACCENT_HOVER), 2))
-                p.setBrush(Qt.NoBrush)
-                r = QRectF(button.geometry()).adjusted(1, 1, -1, -1)
-                p.drawRoundedRect(r, r.height() / 2, r.height() / 2)
-
 # --- bracket list -------------------------------------------------------------
 
 class BracketList(QListWidget):
-    """The bracket list, with a friendly empty state instead of a blank panel."""
+    """The shoot as a grid of thumbnails, with a friendly empty state instead of a blank panel.
+
+    The window still adds one row per bracket, one per file and one per warning. File rows are
+    hidden (their names are in the Exposures step and the tooltip); a warning takes a whole line.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setFlow(QListWidget.LeftToRight)
+        self.setWrapping(True)
+        self.setResizeMode(QListWidget.Adjust)
         self.setItemDelegate(BracketDelegate(self))
         # Hover fades in and out per row instead of snapping; the delegate reads hover_level().
         self._hover_row = -1
@@ -533,6 +476,14 @@ class BracketList(QListWidget):
         self._tick.timeout.connect(self._advance)
         self._button_row = -1                     # row whose Compare button the mouse is over
         self._button = Tween(self.viewport())     # that button's hover, 0..1
+
+    def room(self):
+        """Width for the cells, the same with and without a scroll bar."""
+        return self.width() - self.verticalScrollBar().sizeHint().width() - 6
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.scheduleDelayedItemsLayout()         # the cells share the new width
 
     def compare_hover(self, row):
         return self._button.value if row == self._button_row else 0.0
@@ -623,40 +574,45 @@ UPDATING = "Updating…"                          # row note while a slider chan
 
 
 class BracketDelegate(QStyledItemDelegate):
-    """Paints the rows MainWindow adds, without changing their text or data.
+    """Paints one bracket as a cell: its picture, its name and state, and one line that matters.
 
     MainWindow still writes plain text into each row ("Bracket 2  (-2 EV, 0 EV)  — ✓ out.jpg · web ✓").
-    This delegate reads that text and lays it out: a title with a status pill, the exposures
-    underneath, and the result line under that. File rows are drawn small and indented; warning
-    and error rows get their colour and an icon. Hovering a row shows its full text.
+    This delegate reads that text: `_parse` splits it, and paint shows the problem, the quality
+    warning or the current step, whichever comes first. Hovering a cell shows the full text.
     """
 
-    PAD = 10
-    COMPARE_W, COMPARE_H = 96, 26
+    CELL = 138                          # smallest cell width; the grid fits as many as it can
+    PICTURE = 0.66                      # picture height for its width
+    COMPARE_W, COMPARE_H = 68, 22
     sceneClicked = Signal(int)
-
-    def _scene_rect(self, rect):
-        return QRectF(rect.left() + 14, rect.bottom() - 29, rect.width() - 24, 23)
-
     compareClicked = Signal(int)        # bracket index: its Compare button was clicked
 
-    def _compare_rect(self, rect, row):
-        """Where a finished bracket's Compare button sits; rect is the row's rounded card."""
+    @staticmethod
+    def _cell(rect):
+        return QRectF(rect).adjusted(3, 3, -3, -3)
+
+    def _picture_rect(self, cell):
+        return QRectF(cell.left() + 4, cell.top() + 4, cell.width() - 8, round((cell.width() - 8) * self.PICTURE))
+
+    def _scene_rect(self, cell):
+        return QRectF(cell.left() + 4, cell.bottom() - 22, cell.width() - 8, 20)
+
+    def _compare_rect(self, cell, row):
+        """Where a finished bracket's Compare button sits: on the lower right of its picture."""
         if row.get("kind") != "header" or row.get("state") not in ("done", "problem"):
             return QRectF()
-        inner = rect.adjusted(self.PAD + 4, 9, -self.PAD, -8)
-        line_top = inner.top() + 39 + (12 if row["steps"] else 0) + (18 if row["note"] else 0)
-        return QRectF(inner.right() - self.COMPARE_W, line_top, self.COMPARE_W, self.COMPARE_H)
+        picture = self._picture_rect(cell)
+        return QRectF(picture.right() - self.COMPARE_W - 4, picture.bottom() - self.COMPARE_H - 4,
+                      self.COMPARE_W, self.COMPARE_H)
 
     def compare_rect_for(self, option_rect, index):
-        return self._compare_rect(QRectF(option_rect).adjusted(6, 1, -6, -1), self._parse(index))
+        return self._compare_rect(self._cell(option_rect), self._parse(index))
 
     def editorEvent(self, event, model, option, index):
         kind = event.type()
         if kind in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick):
-            card = QRectF(option.rect).adjusted(6, 1, -6, -1)
             if (event.button() == Qt.LeftButton and index.data(SCENE_ROLE)
-                    and self._scene_rect(card).contains(event.position())):
+                    and self._scene_rect(self._cell(option.rect)).contains(event.position())):
                 if kind == QEvent.MouseButtonRelease:
                     self.sceneClicked.emit(int(index.data(Qt.UserRole)))
                 return True
@@ -718,22 +674,11 @@ class BracketDelegate(QStyledItemDelegate):
                 "quality": quality, "scene": index.data(SCENE_ROLE)}
 
     def sizeHint(self, option, index):
-        row = self._parse(index)
-        width = option.rect.width() or 280
-        if row["kind"] == "file":
-            return QSize(width, 24)
-        if row["kind"] in ("warning", "error"):
-            return QSize(width, 34)
-        height = 54 + (29 if row["scene"] else 0)
-        if row["steps"]:
-            height += 12                       # the step strip
-        if row["note"]:
-            height += 18
-        if row["detail"] or row["current"]:
-            height += 18
-        if row["state"] in ("done", "problem"):
-            height += 10                       # room for the Compare button
-        return QSize(width, height)
+        room = self.parent().room() if isinstance(self.parent(), BracketList) else option.rect.width() or 300
+        if self._parse(index)["kind"] != "header":
+            return QSize(room, 34)
+        width = room // max(1, room // self.CELL)
+        return QSize(width, round((width - 14) * self.PICTURE) + 74)
 
     def helpEvent(self, event, view, option, index):
         if event is not None and index.isValid():
@@ -746,175 +691,107 @@ class BracketDelegate(QStyledItemDelegate):
         row = self._parse(index)
         p.save()
         p.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(option.rect).adjusted(6, 1, -6, -1)
+        cell = self._cell(option.rect)
+        if row["kind"] != "header":
+            self._paint_notice(p, cell, row, option.font)
+            p.restore()
+            return
         selected = bool(option.state & QStyle.State_Selected)
         level_of = getattr(option.widget, "hover_level", None)
         hover = level_of(index.row()) if level_of else (1.0 if option.state & QStyle.State_MouseOver else 0.0)
-        if selected or hover > 0:
-            p.setPen(Qt.NoPen)
-            if selected:
-                p.setBrush(QColor(T.ACCENT_SOFT))
-            else:
-                ground = QColor(T.RAISED)
-                ground.setAlphaF(hover)
-                p.setBrush(ground)
-            p.drawRoundedRect(rect, T.RADIUS, T.RADIUS)
-        if selected:
-            p.setBrush(QColor(T.ACCENT_TEXT))
-            p.drawRoundedRect(QRectF(rect.left(), rect.top() + 6, 3, rect.height() - 12), 1.5, 1.5)
+        p.setPen(QPen(QColor(T.ACCENT), 1) if selected else Qt.NoPen)
+        p.setBrush(QColor(T.ACCENT_SOFT) if selected else blend(T.PANEL, T.HOVER, hover * 0.6))
+        p.drawRoundedRect(cell.adjusted(0.5, 0.5, -0.5, -0.5), T.RADIUS, T.RADIUS)
 
-        base = QFont(option.font)
-        kind = row["kind"]
-        if kind == "file":
-            self._paint_file(p, rect, row, base)
-        elif kind in ("warning", "error"):
-            self._paint_notice(p, rect, row, base)
+        picture = self._picture_rect(cell)
+        pixmap = index.data(THUMB_ROLE)
+        if pixmap is not None:
+            size = QSizeF(pixmap.size())
+            part = QSizeF(picture.size()).scaled(size, Qt.KeepAspectRatio)      # fill the cell, cut the rest
+            source = QRectF((size.width() - part.width()) / 2, (size.height() - part.height()) / 2,
+                            part.width(), part.height())
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            p.setOpacity(0.35 if row["state"] == "skipped" else 1.0)
+            p.drawPixmap(picture, pixmap, source)
+            p.setOpacity(1.0)
         else:
+            p.setPen(QColor(T.BORDER))
+            p.setBrush(Qt.NoBrush)
+            p.drawRect(picture)
+
+        x, width = picture.left() + 2, picture.width() - 4
+        title, small = QFont(option.font), QFont(option.font)
+        title.setPixelSize(12)
+        title.setWeight(QFont.DemiBold)
+        small.setPixelSize(12)
+        state, colour = self._STATES[row["state"]]
+        state_w = QFontMetrics(small).horizontalAdvance(state)
+        line = QRectF(x, picture.bottom() + 4, width, 17)
+        p.setFont(small)
+        p.setPen(QColor(colour))
+        p.drawText(line, Qt.AlignRight | Qt.AlignVCenter, state)
+        p.setFont(title)
+        p.setPen(QColor(T.TEXT))
+        p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter,
+                   QFontMetrics(title).elidedText(row["title"], Qt.ElideRight, int(width - state_w - 6)))
+
+        text, colour = self._line(row)
+        p.setFont(small)
+        p.setPen(QColor(colour))
+        p.drawText(line.translated(0, 18), Qt.AlignLeft | Qt.AlignVCenter,
+                   QFontMetrics(small).elidedText(text, Qt.ElideRight, int(width)))
+        if row["scene"]:
+            tag = self._scene_rect(cell)
+            p.setPen(QColor(T.TEXT_2))
+            p.drawText(tag.adjusted(2, 0, -14, 0), Qt.AlignLeft | Qt.AlignVCenter,
+                       QFontMetrics(small).elidedText(row["scene"], Qt.ElideRight, int(tag.width() - 18)))
+            p.setPen(QPen(QColor(T.TEXT_2), 1.3))
+            c = QPointF(tag.right() - 7, tag.center().y())
+            p.drawLine(c + QPointF(-3.5, -1.5), c + QPointF(0, 2))
+            p.drawLine(c + QPointF(0, 2), c + QPointF(3.5, -1.5))
+
+        button = self._compare_rect(cell, row)
+        if not button.isNull():
             hover_of = getattr(option.widget, "compare_hover", None)
-            self._button_hover = hover_of(index.row()) if hover_of else 0.0
-            self._paint_header(p, rect, row, base)
+            h = hover_of(index.row()) if hover_of else 0.0
+            p.setPen(QPen(QColor(T.BORDER), 1))
+            p.setBrush(blend(T.PANEL, T.ACCENT, h))
+            p.drawRoundedRect(button.adjusted(0.5, 0.5, -0.5, -0.5), T.RADIUS, T.RADIUS)
+            p.setPen(blend(T.TEXT, T.ACCENT_INK, h))
+            p.drawText(button, Qt.AlignCenter, "Compare")
         p.restore()
 
-    def _paint_file(self, p, rect, row, base):
-        font = QFont(base)
-        font.setPixelSize(12)
-        p.setFont(font)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(T.BORDER_STRONG))
-        p.drawEllipse(QPointF(rect.left() + 22, rect.center().y()), 2.2, 2.2)
-        p.setPen(QColor(T.TEXT_2))
-        text_rect = rect.adjusted(32, 0, -self.PAD, 0)
-        p.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft,
-                   QFontMetrics(font).elidedText(row["text"], Qt.ElideMiddle, int(text_rect.width())))
+    _STATES = {
+        "ready": ("Ready", T.TEXT_2), "working": ("Working", T.TEXT), "done": ("Done", T.TEXT),
+        "problem": ("Problem", T.WARNING), "failed": ("Failed", T.DANGER), "skipped": ("Skipped", T.DANGER),
+    }
+
+    @staticmethod
+    def _line(row):
+        """The one line under the name, and its colour: what the user should know first."""
+        if row["current"]:
+            return row["current"], T.TEXT
+        if row["state"] in ("failed", "skipped"):
+            return row["detail"], T.DANGER
+        if row["state"] == "problem":
+            return row["detail"], T.WARNING
+        if row["note"]:
+            return row["note"], T.TEXT if row["note"] == UPDATING else T.WARNING
+        for text in (row["detail"], row["sub"]):
+            if text.startswith("⚠"):
+                return text, T.WARNING
+        return row["sub"].strip("()"), T.TEXT_2
 
     def _paint_notice(self, p, rect, row, base):
         colour = T.WARNING if row["kind"] == "warning" else T.DANGER
-        p.drawPixmap(int(rect.left() + self.PAD), int(rect.center().y() - 7), icon_pixmap("alert", colour, 14))
+        p.drawPixmap(int(rect.left() + 4), int(rect.center().y() - 7), icon_pixmap("alert", colour, 14))
         font = QFont(base)
         font.setPixelSize(12)
         p.setFont(font)
         p.setPen(QColor(colour))
-        text_rect = rect.adjusted(self.PAD + 22, 0, -self.PAD, 0)
+        text_rect = rect.adjusted(24, 0, -4, 0)
         p.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft,
                    QFontMetrics(font).elidedText(row["text"], Qt.ElideRight, int(text_rect.width())))
-
-    _PILLS = {
-        "ready": ("Ready", T.TEXT_2, T.HOVER),
-        "working": ("Working", T.ACCENT_TEXT, T.ACCENT_SOFT),
-        "done": ("Done", T.SUCCESS, T.SUCCESS_SOFT),
-        "problem": ("Done with problems", T.WARNING, T.WARNING_SOFT),
-        "failed": ("Failed", T.DANGER, T.DANGER_SOFT),
-        "skipped": ("Skipped", T.TEXT_2, T.HOVER),
-    }
-    _QUALITY = {
-        "ok": ("OK", T.SUCCESS, T.SUCCESS_SOFT),
-        "warn": ("Warning", T.WARNING, T.WARNING_SOFT),
-        "reject": ("Rejected", T.DANGER, T.DANGER_SOFT),
-    }
-
-    @staticmethod
-    def _paint_pill(p, style, right, top, font):
-        """One rounded tag ending at `right`; returns its width."""
-        label, fg, bg = style
-        width = QFontMetrics(font).horizontalAdvance(label) + 16
-        pill = QRectF(right - width, top, width, 18)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(bg))
-        p.drawRoundedRect(pill, T.RADIUS, T.RADIUS)
-        p.setFont(font)
-        p.setPen(QColor(fg))
-        p.drawText(pill, Qt.AlignCenter, label)
-        return width
-
-    def _paint_header(self, p, rect, row, base):
-        inner = rect.adjusted(self.PAD + 4, 9, -self.PAD, -8)
-
-        if row["scene"]:
-            tag = self._scene_rect(rect)
-            p.setBrush(QColor(T.HOVER))
-            p.setPen(Qt.NoPen)
-            p.drawRoundedRect(tag, 5, 5)
-            p.setFont(label_font(12, base))
-            p.setPen(QColor(T.ACCENT_TEXT))
-            p.drawText(tag.adjusted(8, 0, -20, 0), Qt.AlignLeft | Qt.AlignVCenter, row["scene"])
-            p.setPen(QPen(QColor(T.ACCENT_TEXT), 1.5))
-            c = QPointF(tag.right() - 13, tag.center().y())
-            p.drawLine(c + QPointF(-4, -2), c + QPointF(0, 2))
-            p.drawLine(c + QPointF(0, 2), c + QPointF(4, -2))
-
-        # Status pill, top right.
-        pill_font = QFont(base)
-        pill_font.setPixelSize(11)
-        pill_font.setWeight(QFont.Bold)
-        pill_w = self._paint_pill(p, self._PILLS[row["state"]], inner.right(), inner.top(), pill_font)
-        # The quality gate's verdict sits under it, at the end of the exposures line.
-        quality = self._QUALITY.get(row["quality"])
-        quality_w = self._paint_pill(p, quality, inner.right(), inner.top() + 20, pill_font) + 8 if quality else 0
-
-        # Title.
-        title_font = display_font(14, QFont.Bold, base)
-        p.setFont(title_font)
-        p.setPen(QColor(T.TEXT))
-        p.drawText(QRectF(inner.left(), inner.top(), inner.width() - pill_w - 8, 18),
-                   Qt.AlignVCenter | Qt.AlignLeft, row["title"])
-
-        # Exposures (and any per-bracket warning), then the result line.
-        small = QFont(base)
-        small.setPixelSize(12)
-        fm = QFontMetrics(small)
-        p.setFont(small)
-        p.setPen(QColor(T.TEXT_2))
-        sub_w = inner.width() - quality_w
-        p.drawText(QRectF(inner.left(), inner.top() + 21, sub_w, 16), Qt.AlignVCenter | Qt.AlignLeft,
-                   fm.elidedText(row["sub"], Qt.ElideRight, int(sub_w)))
-        line_top = inner.top() + 39
-        if row["steps"]:
-            # One segment per pipeline step, coloured by how that step went.
-            gap, count = 3.0, len(row["steps"])
-            seg_w = (inner.width() - gap * (count - 1)) / count
-            p.setPen(Qt.NoPen)
-            for n, status in enumerate(row["steps"]):
-                p.setBrush(QColor(_STEP_COLOURS.get(status, _STEP_COLOURS["pending"])[0]
-                                  if status != "pending" else T.HOVER))
-                p.drawRoundedRect(QRectF(inner.left() + n * (seg_w + gap), inner.top() + 42, seg_w, 4), 2, 2)
-            line_top += 12
-        if row["note"]:
-            p.setPen(QColor(T.ACCENT_TEXT if row["note"] == UPDATING else T.WARNING))
-            p.drawText(QRectF(inner.left(), line_top, inner.width(), 16), Qt.AlignVCenter | Qt.AlignLeft,
-                       fm.elidedText(row["note"], Qt.ElideRight, int(inner.width())))
-            line_top += 18
-        text = row["current"] or row["detail"]
-        button = self._compare_rect(rect, row)
-        text_w = inner.width() - (button.width() + 10 if not button.isNull() else 0)
-        if text:
-            # TEXT_2, not TEXT_3: on a selected row TEXT_3 drops below 4.5:1 contrast.
-            p.setPen(QColor(T.ACCENT_TEXT if row["current"] else
-                            T.DANGER if row["state"] in ("failed", "skipped") else
-                            T.WARNING if row["state"] == "problem" else T.TEXT_2))
-            if not button.isNull():
-                line_top = button.center().y() - 8      # on one line with the button
-            p.drawText(QRectF(inner.left(), line_top, text_w, 16), Qt.AlignVCenter | Qt.AlignLeft,
-                       fm.elidedText(text, Qt.ElideRight, int(text_w)))
-        if not button.isNull():
-            self._paint_compare(p, button, base)
-
-    def _paint_compare(self, p, button, base):
-        """The Compare pill: gold outline at rest, solid gold with dark ink on hover."""
-        h = getattr(self, "_button_hover", 0.0)
-        body = button.translated(0, -1.0 * h)
-        p.setPen(QPen(blend(T.ACCENT_PRESSED, T.ACCENT, h), 1))
-        p.setBrush(blend(T.ACCENT_SOFT, T.ACCENT, h))
-        p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), body.height() / 2, body.height() / 2)
-        ink = blend(T.ACCENT_TEXT, T.ACCENT_INK, h)
-        font = QFont(base)
-        font.setPixelSize(12)
-        font.setWeight(QFont.Bold)
-        p.setFont(font)
-        label_w = QFontMetrics(font).horizontalAdvance("Compare")
-        x = body.center().x() - (label_w + 20) / 2
-        p.drawPixmap(QPointF(x, body.center().y() - 7), icon_pixmap("compare", ink.name(), 14))
-        p.setPen(ink)
-        p.drawText(QRectF(x + 20, body.top(), label_w + 2, body.height()), Qt.AlignLeft | Qt.AlignVCenter, "Compare")
 
 
 # --- folder cards -------------------------------------------------------------
@@ -960,7 +837,7 @@ def describe_output(folder):
 
 
 class FolderCard(QAbstractButton):
-    """A large clickable card for choosing a folder, and a drop target for one.
+    """A button for choosing a folder that also shows it, and a drop target for one.
 
     It is a button: clicked, setEnabled, setShortcut and focus work as on QPushButton, so the
     window connects it exactly like the old "Choose…" buttons. setText(path) shows a folder
@@ -971,7 +848,7 @@ class FolderCard(QAbstractButton):
     """
 
     folderDropped = Signal(str)
-    HEIGHT = 100
+    HEIGHT = 44
 
     def __init__(self, caption, icon_name, empty_title, empty_hint, disabled_hint="", describe=None,
                  parent=None):
@@ -994,7 +871,7 @@ class FolderCard(QAbstractButton):
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self.setFixedHeight(self.HEIGHT)
         self.setAccessibleName(caption)
-        self._hover = Tween(self)                  # lifts the card 2 px with a soft shadow
+        self._hover = Tween(self)
         self._press = Tween(self)
         self.pressed.connect(lambda: self._press.to(1.0, motion.PRESS))
         self.released.connect(lambda: self._press.to(0.0, motion.HOVER_IN))
@@ -1016,13 +893,13 @@ class FolderCard(QAbstractButton):
         self.setText(self._path)
 
     def sizeHint(self):
-        return QSize(260, self.HEIGHT)
+        return QSize(250, self.HEIGHT)
 
     # --- the open-in-Explorer button inside the card ---
     def _open_rect(self):
         if not self._path:
             return QRectF()
-        return QRectF(self.width() - 12 - 30, (self.height() - 30) / 2, 30, 30)
+        return QRectF(self.width() - 34, (self.height() - 30) / 2, 30, 30)
 
     def hitButton(self, pos):
         return self.rect().contains(pos) and not self._open_rect().contains(QPointF(pos))
@@ -1103,109 +980,43 @@ class FolderCard(QAbstractButton):
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        enabled = self.isEnabled()
-        h = self._hover.value if enabled else 0.0
-        pr = self._press.value if enabled else 0.0
-        ring = h * (0.0 if self._hover_open else 1.0)     # the border lights up, except over the open button
-        filled = bool(self._path)
-        rect = QRectF(self.rect()).adjusted(1, 4, -1, -4)
-
-        # A soft shadow that grows as the card lifts.
-        if h > 0.01 and self._drag is None:
-            p.setPen(Qt.NoPen)
-            for spread, alpha in ((0, 60), (2, 30), (4, 14)):
-                p.setBrush(QColor(0, 0, 0, round(alpha * h * (1 - 0.5 * pr))))
-                p.drawRoundedRect(rect.adjusted(-spread + 1, 2 - spread / 2, spread - 1, 1 + spread / 2),
-                                  T.RADIUS_LG + spread, T.RADIUS_LG + spread)
-        p.translate(0, -3.0 * h + 1.5 * pr)          # the reference's cards rise 3 px
-
-        # Card ground and border: solid when a folder is set, dashed while empty.
-        if self._drag == "accept":
-            ground, border, style = QColor(T.ACCENT_SOFT), QColor(T.ACCENT_TEXT), Qt.SolidLine
-        elif filled:
-            ground = blend(blend(T.RAISED, T.HOVER, h), T.PRESSED, pr)
-            border, style = blend(T.BORDER_STRONG, T.ACCENT_TEXT, ring), Qt.SolidLine
-        else:
-            ground = blend(T.PANEL, T.RAISED, h)
-            border, style = blend(T.BORDER_STRONG, T.ACCENT_TEXT, ring), Qt.DashLine
-        pen = QPen(border, 1.5 if self._drag == "accept" else 1, style)
-        if style == Qt.DashLine:
-            pen.setDashPattern([4, 3])
-        p.setPen(pen)
-        p.setBrush(ground)
-        p.drawRoundedRect(rect, T.RADIUS_LG, T.RADIUS_LG)
-        if self.hasFocus():
-            p.setPen(QPen(QColor(T.ACCENT_TEXT), 2))
-            p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(rect.adjusted(1, 1, -1, -1), T.RADIUS_LG - 1, T.RADIUS_LG - 1)
-
-        if not enabled:
-            p.setOpacity(0.5)
-
-        # Icon tile.
-        tile = QRectF(14, (self.height() - 44) / 2, 44, 44)
-        active = filled or self._drag == "accept"
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(T.ACCENT_SOFT) if active else blend(T.HOVER, T.ACCENT_SOFT, h))
-        p.drawRoundedRect(tile, 9, 9)
-        icon_name = "drop" if self._drag == "accept" else self._icon_name
-        p.drawPixmap(int(tile.center().x() - 11), int(tile.center().y() - 11),
-                     icon_pixmap(icon_name, T.ACCENT_TEXT if (active or h > 0.5) else T.TEXT_2, 22))
-
-        # Open-in-Explorer button.
-        right = self.width() - 14
-        open_rect = self._open_rect()
-        if filled and not open_rect.isNull():
-            if self._hover_open and enabled:
+        enabled, filled = self.isEnabled(), bool(self._path)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        line = QColor(T.ACCENT if self._drag == "accept" or self.hasFocus() else T.BORDER)
+        p.setPen(QPen(line, 1, Qt.SolidLine if filled or self._drag else Qt.DashLine))
+        p.setBrush(blend(blend(T.RAISED, T.HOVER, self._hover.value if enabled else 0.0), T.PRESSED, self._press.value))
+        p.drawRoundedRect(rect, T.RADIUS, T.RADIUS)
+        right = rect.right() - 10
+        if filled:
+            box = self._open_rect()
+            if self._hover_open:
+                p.setPen(Qt.NoPen)
                 p.setBrush(QColor(T.PRESSED))
-                p.drawRoundedRect(open_rect, 7, 7)
-            p.drawPixmap(int(open_rect.center().x() - 8), int(open_rect.center().y() - 8),
+                p.drawRoundedRect(box, T.RADIUS, T.RADIUS)
+            p.drawPixmap(int(box.center().x() - 8), int(box.center().y() - 8),
                          icon_pixmap("external", T.TEXT if self._hover_open else T.TEXT_2, 16))
-            right = open_rect.left() - 8
+            right = box.left() - 6
 
-        x = tile.right() + 14
-        width = right - x
-        caption_font = label_font(12, self.font())
-        title_font = display_font(15, QFont.Bold, self.font())
-        small_font = QFont(self.font())
-        small_font.setPixelSize(12)
-        top = (self.height() - 77) / 2 if (self._path and self._drag is None) else (self.height() - 58) / 2
-
-        # Line 1: caption, e.g. INPUT FOLDER.
-        p.setFont(caption_font)
-        p.setPen(QColor(T.ACCENT_TEXT if self._drag == "accept" else T.TEXT_3))
-        p.drawText(QRectF(x, top, width, 16), Qt.AlignLeft | Qt.AlignVCenter, self._caption)
-
-        # Line 2: the folder name, or what to do.
+        meta, ok = self._meta
         if self._drag == "accept":
-            title, sub = "Drop to use this folder", "Release to choose it"
+            title, sub = "Drop to use this folder", self._caption
         elif filled:
-            title, sub = Path(self._path).name or self._path, self._path
-        elif not enabled:
-            title, sub = self._empty_title, self._disabled_hint
+            title, sub = Path(self._path).name or self._path, f"{self._caption} · {meta}" if meta else self._caption
         else:
-            title, sub = self._empty_title, self._empty_hint
-        p.setFont(title_font)
-        p.setPen(QColor(T.TEXT))
-        p.drawText(QRectF(x, top + 18, width, 22), Qt.AlignLeft | Qt.AlignVCenter,
-                   QFontMetrics(title_font).elidedText(title, Qt.ElideMiddle, int(width)))
-
-        # Line 3: the full location (shortened in the middle so the drive and the end stay), or a hint.
-        fm = QFontMetrics(small_font)
-        p.setFont(small_font)
-        p.setPen(QColor(T.TEXT_2 if filled and self._drag is None else T.TEXT_3))
-        p.drawText(QRectF(x, top + 41, width, 17), Qt.AlignLeft | Qt.AlignVCenter,
-                   fm.elidedText(sub, Qt.ElideMiddle if filled else Qt.ElideRight, int(width)))
-
-        # Line 4: what is in the folder, with a green (fine) or amber (look at this) dot.
-        meta_text, ok = self._meta
-        if filled and self._drag is None and meta_text:
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(T.SUCCESS if ok else T.WARNING))
-            p.drawEllipse(QPointF(x + 3.5, top + 68.5), 3, 3)
-            p.setPen(QColor(T.TEXT_2 if ok else T.WARNING))
-            p.drawText(QRectF(x + 13, top + 60, width - 13, 17), Qt.AlignLeft | Qt.AlignVCenter,
-                       fm.elidedText(meta_text, Qt.ElideRight, int(width - 13)))
+            title, sub = self._empty_title, self._empty_hint if enabled else self._disabled_hint
+        x, width = 10, right - 10
+        bold, small = QFont(self.font()), QFont(self.font())
+        bold.setPixelSize(13)
+        bold.setWeight(QFont.DemiBold)
+        small.setPixelSize(12)
+        p.setFont(bold)
+        p.setPen(QColor(T.TEXT if enabled or filled else T.TEXT_OFF))
+        p.drawText(QRectF(x, 5, width, 17), Qt.AlignLeft | Qt.AlignVCenter,
+                   QFontMetrics(bold).elidedText(title, Qt.ElideMiddle, int(width)))
+        p.setFont(small)
+        p.setPen(QColor(T.TEXT_2 if ok else T.WARNING))
+        p.drawText(QRectF(x, 22, width, 17), Qt.AlignLeft | Qt.AlignVCenter,
+                   QFontMetrics(small).elidedText(sub, Qt.ElideRight, int(width)))
 
 
 # --- pipeline: the steps one bracket goes through -------------------------------
@@ -1223,22 +1034,10 @@ PIPELINE_STEPS = (
     ("web", "DataShield", "Web export"),
     ("tone", "ToneSync", "Match tone across the shoot"),
 )
-OPTIONAL_STEPS = ("sky", "web", "tone")     # when one of these fails, the photo itself is still there
-_OUT_BACK = QEasingCurve(QEasingCurve.OutBack)
-_OUT_BACK.setOvershoot(2.2)
 SCENE_ROLE = Qt.UserRole + 4
 QUALITY_ROLE = Qt.UserRole + 3  # list-row data: (quality gate verdict, [reasons in plain words])
+THUMB_ROLE = Qt.UserRole + 5     # list-row data: the photo's small picture (QPixmap)
 STEPS_ROLE = Qt.UserRole + 2    # list-row data: (statuses in PIPELINE_STEPS order, current-step text)
-
-_STEP_COLOURS = {               # status -> (strip / icon colour, soft ground)
-    "pending": (T.BORDER_STRONG, T.PANEL),
-    "running": (T.ACCENT_TEXT, T.ACCENT_SOFT),
-    "done": (T.SUCCESS, T.SUCCESS_SOFT),
-    "skipped": (T.TEXT_OFF, T.RAISED),
-    "failed": (T.DANGER, T.DANGER_SOFT),
-    "waiting": (T.WARNING, T.WARNING_SOFT),
-}
-
 
 def new_pipeline_record(now):
     """An empty record of one bracket's run: every step pending."""
@@ -1272,427 +1071,3 @@ def pipeline_summary(record):
             note = f" ({entry['note']})" if entry["note"] else ""
             return statuses, f"Step {n} of {len(PIPELINE_STEPS)} · {module}: {name}{note}"
     return statuses, ""
-
-
-class PipelineView(QWidget):
-    """A vertical timeline of the steps one bracket goes through, painted live.
-
-    Show a record with set_record(); the view keeps repainting while a step runs so
-    the spinner turns and the running time counts up. It only draws.
-    """
-
-    ROW = 56
-    HEAD = 92
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._title = "No bracket selected"
-        self._record = None
-        self._live = False
-        self._timer = QTimer(self)
-        self._timer.setInterval(33)
-        self._timer.timeout.connect(self._tick)
-        self._seen = (None, {})              # (record id, statuses last painted): to spot steps that just finished
-        self._pops = {}                      # step id -> time its marker started to pop
-        self._bar = Tween(self)              # the header progress line glides
-        self.setMinimumHeight(self.HEAD + self.ROW * len(PIPELINE_STEPS) + 12)
-        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Fixed)
-
-    def sizeHint(self):
-        return QSize(280, self.minimumHeight())
-
-    POP = 0.32                               # seconds a finished step's marker takes to pop in
-
-    def set_record(self, title, record, live=False):
-        now = time.perf_counter()
-        same = record is not None and self._seen[0] == id(record)
-        statuses = {sid: e["status"] for sid, e in record["steps"].items()} if record else {}
-        if same and motion.motion_enabled():
-            for sid, status in statuses.items():
-                if status in ("done", "failed", "skipped") and self._seen[1].get(sid) != status:
-                    self._pops[sid] = now
-        else:
-            self._pops = {}                  # another bracket: show it as it is, no pops
-        self._seen = (id(record) if record is not None else None, statuses)
-        self._title, self._record, self._live = title, record, live
-        share = self._headline(now)[2]
-        if same:
-            self._bar.to(share, 420)
-        else:
-            self._bar.set(share)
-        self._tick()
-
-    def _busy(self):
-        running = self._record is not None and any(e["status"] == "running"
-                                                   for e in self._record["steps"].values())
-        return running or bool(self._pops) or self._live
-
-    def _tick(self):
-        if self._busy():
-            if not self._timer.isActive():
-                self._timer.start()
-        else:
-            self._timer.stop()
-        self.update()
-
-    # --- text for the header ---
-    def _headline(self, now):
-        r = self._record
-        if r is None:
-            return "Not processed yet", T.TEXT_3, 0.0
-        if r["t0"] is None:
-            return "Queued: waits for its turn in this run", T.TEXT_3, 0.0
-        steps = r["steps"]
-        finished = sum(1 for e in steps.values() if e["status"] in ("done", "skipped", "failed"))
-        share = finished / len(steps)
-        elapsed = (r["t1"] or now) - r["t0"]
-        failed = [m for sid, m, _n in PIPELINE_STEPS
-                  if steps[sid]["status"] == "failed" and sid not in OPTIONAL_STEPS]
-        problems = [m for sid, m, _n in PIPELINE_STEPS
-                    if steps[sid]["status"] == "failed" and sid in OPTIONAL_STEPS]
-        if r["ok"] is False or failed:
-            where = f" at {failed[0]}" if failed else ""
-            return f"Failed{where} · {elapsed:.1f} s", T.DANGER, share
-        running = [n for n, (sid, _m, _x) in enumerate(PIPELINE_STEPS, 1) if steps[sid]["status"] == "running"]
-        if running:
-            return f"Working · step {running[0]} of {len(steps)} · {elapsed:.1f} s", T.ACCENT_TEXT, share
-        if any(e["status"] == "waiting" for e in steps.values()):
-            return f"Waiting for the rest of the shoot · {elapsed:.1f} s", T.WARNING, share
-        if problems and r["t1"] is not None:
-            return f"Done with problems ({', '.join(problems)}) · {elapsed:.1f} s", T.WARNING, 1.0
-        if r["t1"] is not None or finished == len(steps):
-            return f"Done in {elapsed:.1f} s", T.SUCCESS, 1.0
-        return "Queued", T.TEXT_3, share
-
-    def paintEvent(self, _event):
-        now = time.perf_counter()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        w = self.width()
-
-        # Header: bracket name, a LIVE tag when following the run, the state, a progress line.
-        p.setFont(display_font(17, QFont.ExtraBold, self.font()))
-        p.setPen(QColor(T.TEXT))
-        p.drawText(QRectF(0, 0, w - 60, 24), Qt.AlignLeft | Qt.AlignVCenter, self._title)
-        if self._live:
-            tag_font = label_font(11, self.font())
-            tag = QRectF(w - 50, 3, 50, 20)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(T.ACCENT_SOFT))
-            p.drawRoundedRect(tag, 10, 10)
-            pulse = 0.55 + 0.45 * abs(math.sin(now * 3))
-            dot = QColor(T.ACCENT_TEXT)
-            dot.setAlphaF(pulse)
-            p.setBrush(dot)
-            p.drawEllipse(QPointF(tag.left() + 10, tag.center().y()), 3, 3)
-            p.setFont(tag_font)
-            p.setPen(QColor(T.ACCENT_TEXT))
-            p.drawText(tag.adjusted(16, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, "LIVE")
-
-        text, colour, share = self._headline(now)
-        small = QFont(self.font())
-        small.setPixelSize(12)
-        p.setFont(small)
-        p.setPen(QColor(colour))
-        p.drawText(QRectF(0, 28, w, 18), Qt.AlignLeft | Qt.AlignVCenter, text)
-        bar = QRectF(0, 54, w, 4)
-        p.setPen(Qt.NoPen)
-        p.setBrush(QColor(T.RAISED))
-        p.drawRoundedRect(bar, 2, 2)
-        shown = self._bar.value
-        if shown > 0.001:
-            p.setBrush(QColor(colour if colour != T.TEXT_3 else T.ACCENT))
-            p.drawRoundedRect(QRectF(0, 54, max(4.0, w * shown), 4), 2, 2)
-
-        # Timeline.
-        name_font = QFont(self.font())
-        name_font.setPixelSize(13)
-        tag_font = label_font(11, self.font())
-        steps = self._record["steps"] if self._record else None
-        cx = 13.0
-        for n, (sid, module, name) in enumerate(PIPELINE_STEPS):
-            top = self.HEAD - 16 + n * self.ROW
-            entry = steps[sid] if steps else {"status": "pending", "note": "", "t0": None, "secs": None}
-            status = entry["status"]
-            fg, soft = _STEP_COLOURS[status]
-            cy = top + 13
-
-            # The step being worked on sits on a soft band, so the eye finds it at once.
-            if status == "running":
-                band = QColor(T.ACCENT_SOFT)
-                band.setAlphaF(0.55 + 0.15 * math.sin(now * 2.4))
-                p.setPen(Qt.NoPen)
-                p.setBrush(band)
-                p.drawRoundedRect(QRectF(cx + 18, top - 4, w - cx - 18 + 0.0, self.ROW - 10), 8, 8)
-
-            # Connector to the next step: coloured once this step is behind us.
-            if n < len(PIPELINE_STEPS) - 1:
-                behind = status in ("done", "skipped")
-                p.setPen(QPen(QColor(T.SUCCESS if status == "done" else T.BORDER_STRONG if not behind else T.TEXT_OFF),
-                              2, Qt.SolidLine if behind else Qt.DotLine, Qt.RoundCap))
-                p.drawLine(QPointF(cx, cy + 15), QPointF(cx, cy + self.ROW - 15))
-
-            # A step that has just finished pops in: scale 0.6 -> 1.08 -> 1 (OutBack).
-            pop = self._pops.get(sid)
-            if pop is not None:
-                t = (now - pop) / self.POP
-                if t >= 1:
-                    del self._pops[sid]
-                    pop = None
-            p.save()
-            if pop is not None:
-                scale = 0.6 + 0.4 * _OUT_BACK.valueForProgress(max(0.0, t))
-                p.translate(cx, cy)
-                p.scale(scale, scale)
-                p.translate(-cx, -cy)
-                if status == "done":                      # a ring that spreads and fades once
-                    halo = QColor(T.SUCCESS)
-                    halo.setAlphaF(0.45 * (1 - t))
-                    p.setPen(QPen(halo, 2))
-                    p.setBrush(Qt.NoBrush)
-                    p.drawEllipse(QPointF(cx, cy), 11 + 7 * t, 11 + 7 * t)
-            self._paint_marker(p, QPointF(cx, cy), status, fg, soft, now)
-            p.restore()
-
-            # Name and module tag.
-            x = cx + 24
-            name_font.setWeight(QFont.DemiBold if status == "running" else QFont.Medium)
-            p.setFont(name_font)
-            p.setPen(QColor(T.TEXT if status in ("running", "done", "failed", "waiting") else T.TEXT_3))
-            tag_w = QFontMetrics(tag_font).horizontalAdvance(module) + 14
-            name_w = w - x - tag_w - 8
-            p.drawText(QRectF(x, top + 2, name_w, 22), Qt.AlignLeft | Qt.AlignVCenter,
-                       QFontMetrics(name_font).elidedText(name, Qt.ElideRight, int(name_w)))
-            tag = QRectF(w - tag_w, top + 5, tag_w, 16)
-            p.setPen(Qt.NoPen)
-            p.setBrush(QColor(soft if status != "pending" else T.RAISED))
-            p.drawRoundedRect(tag, 8, 8)
-            p.setFont(tag_font)
-            p.setPen(QColor(fg if status != "pending" else T.TEXT_3))
-            p.drawText(tag, Qt.AlignCenter, module)
-
-            # Note and time.
-            if status == "running" and entry["t0"] is not None:
-                secs = f"{now - entry['t0']:.1f} s"
-            elif entry["secs"] is not None:
-                secs = f"{entry['secs']:.1f} s"
-            else:
-                secs = ""
-            note = entry["note"] or {"pending": "Not started", "running": "Working…",
-                                     "skipped": "Skipped", "waiting": "Waiting"}.get(status, "")
-            p.setFont(small)
-            fm = QFontMetrics(small)
-            secs_w = fm.horizontalAdvance(secs) + 8 if secs else 0
-            if secs:
-                p.setPen(QColor(T.TEXT_2 if status == "running" else T.TEXT_3))
-                p.drawText(QRectF(w - secs_w, top + 24, secs_w, 18), Qt.AlignRight | Qt.AlignVCenter, secs)
-            p.setPen(QColor({"running": T.ACCENT_TEXT, "failed": T.DANGER, "waiting": T.WARNING,
-                             "done": T.TEXT_2}.get(status, T.TEXT_3)))
-            p.drawText(QRectF(x, top + 24, w - x - secs_w, 18), Qt.AlignLeft | Qt.AlignVCenter,
-                       fm.elidedText(note, Qt.ElideRight, int(w - x - secs_w)))
-
-    @staticmethod
-    def _paint_marker(p, c, status, fg, soft, now):
-        r = 11.0
-        p.setBrush(QColor(soft))
-        if status == "pending":
-            p.setPen(QPen(QColor(T.BORDER_STRONG), 1.5))
-            p.drawEllipse(c, r, r)
-            return
-        if status == "running":
-            p.setPen(Qt.NoPen)
-            p.drawEllipse(c, r, r)
-            p.setPen(QPen(QColor(fg), 2.2, Qt.SolidLine, Qt.RoundCap))
-            p.setBrush(Qt.NoBrush)
-            start = int(-(now * 360 % 360) * 16)               # one turn a second
-            p.drawArc(QRectF(c.x() - r + 2, c.y() - r + 2, 2 * r - 4, 2 * r - 4), start, 100 * 16)
-            return
-        p.setPen(Qt.NoPen)
-        p.drawEllipse(c, r, r)
-        pen = QPen(QColor(fg), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-        p.setPen(pen)
-        p.setBrush(Qt.NoBrush)
-        x, y = c.x(), c.y()
-        if status == "done":
-            path = QPainterPath(QPointF(x - 4.5, y + 0.5))
-            path.lineTo(x - 1.2, y + 3.8)
-            path.lineTo(x + 4.8, y - 3.2)
-            p.drawPath(path)
-        elif status == "failed":
-            p.drawLine(QPointF(x - 3.8, y - 3.8), QPointF(x + 3.8, y + 3.8))
-            p.drawLine(QPointF(x + 3.8, y - 3.8), QPointF(x - 3.8, y + 3.8))
-        elif status == "skipped":
-            p.drawLine(QPointF(x - 4, y), QPointF(x + 4, y))
-        elif status == "waiting":
-            p.drawLine(QPointF(x, y - 4.5), QPointF(x, y))
-            p.drawLine(QPointF(x, y), QPointF(x + 3.5, y + 2.5))
-
-
-# --- the photo of the bracket being processed -----------------------------------
-
-class BracketPreviewCard(QWidget):
-    """A picture of the bracket the pipeline view is showing, so you can see which photo is
-    being worked on. It only draws: MainWindow loads the picture and calls set_bracket().
-
-    While the run follows a bracket the card wears a gold "NOW PROCESSING" chip with a
-    pulsing dot; for any other bracket it says "SELECTED BRACKET". A new picture
-    cross-fades in and settles from 103 % to 100 %.
-    """
-
-    HEIGHT = 188
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._title = self._file = ""
-        self._image = None              # QImage of the middle exposure, or None
-        self._state = "empty"           # "empty", "loading", "ready" or "failed"
-        self._live = False
-        self._scaled = None             # (size, QPixmap) cache of the cover-fitted picture
-        self._old = None                # the previous picture, fading out
-        self._fade = Tween(self, 1.0)
-        self._timer = QTimer(self)      # pulse and loading shimmer
-        self._timer.setInterval(33)
-        self._timer.timeout.connect(self.update)
-        self.setFixedHeight(self.HEIGHT)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setVisible(False)
-
-    def sizeHint(self):
-        return QSize(280, self.HEIGHT)
-
-    def state(self):
-        return self._state
-
-    def set_bracket(self, title, file_name, image=None, state="ready", live=False):
-        """Show one bracket. `image` is a QImage (state "ready"), or None while it loads or if it failed."""
-        if image is not self._image:
-            self._old = self._scaled[1] if (self._scaled and self._fade.value > 0.5) else None
-            self._image, self._scaled = image, None
-            if image is not None:
-                self._fade.set(0.0)
-                self._fade.to(1.0, motion.IMAGE)
-        self._title, self._file, self._state, self._live = title, file_name, state, live
-        self.setToolTip(file_name)
-        self.setAccessibleName(f"{title}: {file_name}")
-        self.setVisible(True)
-        busy = motion.motion_enabled() and (live or state == "loading")
-        if busy and not self._timer.isActive():
-            self._timer.start()
-        elif not busy:
-            self._timer.stop()
-        self.update()
-
-    def clear(self):
-        self._image = self._scaled = self._old = None
-        self._state, self._live = "empty", False
-        self._timer.stop()
-        self.setVisible(False)
-
-    def _cover(self, size):
-        """The picture scaled to fill `size` (cropping the overflow), cached per size."""
-        if self._image is None:
-            return None
-        if self._scaled is None or self._scaled[0] != size:
-            ratio = self.devicePixelRatioF()
-            pix = QPixmap.fromImage(self._image).scaled(size * ratio, Qt.KeepAspectRatioByExpanding,
-                                                        Qt.SmoothTransformation)
-            pix.setDevicePixelRatio(ratio)
-            self._scaled = (size, pix)
-        return self._scaled[1]
-
-    def _draw_cover(self, p, pix, rect, scale):
-        ratio = pix.devicePixelRatio() or 1.0
-        w, h = pix.width() / ratio * scale, pix.height() / ratio * scale
-        p.drawPixmap(QRectF(rect.center().x() - w / 2, rect.center().y() - h / 2, w, h), pix,
-                     QRectF(pix.rect()))
-
-    def paintEvent(self, _event):
-        now = time.perf_counter()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.Antialiasing)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
-        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
-        shape = QPainterPath()
-        shape.addRoundedRect(rect, T.RADIUS_LG, T.RADIUS_LG)
-        p.save()
-        p.setClipPath(shape)
-        p.fillRect(rect, QColor(T.CANVAS))
-
-        if self._state == "loading":
-            # A soft band sweeping across while the picture loads.
-            x = (now * 0.9 % 1.6 - 0.3) * rect.width()
-            grad = QLinearGradient(QPointF(x - 120, 0), QPointF(x + 120, 0))
-            grad.setColorAt(0, QColor(T.PANEL))
-            grad.setColorAt(0.5, QColor(T.RAISED))
-            grad.setColorAt(1, QColor(T.PANEL))
-            p.fillRect(rect, grad)
-        elif self._state == "failed" or (self._state == "ready" and self._image is None):
-            p.drawPixmap(int(rect.center().x() - 16), int(rect.center().y() - 34), icon_pixmap("image", T.TEXT_OFF, 32))
-
-        t = self._fade.value
-        if self._old is not None and t < 1.0:
-            p.setOpacity(1.0 - t)
-            self._draw_cover(p, self._old, rect, 1.0)
-        pix = self._cover(self.size())
-        if pix is not None:
-            p.setOpacity(t)
-            self._draw_cover(p, pix, rect, 1.03 - 0.03 * t)
-        if t >= 1.0:
-            self._old = None
-        p.setOpacity(1.0)
-
-        # Darken the lower part so the text reads on any photo.
-        shade = QLinearGradient(QPointF(0, rect.top() + rect.height() * 0.35), QPointF(0, rect.bottom()))
-        clear, dark = QColor(T.APP), QColor(T.APP)
-        clear.setAlphaF(0.0)
-        dark.setAlphaF(0.92)
-        shade.setColorAt(0, clear)
-        shade.setColorAt(1, dark)
-        p.fillRect(rect, shade)
-
-        # Chip, top left.
-        chip_font = label_font(11, self.font())
-        p.setFont(chip_font)
-        label = "NOW PROCESSING" if self._live else "SELECTED BRACKET"
-        chip_w = QFontMetrics(chip_font).horizontalAdvance(label) + (34 if self._live else 22)
-        chip = QRectF(rect.left() + 12, rect.top() + 12, chip_w, 24)
-        p.setPen(Qt.NoPen)
-        if self._live:
-            p.setBrush(QColor(T.ACCENT))
-            p.drawRoundedRect(chip, 12, 12)
-            pulse = 0.45 + 0.55 * abs(math.sin(now * 3)) if motion.motion_enabled() else 1.0
-            ring = QColor(T.ACCENT_INK)
-            ring.setAlphaF(0.25 * pulse)
-            p.setBrush(ring)
-            p.drawEllipse(QPointF(chip.left() + 14, chip.center().y()), 6, 6)
-            p.setBrush(QColor(T.ACCENT_INK))
-            p.drawEllipse(QPointF(chip.left() + 14, chip.center().y()), 3, 3)
-            p.setPen(QColor(T.ACCENT_INK))
-            p.drawText(chip.adjusted(24, 0, 0, 0), Qt.AlignLeft | Qt.AlignVCenter, label)
-        else:
-            back = QColor(T.APP)
-            back.setAlphaF(0.78)
-            p.setBrush(back)
-            p.drawRoundedRect(chip, 12, 12)
-            p.setPen(QColor(T.TEXT))
-            p.drawText(chip, Qt.AlignCenter, label)
-
-        # Title and file name, bottom left.
-        inner_w = rect.width() - 28
-        p.setFont(display_font(16, QFont.ExtraBold, self.font()))
-        p.setPen(QColor(T.TEXT))
-        p.drawText(QRectF(rect.left() + 14, rect.bottom() - 52, inner_w, 22), Qt.AlignLeft | Qt.AlignVCenter,
-                   self._title)
-        small = QFont(self.font())
-        small.setPixelSize(12)
-        p.setFont(small)
-        p.setPen(QColor(T.TEXT_2))
-        detail = {"loading": f"{self._file} · loading preview…",
-                  "failed": f"{self._file} · no preview available"}.get(self._state, self._file)
-        p.drawText(QRectF(rect.left() + 14, rect.bottom() - 30, inner_w, 18), Qt.AlignLeft | Qt.AlignVCenter,
-                   QFontMetrics(small).elidedText(detail, Qt.ElideMiddle, int(inner_w)))
-        p.restore()
-
-        p.setPen(QPen(QColor(T.BORDER_STRONG), 1))
-        p.setBrush(Qt.NoBrush)
-        p.drawRoundedRect(rect, T.RADIUS_LG, T.RADIUS_LG)

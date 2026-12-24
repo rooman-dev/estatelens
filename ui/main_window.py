@@ -55,8 +55,7 @@ from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThread, QThreadPool,
 from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-    QButtonGroup, QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget,
-    QVBoxLayout, QWidget,
+    QSizePolicy, QSlider, QSpinBox, QSplitter, QVBoxLayout, QWidget,
 )
 
 from core import desktop_jobs, echolearn, scheduler
@@ -78,12 +77,13 @@ from ui.compare import CompareDialog, line_up
 from ui.zoom import Zoom
 from ui.sky_gallery import SkyGallery
 from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
-from ui.motion import Toast, Tween, fade_in, fade_window_in
+from ui.motion import Toast, Tween, fade_window_in
 from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_preview, to_qimage
 from ui.style import T, apply_theme
+from ui.steps import NO_PREVIEW, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell
 from ui.widgets import (
-    SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, UPDATING, AnimatedButton, BracketList, BracketPreviewCard, SegmentBar, ElidedLabel, FolderCard, PipelineView, ProgressBar, ToggleSwitch, app_logo,
-    count_photos, new_pipeline_record, pipeline_summary, update_pipeline_record,
+    SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, THUMB_ROLE, UPDATING, AnimatedButton, BracketList, ElidedLabel, FolderCard,
+    ProgressBar, ToggleSwitch, app_logo, count_photos, new_pipeline_record, pipeline_summary, update_pipeline_record,
     describe_output, divider, field_label, help_text, icon, icon_pixmap, section_title,
 )
 
@@ -352,6 +352,21 @@ class ImagePane(QLabel):
         self.setText("")
         self.update()
 
+    def set_message(self, text):
+        """No picture, and why."""
+        self.clear_image()
+        self.setText(text)
+
+    def frame_columns(self):
+        """Columns that show the exposures largest."""
+        shape = next((im.width() / im.height() for im, _label in self.frames if im is not None), 1.5)
+        count = len(self.frames)
+
+        def height(columns):
+            rows = (count + columns - 1) // columns
+            return min((self.width() / columns - 8) / shape, self.height() / rows - 46)
+        return max(range(1, count + 1), key=height)
+
     def clear_image(self):
         self.frames = []
         self._image = self._scaled = self._old = None
@@ -368,9 +383,9 @@ class ImagePane(QLabel):
         painter = QPainter(self)
         if self.frames:
             painter.setRenderHint(QPainter.SmoothPixmapTransform)
-            painter.setPen(QColor(T.TEXT))
+            painter.setPen(QColor(T.TEXT_2))
             count = len(self.frames)
-            columns = min(count, max(1, self.width() // 170))
+            columns = self.frame_columns()
             rows = (count + columns - 1) // columns
             w, h = self.width()/columns, self.height()/rows
             for i, (image, label) in enumerate(self.frames):
@@ -1273,18 +1288,26 @@ class MainWindow(QMainWindow):
         self._paused = False             # the last run waits for memory; Process says Resume
         self._folder_just_opened = False
         self._before_adjustment = None   # (index, row text, colour, pipeline record) before a slider re-run
-        # Pipeline view (display only): what each bracket went through in this session.
+        # The step shown in the middle and on the right, for the photo selected in the grid.
+        self._step = STEPS[0].id
+        self._step_picked = False     # the user chose a step: a running photo no longer moves it along
+        self._run_warnings = {}       # bracket index -> what its merge warned about
+        self._saved_rows = {}         # bracket index -> what an earlier session saved about it
+        # What each bracket went through in this session.
         self._pipeline = {}           # bracket index -> record from new_pipeline_record()
-        self._pipeline_focus = None   # bracket the Pipeline tab shows
+        self._pipeline_focus = None   # bracket the step strip shows
         self._live_index = None       # bracket being processed right now
-        self._follow_live = True      # the Pipeline tab jumps to each bracket as it starts
+        self._follow_live = True      # the strip jumps to each bracket as it starts
         self._run_active = False
-        # Pictures for the "now processing" card, loaded off the GUI thread (display only).
+        # Small pictures of the middle exposure, loaded off the GUI thread (display only).
         self._thumbs = {}             # bracket index -> QImage
         self._thumb_failed = set()
         self._thumb_loading = set()
         self._thumb_generation = 0    # bumped on every scan, so a late picture from an old folder is dropped
+        self._thumb_pool = QThreadPool(self)
+        self._thumb_pool.setMaxThreadCount(1)
         self._frame_cache = OrderedDict()
+        self._frames_loading = set()
         self._frame_pool = QThreadPool(self)
         self._frame_pool.setMaxThreadCount(1)
         self._detail_pool = QThreadPool(self)
@@ -1435,9 +1458,9 @@ class MainWindow(QMainWindow):
         self.suggestion_button.setToolTip("Set the sliders to the suggested values for the selected bracket.")
         self.suggestion_button.clicked.connect(self.apply_suggestion)
         self.update_slider_labels()
-        self.process_button = AnimatedButton("Process", variant="primary", trailing="arrow")
+        self.process_button = AnimatedButton("Process", variant="primary", trailing=None)
         self.process_button.setObjectName("PrimaryButton")
-        self.process_button.setToolTip("Merge, straighten and export every bracket with the options on the right.")
+        self.process_button.setToolTip("Merge, straighten and export every bracket with the options of each step.")
         self.process_button.setEnabled(False)
         self.progress = ProgressBar()
         self.progress.setObjectName("MainProgress")
@@ -1483,8 +1506,12 @@ class MainWindow(QMainWindow):
         self.save_sky_button.setEnabled(False)
         self.photo_button = AnimatedButton("Back to photo")
         self.photo_button.setIcon(icon("image"))
-        self.photo_button.setToolTip("Go back to the normal before/after view.")
+        self.photo_button.setToolTip("Leave the sky preview and show the saved photo again.")
         self.photo_button.setEnabled(False)
+        self.whole_button = AnimatedButton("First and final")
+        self.whole_button.setCheckable(True)
+        self.whole_button.setToolTip("Show the middle exposure beside the finished photo, in full resolution when zoomed.")
+        self.whole_button.clicked.connect(self.show_whole)
         self.compare_button = AnimatedButton("Compare")
         self.compare_button.setIcon(icon("compare", T.ACCENT_TEXT))
         self.compare_button.setToolTip("Open the selected bracket's before and after in one frame, "
@@ -1498,234 +1525,168 @@ class MainWindow(QMainWindow):
             button.setCursor(Qt.PointingHandCursor)
             button.setFocusPolicy(Qt.TabFocus)    # focus ring for keyboard users only, not after a click
 
-        # --- layout: header / [source + brackets | viewer | inspector] / status bar ---------
-        header = QWidget()
-        header.setObjectName("AppHeader")
-        header.setAttribute(Qt.WA_StyledBackground, True)
-        header.setFixedHeight(56)
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(16, 0, 16, 0)
-        header_layout.setSpacing(12)
-        logo = QLabel()
-        logo.setPixmap(app_logo(28))
-        title_label = QLabel("EstateLens")
-        title_label.setObjectName("AppTitleLabel")
-        subtitle_label = QLabel("HDR batch editor for property photos")
-        subtitle_label.setObjectName("AppSubtitleLabel")
-        titles = QVBoxLayout()
-        titles.setSpacing(0)
-        titles.addStretch(1)
-        titles.addWidget(title_label)
-        titles.addWidget(subtitle_label)
-        titles.addStretch(1)
-        header_layout.addWidget(logo)
-        header_layout.addLayout(titles)
-        header_layout.addStretch(1)
-        header_layout.addWidget(self.process_button)
-
-        # Left: where the photos come from and go to, then the brackets found.
-        sidebar = QWidget()
-        sidebar.setObjectName("Sidebar")
-        side = QVBoxLayout(sidebar)
-        side.setContentsMargins(16, 16, 10, 12)
-        side.setSpacing(6)
-        side.addWidget(section_title("Source"))
-        side.addSpacing(4)
-        side.addWidget(self.input_button)
-        side.addSpacing(4)
-        side.addWidget(self.output_button)
-        side.addSpacing(4)
-        frames_row = QHBoxLayout()
-        frames_row.addWidget(self.frames_label, 1)
-        frames_row.addWidget(self.frames_per_bracket)
-        side.addLayout(frames_row)
-        side.addWidget(self.subfolder_box)
-        side.addSpacing(4)
-        side.addWidget(divider())
-        side.addSpacing(8)
-        side.addWidget(section_title("Brackets"))
-        side.addWidget(self.quality_summary)
-        side.addWidget(self.list, 1)
-
-        # Centre: the before/after comparison.
-        viewer = QWidget()
-        viewer.setObjectName("ViewerPanel")
-        viewer_layout = QVBoxLayout(viewer)
-        viewer_layout.setContentsMargins(16, 16, 16, 12)
-        viewer_layout.setSpacing(10)
-        panes = QHBoxLayout()
-        panes.setSpacing(12)
-        for caption, pane in ((self.before_caption, self.before_pane),
-                              (self.after_caption, self.after_pane)):
-            column = QVBoxLayout()
-            column.setSpacing(0)
-            column.addWidget(caption)
-            column.addWidget(pane, 1)
-            panes.addLayout(column, 1)
-        viewer_layout.addLayout(panes, 1)
-        caption_row = QHBoxLayout()
-        caption_row.setSpacing(10)
-        caption_row.addWidget(self.preview_status, 1)
-        caption_row.addWidget(self.compare_button)
-        viewer_layout.addLayout(caption_row)
-        # Sky tools act on the photo on screen, so they sit right under it.
-        sky_row = QHBoxLayout()
-        sky_row.setSpacing(8)
-        for button in (self.sky_button, self.choose_sky_button, self.save_sky_button, self.photo_button):
-            button.setMinimumWidth(button.sizeHint().width())   # never squash a label to "Use my own s"
-            sky_row.addWidget(button)
-        sky_row.addStretch(1)
-        viewer_layout.addLayout(sky_row)
+        self.batch_gallery = SkyGallery(batch=True)
         self.sky_gallery = SkyGallery()
         self.sky_gallery.setEnabled(False)
         self.sky_gallery.itemClicked.connect(lambda item: self.preview_preset(item.data(Qt.UserRole)))
-        viewer_layout.addWidget(self.sky_gallery)
+        self.batch_gallery.currentRowChanged.connect(
+            lambda _: self.sky_gallery.select_path(self.batch_gallery.path()))
         self.lighting = QSlider(Qt.Horizontal)
         self.lighting.setRange(0, 100)
         self.lighting.setValue(40)
         self.lighting.setAccessibleName("Match lighting")
         self.lighting.setToolTip("Match foreground lighting for previews and the next batch")
         self.lighting_value = QLabel("40%")
-        lighting_row = QHBoxLayout()
-        lighting_row.addWidget(QLabel("Match lighting"))
-        lighting_row.addWidget(self.lighting, 1)
-        lighting_row.addWidget(self.lighting_value)
-        viewer_layout.addLayout(lighting_row)
+        self.lighting_value.setObjectName("ValueLabel")
         self._lighting_timer = QTimer(self)
         self._lighting_timer.setSingleShot(True)
         self._lighting_timer.timeout.connect(self.refresh_lighting)
         self.lighting.valueChanged.connect(self.lighting_changed)
+        self.scene_button = AnimatedButton("Correct the scene…")
+        self.scene_button.setToolTip("Wrong room? Pick the right one; the sky and the web copy are made to match.")
+        self.scene_button.setEnabled(False)
+        self.scene_button.clicked.connect(lambda: self.scene_menu(self._pipeline_focus, self.scene_button))
+        self.follow_button = AnimatedButton("Follow live", variant="ghost")
+        self.follow_button.setIcon(icon("play", T.TEXT))
+        self.follow_button.setToolTip("Show the bracket being processed now.")
+        self.follow_button.setVisible(False)
+        self.follow_button.clicked.connect(self.follow_live)
 
-        # Right: the inspector, grouped by when each setting takes effect.
-        inspector_body = QWidget()
-        inspector_body.setObjectName("InspectorBody")
-        inspect = QVBoxLayout(inspector_body)
-        inspect.setContentsMargins(16, 16, 16, 16)
-        inspect.setSpacing(2)
-        inspect.addWidget(section_title("Processing"))
-        inspect.addSpacing(6)
-        for toggle, note in ((self.half_size, "Quick preview at half resolution."),
-                             (self.align, "Corrects small camera movement between shots."),
-                             (self.straighten, "Makes walls and door frames vertical."),
-                             (self.replace_skies, "Use the selected preset where real sky shows."),
-                             (self.web_export, "Adds a 2048 px copy with GPS removed."),
-                             (self.tone_sync, "Evens out brightness and colour across the shoot.")):
-            inspect.addWidget(toggle)
-            inspect.addWidget(help_text(note))
-            inspect.addSpacing(8)
-        inspect.addWidget(divider())
-        inspect.addSpacing(12)
-        inspect.addWidget(section_title("Adjustments"))
-        inspect.addSpacing(6)
+        # --- layout: top bar / step strip / [grid | viewer | step details] / status bar ----
+        header = QWidget()
+        header.setObjectName("AppHeader")
+        header.setAttribute(Qt.WA_StyledBackground, True)
+        header.setFixedHeight(60)
+        top = QHBoxLayout(header)
+        top.setContentsMargins(16, 0, 16, 0)
+        top.setSpacing(10)
+        title_label = QLabel("EstateLens")
+        title_label.setObjectName("AppTitleLabel")
+        self.shoot_label = ElidedLabel("No shoot open", elide=Qt.ElideRight)
+        self.shoot_label.setObjectName("ShootLabel")
+        self.count_label = QLabel()
+        self.count_label.setObjectName("CountLabel")
+        names = QVBoxLayout()
+        names.setSpacing(1)
+        names.addStretch(1)
+        names.addWidget(self.shoot_label)
+        names.addWidget(self.count_label)
+        names.addStretch(1)
+        top.addWidget(title_label)
+        top.addSpacing(14)
+        top.addLayout(names, 1)
+        for card in (self.input_button, self.output_button):
+            card.setFixedWidth(250)
+            top.addWidget(card)
+        top.addWidget(self.process_button)
+
+        self.strip = StepStrip()
+        self.strip.picked.connect(self.pick_step)
+
+        # Left: the shoot.
+        sidebar = QWidget()
+        sidebar.setObjectName("Sidebar")
+        side = QVBoxLayout(sidebar)
+        side.setContentsMargins(10, 10, 4, 8)
+        side.setSpacing(6)
+        side_top = QHBoxLayout()
+        side_top.addWidget(section_title("Photos"))
+        side_top.addStretch(1)
+        side_top.addWidget(self.follow_button)
+        side.addLayout(side_top)
+        side.addWidget(self.quality_summary)
+        frames_row = QHBoxLayout()
+        frames_row.addWidget(self.frames_label, 1)
+        frames_row.addWidget(self.frames_per_bracket)
+        side.addLayout(frames_row)
+        side.addWidget(self.subfolder_box)
+        side.addWidget(self.list, 1)
+
+        # Centre: the photo before and after the selected step.
+        viewer = QWidget()
+        viewer.setObjectName("ViewerPanel")
+        viewer_layout = QVBoxLayout(viewer)
+        viewer_layout.setContentsMargins(12, 10, 12, 10)
+        viewer_layout.setSpacing(8)
+        panes = QHBoxLayout()
+        panes.setSpacing(10)
+        self.after_column = QWidget()
+        for caption, pane, holder in ((self.before_caption, self.before_pane, QWidget()),
+                                      (self.after_caption, self.after_pane, self.after_column)):
+            column = QVBoxLayout(holder)
+            column.setContentsMargins(0, 0, 0, 0)
+            column.setSpacing(0)
+            column.addWidget(caption)
+            column.addWidget(pane, 1)
+            panes.addWidget(holder, 1)
+        viewer_layout.addLayout(panes, 1)
+        caption_row = QHBoxLayout()
+        caption_row.setSpacing(8)
+        caption_row.addWidget(self.preview_status, 1)
+        caption_row.addWidget(self.whole_button)
+        caption_row.addWidget(self.compare_button)
+        viewer_layout.addLayout(caption_row)
+
+        # Right: the selected step, with the controls that belong to it.
+        self.panel = StepPanel()
+        page = {name: widget.layout() for name, widget in self.panel.pages.items()}
+        for name, toggle, note in (("exposures", self.half_size, "Quick preview at half resolution."),
+                                   ("merge", self.align, "Corrects small camera movement between shots."),
+                                   ("straighten", self.straighten, "Skipped when the lines are unreliable."),
+                                   ("sky", self.replace_skies, "Use the chosen sky where real sky shows."),
+                                   ("match", self.tone_sync, "Runs after the whole shoot; needs 3 similar photos."),
+                                   ("export", self.web_export, "At most 2048 px, GPS removed.")):
+            page[name].addWidget(toggle)
+            page[name].addWidget(help_text(note))
+        page["scene"].addWidget(self.scene_button)
+        colour = page["colour"]
         for text, slider, value in (("Contrast", self.contrast, self.contrast_value),
-                                    ("Saturation", self.saturation, self.saturation_value)):
+                                    ("Colour strength", self.saturation, self.saturation_value)):
             row = QHBoxLayout()
             row.addWidget(field_label(text))
             row.addStretch(1)
             row.addWidget(value)
-            inspect.addLayout(row)
-            inspect.addWidget(slider)
-            inspect.addSpacing(6)
+            colour.addLayout(row)
+            colour.addWidget(slider)
         for label, button in ((self.slider_scope, self.edit_all_button),
                               (self.suggestion_label, self.suggestion_button)):
             row = QHBoxLayout()
             row.addWidget(label, 1)
             row.addWidget(button)
-            inspect.addLayout(row)
-            inspect.addSpacing(6)
-        inspect.addWidget(section_title("Default batch sky"))
-        self.batch_gallery = SkyGallery(batch=True)
-        self.batch_gallery.currentRowChanged.connect(
-            lambda _: self.sky_gallery.select_path(self.batch_gallery.path()))
-        inspect.addWidget(self.batch_gallery)
-        inspect.addStretch(1)
-        inspector = QScrollArea()
-        inspector.setObjectName("Inspector")
-        inspector.setWidget(inspector_body)
-        inspector.setWidgetResizable(True)
-        inspector.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-
-        # Right panel: Settings and Pipeline, as two tabs.
-        self.settings_tab = QPushButton("Settings")
-        self.pipeline_tab = QPushButton("Pipeline")
-        tabs = QButtonGroup(self)
-        tabs.setExclusive(True)
-        tab_bar = SegmentBar()                     # paints the track and slides the pill to the checked tab
-        tab_bar.setObjectName("SegmentBar")
-        self.settings_tab.setChecked(False)
-        for n, tab in enumerate((self.settings_tab, self.pipeline_tab)):
-            tab.setCheckable(True)
-            tab.setProperty("segment", True)
-            tab.setCursor(Qt.PointingHandCursor)
-            tab.setFocusPolicy(Qt.TabFocus)
-            tabs.addButton(tab, n)
-            tab_bar.add_button(tab)
-        self.settings_tab.setChecked(True)
-        self.pipeline_tab.setToolTip("Watch each bracket go through the modules, step by step.")
-
-        self.pipeline_view = PipelineView()
-        self.follow_button = AnimatedButton("Follow live", variant="ghost")
-        self.follow_button.setIcon(icon("play", T.ACCENT_TEXT))
-        self.follow_button.setToolTip("Show the bracket being processed now.")
-        self.follow_button.setCursor(Qt.PointingHandCursor)
-        self.follow_button.setVisible(False)
-        self.follow_button.clicked.connect(self.follow_live)
-        pipeline_body = QWidget()
-        pipeline_body.setObjectName("InspectorBody")
-        pipeline_layout = QVBoxLayout(pipeline_body)
-        pipeline_layout.setContentsMargins(16, 14, 16, 16)
-        pipeline_layout.setSpacing(10)
-        pipeline_hint = help_text("Click a bracket to see its steps. While processing, this follows "
-                                  "the bracket being worked on.")
-        # On top: the picture of the bracket the timeline below is about.
-        self.bracket_card = BracketPreviewCard()
-        pipeline_layout.addWidget(self.bracket_card)
-        pipeline_layout.addWidget(self.follow_button, 0, Qt.AlignLeft)
-        pipeline_layout.addSpacing(4)
-        pipeline_layout.addWidget(self.pipeline_view)
-        pipeline_layout.addWidget(pipeline_hint)
-        pipeline_layout.addStretch(1)
-        pipeline_page = QScrollArea()
-        pipeline_page.setObjectName("Inspector")
-        pipeline_page.setWidget(pipeline_body)
-        pipeline_page.setWidgetResizable(True)
-        pipeline_page.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-
-        self.right_stack = QStackedWidget()
-        self.right_stack.addWidget(inspector)
-        self.right_stack.addWidget(pipeline_page)
-        tabs.idClicked.connect(self.right_stack.setCurrentIndex)
-        # Look only: the page that comes in fades up (also when a run switches to Pipeline itself).
-        self.right_stack.currentChanged.connect(lambda i: fade_in(self.right_stack.widget(i), motion.PANEL))
-        right_panel = QWidget()
-        right_panel.setObjectName("Sidebar")
-        right_panel.setMinimumWidth(270)
-        right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(0)
-        tab_holder = QHBoxLayout()
-        tab_holder.setContentsMargins(16, 12, 16, 2)
-        tab_holder.addWidget(tab_bar)
-        right_layout.addLayout(tab_holder)
-        right_layout.addWidget(self.right_stack, 1)
+            colour.addLayout(row)
+        sky = page["sky"]
+        row = QHBoxLayout()
+        row.addWidget(field_label("Match lighting"))
+        row.addWidget(self.lighting, 1)
+        row.addWidget(self.lighting_value)
+        sky.addLayout(row)
+        sky.addWidget(field_label("Sky for the next run"))
+        sky.addWidget(self.batch_gallery)
+        sky.addWidget(divider())
+        sky.addWidget(field_label("Try another sky on this photo"))
+        for pair in ((self.sky_button, self.photo_button), (self.choose_sky_button, self.save_sky_button)):
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            for button in pair:
+                row.addWidget(button, 1)
+            sky.addLayout(row)
+        sky.addWidget(self.sky_gallery)
 
         splitter = QSplitter(Qt.Horizontal)
         splitter.setObjectName("MainSplitter")
         splitter.setHandleWidth(1)
         splitter.setChildrenCollapsible(False)
-        sidebar.setMinimumWidth(250)
-        splitter.addWidget(sidebar)
-        splitter.addWidget(viewer)
-        splitter.addWidget(right_panel)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setStretchFactor(2, 0)
-        splitter.setSizes([330, 720, 310])
+        sidebar.setMinimumWidth(200)
+        self.panel.setMinimumWidth(362)
+        for n, part in enumerate((sidebar, viewer, self.panel)):
+            splitter.addWidget(part)
+            splitter.setStretchFactor(n, 1 if n == 1 else 0)
+        splitter.setSizes([320, 678, 362])
 
         status_bar = QWidget()
         status_bar.setObjectName("StatusBar")
         status_bar.setAttribute(Qt.WA_StyledBackground, True)
-        status_bar.setFixedHeight(36)
+        status_bar.setFixedHeight(32)
         status_layout = QHBoxLayout(status_bar)
         status_layout.setContentsMargins(16, 0, 16, 0)
         status_layout.setSpacing(12)
@@ -1738,13 +1699,14 @@ class MainWindow(QMainWindow):
         rows.setContentsMargins(0, 0, 0, 0)
         rows.setSpacing(0)
         rows.addWidget(header)
+        rows.addWidget(self.strip)
         rows.addWidget(splitter, 1)
         rows.addWidget(status_bar)
         central = QWidget()
         central.setLayout(rows)
         self.setCentralWidget(central)
         # A short notice in the bottom-right corner when a run ends; it never blocks anything.
-        self.toast = Toast(central, T, bottom=36 + 14)   # clear of the 36 px status bar
+        self.toast = Toast(central, T, bottom=32 + 14)   # clear of the 32 px status bar
         self._run_started = None
 
         self.input_button.clicked.connect(self.choose_input)
@@ -1768,6 +1730,8 @@ class MainWindow(QMainWindow):
             slider.sliderReleased.connect(self._post_timer.start)
             slider.sliderReleased.connect(lambda s=slider: self.on_slider_released(s))
         self.sync_sliders()
+        self.refresh_pipeline_view()
+        self.list.setFocus()
 
     # --- folder selection and scanning ---------------------------------------
 
@@ -1779,6 +1743,8 @@ class MainWindow(QMainWindow):
     def set_input(self, folder):
         self.input_dir = folder
         self.input_label.setText(str(folder))
+        folder = Path(folder)
+        self.shoot_label.setText(folder.parent.name if folder.name.lower() == "raw" else folder.name)
         self.output_dir = folder / "fused"
         self.output_label.setText(str(self.output_dir))
         self._folder_just_opened = True
@@ -1866,13 +1832,17 @@ class MainWindow(QMainWindow):
             title = "Single photo" if len(bracket) == 1 else f"Bracket {i}"
             self.bracket_items.append(self.add_item(f"{title}  ({exposures}){warning}", index=i - 1))
             for f in bracket:
-                self.add_item(f"      {f['path'].name}", index=i - 1)
+                self.add_item(f"      {f['path'].name}", index=i - 1).setHidden(True)   # shown in the Exposures step
+            self.request_thumbnail(i - 1)
         self.progress.setMaximum(max(len(brackets), 1))
         self.progress.ranged = bool(brackets)     # nothing found: no "0 / 1 brackets"
         self.progress.setValue(0)
         self.status.setText("Checking the photos…" if brackets else
                             self.subfolder_label.text() if self.subfolder_buttons else "Nothing to process.")
         self.start_quality_checks()
+        if self.bracket_items and self.list.currentItem() is None:
+            self._pipeline_focus = 0            # the strip shows the first photo until one is picked
+            self.refresh_pipeline_view()
 
     # --- quality gate ------------------------------------------------------------
 
@@ -1899,7 +1869,9 @@ class MainWindow(QMainWindow):
         self._checks_left -= 1
         self.show_quality_row(index)
         if index == self._preview_wanted and index not in self.results:
-            self.render_frames(index)
+            self.render_step()
+        if index == self._pipeline_focus:
+            self.refresh_pipeline_view()
         self.update_quality_summary()
         if self._checks_left == 0:
             usable = len(self.processable())
@@ -2084,10 +2056,12 @@ class MainWindow(QMainWindow):
                 out = Path(row["output_path"])
                 self.results[i] = (Path(paths[len(paths)//2]), out)
                 self._bracket_sliders[i] = self._applied_sliders[i] = self._batch_sliders
+                self._saved_rows[i] = row["warnings"] or ""
                 item = self.bracket_items[i]
                 item.setText(f"{item.text().split('  —')[0]}  — ✓ {row['warnings'] or ''}{out.name}")
                 item.setForeground(OK_COLOR)
             self.progress.setValue(len(self._resuming.done))
+            self.update_count()
             if self._resuming.done:
                 self.show_preview(max(self._resuming.done))
 
@@ -2219,6 +2193,9 @@ class MainWindow(QMainWindow):
             self._sky_display_mode = None
         if ok:
             self.results[i] = (before_path, after_path)
+            self._saved_rows.pop(i, None)
+            head = message.split(Path(after_path).name)[0]
+            self._run_warnings[i] = [part.strip("⚠ ") for part in head.split(" · ") if part.strip("⚠ ")]
             self._bracket_sliders.setdefault(i, self._batch_sliders)   # what it was just made with
             self._applied_sliders[i] = self._bracket_sliders[i]
             record = self._pipeline.get(i)
@@ -2226,11 +2203,12 @@ class MainWindow(QMainWindow):
                 self._straightened[i] = record["steps"]["straighten"]["note"].startswith("straightened")
             if i == self.selected_index():
                 self.sync_sliders()
-            # Re-fused after a slider move, but the user has gone on to another bracket: keep that one on screen.
-            if not self._refusing_one or i == self.selected_index():
+            # The user has gone on to another bracket: keep that one on screen.
+            if i == self.selected_index() if self._refusing_one else self._follow_live or i == self._preview_wanted:
                 self.show_preview(i)
         else:
             self._fused_cache.pop(i, None)
+        self.update_count()
         self.update_sky_buttons()
 
     # --- contrast / saturation -----------------------------------------------------
@@ -2301,7 +2279,7 @@ class MainWindow(QMainWindow):
         if self.selected_index() == index:
             self.update_suggestion()
 
-    def scene_menu(self, index):
+    def scene_menu(self, index, button=None):
         if index not in self.results or self._busy or self._sky_thread or self._post_thread or self._post_timer.isActive():
             return
         self.list.setCurrentItem(self.bracket_items[index])
@@ -2309,6 +2287,9 @@ class MainWindow(QMainWindow):
         menu.setAttribute(Qt.WA_DeleteOnClose)
         for label, text in SCENE_NAMES.items():
             menu.addAction(text, lambda checked=False, value=label: self.correct_scene(index, value))
+        if button is not None:
+            menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
+            return
         rect = self.list.visualItemRect(self.bracket_items[index])
         menu.popup(self.list.viewport().mapToGlobal(rect.bottomLeft()))
 
@@ -2537,6 +2518,10 @@ class MainWindow(QMainWindow):
             and self._sky_display_index == index and self._sky_display_mode == "composite")
         self.photo_button.setEnabled(index is not None and self._sky_display_index == index)
         self.compare_button.setEnabled(self._shown in self.results)    # look only: the compare popup
+        self.whole_button.setEnabled(self._shown in self.results)
+        focus = self._pipeline_focus
+        self.scene_button.setEnabled(focus in self.results and not self._busy and self._sky_thread is None
+                                     and self._post_thread is None)
 
     def start_sky_task(self, worker, result_signal, result_slot, message):
         thread = QThread(self)
@@ -2579,6 +2564,7 @@ class MainWindow(QMainWindow):
 
     def show_sky_result(self, index):
         """Replaced preview if real sky was found; otherwise what was detected and why it was skipped."""
+        self.show_sky_step()
         preview = self._sky_cache[index]
         if preview.applied:
             self.show_sky_composite(index)
@@ -2596,6 +2582,13 @@ class MainWindow(QMainWindow):
         choice = " You can still pick a blue-hour sky below." if preview.night else ""
         self.preview_status.setText(f"Sky not replaced: {preview.reason}. Original output unchanged.{choice}")
         self.update_sky_buttons()
+
+    def show_sky_step(self):
+        """The manual sky preview is drawn in the Sky step: go there first."""
+        if self._step != "sky" or self.whole_button.isChecked():
+            self._sky_display_index = self._sky_display_mode = None
+            self.whole_button.setChecked(False)
+            self.pick_step("sky", by_user=False)
 
     @Slot()
     def choose_sky_selected(self):
@@ -2654,6 +2647,7 @@ class MainWindow(QMainWindow):
         if strength != self.lighting.value():
             self.preview_preset(sky_path)
             return
+        self.show_sky_step()
         self.sky_gallery.select_path(sky_path)
         self.zoom.reset(self.zoom.sizes)
         self.after_pane.set_image(image)
@@ -2746,7 +2740,7 @@ class MainWindow(QMainWindow):
         dialog = self._compare
         zoom = dialog.canvas.zoom if dialog else self.zoom
         index = dialog.index if dialog else self._shown
-        if index not in self.results or (not dialog and self._sky_display_index is not None):
+        if index not in self.results or (not dialog and not self.whole_button.isChecked()):
             return
         zoom.loading = True
         token, paths, signals = zoom.token, self.results[index], self._signals
@@ -2769,25 +2763,164 @@ class MainWindow(QMainWindow):
 
     @Slot(int, int, object)
     def on_frames_ready(self, generation, index, images):
-        if generation != self._thumb_generation or index in self.results:
+        if generation != self._thumb_generation:
             return
+        self._frames_loading.discard(index)
         self._frame_cache[index] = images
         while len(self._frame_cache) > 20:
             self._frame_cache.popitem(last=False)
         if index == self._preview_wanted:
-            self.render_frames(index)
+            self.render_step()
 
     def render_frames(self, index):
+        """All exposures side by side, and what the quality check says about them."""
         result = self._quality.get(index)
         reasons = plain_reasons(result) if result else []
         self.preview_status.setText(" · ".join(reasons) or ("Quality check passed" if result else "Checking quality…"))
-        if index not in self._frame_cache:
+        self.after_column.setVisible(False)
+        self.after_pane.clear_image()
+        self.before_caption.setText("The exposures of this photo")
+        self.show_frames(index)
+
+    def show_frames(self, index):
+        """Put the exposures in the left pane, loading them first if needed."""
+        self.request_frames(index)
+        if index in self._frame_cache:
+            self._frame_cache.move_to_end(index)
+            self.before_pane.set_frames(frame_labels(self.brackets[index], self._frame_cache[index],
+                                                     self._quality.get(index)))
+        else:
+            self.before_pane.set_message("Loading…")
+
+    def request_frames(self, index):
+        if index in self._frame_cache or index in self._frames_loading or index >= len(self.brackets):
             return
-        self._frame_cache.move_to_end(index)
-        frames = frame_labels(self.brackets[index], self._frame_cache[index], result)
-        split = (len(frames)+1)//2
-        self.before_pane.set_frames(frames[:split])
-        self.after_pane.set_frames(frames[split:])
+        self._frames_loading.add(index)
+        generation, bracket, signals = self._thumb_generation, self.brackets[index], self._signals
+        self._frame_pool.start(lambda: signals.frames.emit(generation, index, load_frames(bracket)))
+
+    # --- one step of one photo ------------------------------------------------------
+
+    def picture_after(self, index, step_id):
+        """The saved preview of photo `index` after a step. None if the step ran but left no preview.
+        A step that changed nothing shows the picture it was given."""
+        record = self._pipeline.get(index)
+        order = [name for name, _key in PICTURES]
+        for name, key in reversed(PICTURES[:order.index(step_id) + 1]):
+            image = self.step_previews.get(index, key) if key else None
+            if image is not None:
+                return image
+            if record is None or any(changed(name, record["steps"][r]) for r in BY_ID[name].reports[-1:]):
+                return None
+        return self.step_previews.get(index, "read")         # a single photo has no merge
+
+    def photo_facts(self, index):
+        """Everything already known about photo `index`, for tell(). None without a photo."""
+        if index is None or not 0 <= index < len(self.brackets):
+            return None
+        record, quality = self._pipeline.get(index), self._quality.get(index)
+        if record is not None and record["t0"] is None:
+            record = None                                    # queued
+        bracket, photo = self.brackets[index], Photo()
+        try:
+            photo.frames = [(label, bracket[n]["path"].name) for n, label in
+                            frame_labels(bracket, range(len(bracket)), quality)]
+        except KeyError:
+            photo.frames = [("Exposure", str(frame.get("path", ""))) for frame in bracket]
+        if quality is not None:
+            photo.quality = quality["verdict"], plain_reasons(quality)
+            photo.ev_spread = quality["metrics"].get("ev_spread")
+        photo.steps = record["steps"] if record else None
+        photo.earlier = index in self.results and record is None
+        photo.warnings = self._run_warnings.get(index, [])
+        applied = self._applied_sliders.get(index)
+        if applied:
+            photo.sliders = applied[0] / SLIDER_SCALE, applied[1] / SLIDER_SCALE
+        if index < len(self.bracket_items):
+            photo.scene = self.bracket_items[index].data(SCENE_ROLE) or ""
+        photo.outdoors = self._verdicts.get(index)
+        photo.row = self._saved_rows.get(index, "").strip(" ·⚠")
+        if index in self.results:
+            output = Path(self.results[index][1])
+            web = datashield.web_path(output)
+            photo.output, photo.web = output.name, web.name if web.is_file() else ""
+            if index in self._preview_cache:
+                photo.sizes = self.size_caption(index, self._preview_cache[index][2]).partition(": ")[2]
+        return photo
+
+    def pick_step(self, step_id, by_user=True):
+        """Show this step in the middle and on the right."""
+        self._step = step_id
+        self._step_picked = self._step_picked or by_user
+        self.whole_button.setChecked(False)
+        self.strip.select(step_id)
+        if self._sky_display_index is not None:
+            self._sky_display_index = self._sky_display_mode = None
+        self.refresh_pipeline_view()
+        self.render_step()
+        self.update_sky_buttons()
+
+    def show_whole(self, on):
+        """The middle exposure beside the finished photo, instead of one step."""
+        self._sky_display_index = self._sky_display_mode = None
+        index = self._preview_wanted
+        if on and index in self._preview_cache:
+            self.display_preview(index, *self._preview_cache[index])
+        else:
+            self.render_step()
+        self.update_sky_buttons()
+
+    def render_step(self):
+        """Draw the selected step of the photo on screen: before and after it."""
+        index = self._preview_wanted
+        if index is None or index >= len(self.brackets) or self.whole_button.isChecked():
+            return
+        if self._sky_display_index == index:
+            return                                           # a manual sky preview is showing
+        told = tell(self._step, self.photo_facts(index))
+        step = BY_ID[self._step]
+        self.zoom.reset()
+        if step.id in ("exposures", "check"):
+            self.render_frames(index)
+            return
+        after = self.picture_after(index, step.id) if told.status in ("done", "idle") else None
+        missing = {"none": NOT_RUN, "earlier": NO_PREVIEW, "failed": told.result, "running": "Working…",
+                   "waiting": told.result}.get(told.status, NO_PREVIEW)
+        if told.status == "earlier" and step.id == "export" and index in self._preview_cache:
+            after = self._preview_cache[index][1]            # the finished photo itself is on disk
+        self.preview_status.setText(f"{step.name}: {told.result}" + (
+            ". Small preview; Compare opens the full photo." if after is not None else ""))
+        if step.id == "scene":
+            self.after_column.setVisible(False)
+            self.before_caption.setText("The photo SceneSense looked at")
+            self.after_pane.clear_image()
+            if after is None:
+                self.before_pane.set_message(missing)
+            else:
+                self.before_pane.set_image(after)
+                self.zoom.reset(((after.width(), after.height()),) * 2)
+            return
+        self.after_column.setVisible(True)
+        self.before_caption.setText("The exposures" if step.id == "merge" else f"Before {step.name.lower()}")
+        self.after_caption.setText(f"After {step.name.lower()}")
+        before = None
+        if step.id == "merge" and len(self.brackets[index]) > 1:
+            self.show_frames(index)
+        else:
+            order = [name for name, _key in PICTURES]
+            ran = self._pipeline.get(index) is not None and told.status != "none"
+            before = (None if not ran else self.step_previews.get(index, "read") if step.id == "merge"
+                      else self.picture_after(index, order[order.index(step.id) - 1]))
+            if before is None:
+                self.before_pane.set_message(NO_PREVIEW if ran or told.status == "earlier" else NOT_RUN)
+            else:
+                self.before_pane.set_image(before)
+        if after is None:
+            self.after_pane.set_message(missing)
+        else:
+            self.after_pane.set_image(after)
+            first = before if before is not None else after
+            self.zoom.reset(((first.width(), first.height()), (after.width(), after.height())))
 
     def size_caption(self, index, sizes):
         return describe_sizes(index, *sizes, self._results_half_size.get(index, False),
@@ -2798,25 +2931,19 @@ class MainWindow(QMainWindow):
         self._preview_wanted = index
         self._preview_pending = None
         self.zoom.reset()
-        self._frame_pool.clear()
         if self._compare is None:
             self._detail_pool.clear()
         if index not in self.results:
             self._shown = None
-            self.before_pane.clear_image()
-            self.after_pane.clear_image()
-            self.before_caption.setText("Source frames")
-            self.after_caption.setText("Brighter exposures" if len(self.brackets[index]) > 1 else "After")
-            self.render_frames(index)
-            if index not in self._frame_cache:
-                generation, bracket, signals = self._thumb_generation, self.brackets[index], self._signals
-                self._frame_pool.start(lambda: signals.frames.emit(generation, index, load_frames(bracket)))
+            self.whole_button.setChecked(False)
+            self.render_step()
             self.update_sky_buttons()
             return
         if index in self._preview_cache:
             self.display_preview(index, *self._preview_cache[index])
             return
         self.preview_status.setText(f"Loading preview for bracket {index + 1}…")
+        self.render_step()
         if self._preview_thread is not None:
             # A decode is already running and cannot be interrupted; queue this one.
             self._preview_pending = index
@@ -2844,8 +2971,9 @@ class MainWindow(QMainWindow):
             if index == self._preview_wanted:
                 self._shown = None
                 self.update_sky_buttons()
-                self.before_pane.clear_image()
-                self.after_pane.clear_image()
+                if self.whole_button.isChecked():
+                    self.before_pane.clear_image()
+                    self.after_pane.clear_image()
                 self.preview_status.setText(f"Preview failed: {error}")
             if self._compare is not None and self._compare.index == index:
                 self._compare.set_message(f"The photos could not be loaded: {error}")
@@ -2861,11 +2989,17 @@ class MainWindow(QMainWindow):
     def display_preview(self, index, before, after, sizes):
         before_path, after_path = self.results[index]
         self._shown = index
+        self._sky_display_index = None
+        self._sky_display_mode = None
+        self.refresh_pipeline_view()
+        if not self.whole_button.isChecked():
+            self.render_step()
+            self.update_sky_buttons()
+            return
+        self.after_column.setVisible(True)
         self.zoom.reset(sizes)
         self.before_pane.set_image(before)
         self.after_pane.set_image(after)
-        self._sky_display_index = None
-        self._sky_display_mode = None
         source = "single photo" if index < len(self.brackets) and len(self.brackets[index]) == 1 else "middle exposure"
         self.before_caption.setText(f"Before — {before_path.name} ({source})")
         self.after_caption.setText(f"After — {after_path.name}")
@@ -2923,18 +3057,24 @@ class MainWindow(QMainWindow):
         self.bracket_items[index].setData(STEPS_ROLE, pipeline_summary(record) if record else None)
 
     def refresh_pipeline_view(self):
+        """Redraw the step strip and the details on the right for the photo they are about."""
         index = self._pipeline_focus
-        if index is None or not 0 <= index < len(self.brackets):
-            self.pipeline_view.set_record("No bracket selected", None)
-        else:
-            record = self._pipeline.get(index)
-            if record is not None and record["t0"] is None and not self._run_active:
-                record = None                       # was queued, but the run ended first
-            self.pipeline_view.set_record(f"Bracket {index + 1} of {len(self.brackets)}", record,
-                                          live=self._run_active and index == self._live_index)
+        photo = self.photo_facts(index)
+        first = self._thumbs.get(index)
+        if photo is not None and first is None:
+            self.request_thumbnail(index)
+        for step in STEPS:
+            told = tell(step.id, photo)
+            raw = step.id in ("exposures", "check")
+            image = first if raw else None
+            if photo is not None and not raw and told.status in ("done", "idle"):
+                image = self.picture_after(index, step.id)
+            if told.status == "earlier" and step.id == "export" and index in self._preview_cache:
+                image = self._preview_cache[index][1]
+            self.strip.cells[step.id].set_step(image, told)
+        self.panel.show_step(self._step, self.strip.cells[self._step].told)
         self.follow_button.setVisible(self._run_active and self._live_index is not None
                                       and self._pipeline_focus != self._live_index)
-        self.refresh_bracket_card()
 
     def middle_frame(self, index):
         """The frame the worker uses as "before", or None if there is no file to show."""
@@ -2944,34 +3084,13 @@ class MainWindow(QMainWindow):
         except (IndexError, KeyError, TypeError):
             return None
 
-    def refresh_bracket_card(self):
-        """Show the picture of the bracket the Pipeline tab is about (display only)."""
-        index = self._pipeline_focus
-        if index is None or not 0 <= index < len(self.brackets):
-            self.bracket_card.clear()
-            return
-        path = self.middle_frame(index)
-        if path is None:
-            self.bracket_card.clear()
-            return
-        image = self._thumbs.get(index)
-        if image is not None:
-            state = "ready"
-        elif index in self._thumb_failed:
-            state = "failed"
-        else:
-            state = "loading"
-            self.request_thumbnail(index)
-        self.bracket_card.set_bracket(f"Bracket {index + 1} of {len(self.brackets)}", path.name, image, state,
-                                      live=self._run_active and index == self._live_index)
-
     def request_thumbnail(self, index):
         path = self.middle_frame(index)
         if (path is None or index in self._thumbs
                 or index in self._thumb_failed or index in self._thumb_loading):
             return
         self._thumb_loading.add(index)
-        QThreadPool.globalInstance().start(
+        self._thumb_pool.start(
             ThumbnailTask(self._thumb_generation, index, path, self._thumb_signals))
 
     @Slot(int, int, object, str)
@@ -2980,13 +3099,14 @@ class MainWindow(QMainWindow):
             return                                  # from a folder that has since been replaced
         self._thumb_loading.discard(index)
         if image is not None:
+            image = image.scaled(360, 360, Qt.KeepAspectRatio, Qt.SmoothTransformation)    # one per photo stays in memory
             self._thumbs[index] = image
-            if len(self._thumbs) > 20:
-                self._thumbs.pop(next(iter(self._thumbs)))
+            if index < len(self.bracket_items):
+                self.bracket_items[index].setData(THUMB_ROLE, QPixmap.fromImage(image))
         else:
             self._thumb_failed.add(index)
         if index == self._pipeline_focus:
-            self.refresh_bracket_card()
+            self.refresh_pipeline_view()
 
     def on_pipeline_run_queued(self, indices):
         for i in indices:
@@ -2994,23 +3114,19 @@ class MainWindow(QMainWindow):
             self.set_pipeline_row(i)
         self._run_active = True
         self._run_started = time.perf_counter()        # for the "done in N s" notice only
-        if self._refusing_one:                         # a slider move: stay on the tab the user is on
+        if self._refusing_one:                         # a slider move: stay on the step the user is on
             self.refresh_pipeline_view()
             return
-        self._follow_live = True
-        self.pipeline_tab.setChecked(True)
-        self.right_stack.setCurrentIndex(1)
+        self._follow_live, self._step_picked = True, False
         self.refresh_pipeline_view()
 
     @Slot(int)
     def on_pipeline_started(self, index):
         self._pipeline[index] = new_pipeline_record(time.perf_counter())
         self._live_index = index
-        queued = [i for i, r in self._pipeline.items() if r["t0"] is None]
-        if queued:
-            self.request_thumbnail(min(queued, key=lambda i: (i < index, i)))   # have the next one ready
-        if self._follow_live:
+        if self._follow_live and not self._refusing_one:
             self._pipeline_focus = index
+            self.show_preview(index)
         self.set_pipeline_row(index)
         self.refresh_pipeline_view()
 
@@ -3024,11 +3140,22 @@ class MainWindow(QMainWindow):
         update_pipeline_record(record, step, status, note, time.perf_counter())
         self.set_pipeline_row(index)
         if index == self._pipeline_focus:
+            shown = next((s.id for s in STEPS if step in s.reports), None)
+            if status == "running" and self._run_active and self._follow_live and not self._step_picked \
+                    and index == self._live_index and shown not in (None, self._step):
+                self.pick_step(shown, by_user=False)            # walk along with the photo being processed
+                return
             self.refresh_pipeline_view()
+            if shown == self._step and status != "running":
+                self.render_step()
 
     @Slot(int, str)
     def on_step_preview(self, index, _step):
         """A worker saved a new small copy of photo `index`."""
+        if index == self._pipeline_focus:
+            self.refresh_pipeline_view()
+        if index == self._preview_wanted:
+            self.render_step()
 
     @Slot(int, bool, str, object, object)
     def on_pipeline_bracket_done(self, index, ok, _message, _before, _after):
@@ -3036,6 +3163,10 @@ class MainWindow(QMainWindow):
         if record is not None:
             record["t1"], record["ok"] = time.perf_counter(), ok
         self.set_pipeline_row(index)
+        if ok and index == self._pipeline_focus and self._run_active and not self._step_picked \
+                and not self._refusing_one and record is not None:
+            # Rest on the last step that changed the picture.
+            self.pick_step("sky" if changed("sky", record["steps"]["sky"]) else "colour", by_user=False)
         if index == self._pipeline_focus:
             self.refresh_pipeline_view()
 
@@ -3057,6 +3188,8 @@ class MainWindow(QMainWindow):
         self._pipeline_focus = self._live_index = None
         self._thumbs, self._thumb_failed, self._thumb_loading = {}, set(), set()
         self._frame_cache.clear()
+        self._frames_loading.clear()
+        self._run_warnings, self._saved_rows = {}, {}
         self._thumb_generation += 1
         self.refresh_pipeline_view()
 
@@ -3067,10 +3200,12 @@ class MainWindow(QMainWindow):
         self._pipeline_focus = index
         self._follow_live = self._run_active and index == self._live_index
         self.refresh_pipeline_view()
+        self.update_sky_buttons()
 
     def follow_live(self):
         self._follow_live = True
         self._pipeline_focus = self._live_index
+        self.show_preview(self._live_index)
         self.refresh_pipeline_view()
 
     def clear_previews(self):
@@ -3098,6 +3233,8 @@ class MainWindow(QMainWindow):
         self._sky_display_mode = None
         self.before_pane.clear_image()
         self.after_pane.clear_image()
+        self.after_column.setVisible(True)
+        self.whole_button.setChecked(False)
         self.before_caption.setText("Before")
         self.after_caption.setText("After")
         self.preview_status.setText("Process a bracket, or click one that is already done.")
@@ -3154,6 +3291,7 @@ class MainWindow(QMainWindow):
                     item.setText(f"{item.text()}  — not processed: the run stopped")
         if not self._refusing_one and self._preview_wanted in self.results:
             self.list.setCurrentItem(self.bracket_items[self._preview_wanted])
+        self.update_count()
         self.show_run_toast(fused, failed, cancelled, skipped, problems, reason, left)
 
     # --- thread management -----------------------------------------------------
@@ -3216,8 +3354,14 @@ class MainWindow(QMainWindow):
         self.offer_resume()
         self.run_post_queue()
 
+    def update_count(self):
+        total = len(self.brackets)
+        self.count_label.setText(f"{len(self.results)} of {total} photo{'' if total == 1 else 's'} finished"
+                                 if total else "Choose a folder to start")
+
     def set_busy(self, busy, processing=False):
         self._busy = busy
+        self.update_count()
         locked = busy or self._sky_thread is not None
         self.input_button.setEnabled(not locked)
         self.frames_per_bracket.setEnabled(not locked)
@@ -3239,7 +3383,6 @@ class MainWindow(QMainWindow):
         self.process_button.setText("Cancel" if processing else "Resume" if self._paused else "Process")
         # Look only: Cancel is an outline with a stop icon, Process is white.
         self.process_button.setIcon(icon("stop", T.TEXT) if processing else QIcon())
-        self.process_button.set_trailing(None if processing else "arrow")
         self.process_button.setProperty("danger", processing)
         self.process_button.style().unpolish(self.process_button)
         self.process_button.style().polish(self.process_button)
@@ -3314,12 +3457,12 @@ class MainWindow(QMainWindow):
             self._preview_thread.wait()
         self.zoom.reset()
         self._fused_cache.clear()
-        for pool in (self._frame_pool, self._detail_pool):
+        for pool in (self._frame_pool, self._detail_pool, self._thumb_pool):
             pool.clear()
             pool.waitForDone()
         self.reset_quality()
         self._quality_pool.waitForDone()                 # at most two brackets still being checked
-        QThreadPool.globalInstance().waitForDone(3000)   # a "now processing" picture still loading
+        QThreadPool.globalInstance().waitForDone(3000)   # the compare popup may still be lining up two photos
         self.step_previews.close()
         event.accept()
 

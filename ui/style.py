@@ -59,10 +59,6 @@ class T:
     RADIUS = RADIUS_LG = 2
 
 
-def _families(names):
-    return ", ".join(f'"{n}"' for n in names)
-
-
 def label_font(px=11, base=None):
     """Small labels: captions and module names."""
     font = QFont(base) if base is not None else QFont()
@@ -96,22 +92,16 @@ QToolTip {{
     padding: 6px 8px;
 }}
 
-/* ---------- Header ---------- */
-#AppHeader {{
-    background-color: {T.APP};
-    border-bottom: 1px solid {T.BORDER};
-}}
-#AppHeader QWidget, #AppHeader QLabel {{ background: transparent; }}
-#AppTitleLabel {{
-    color: {T.TEXT};
-    font-family: {_families(T.FONT_DISPLAY)};
-    font-size: 17px;
-    font-weight: 600;
-}}
-#AppSubtitleLabel {{
-    color: {T.TEXT_3};
-    font-size: 12px;
-}}
+/* ---------- Top bar and step strip ---------- */
+#AppHeader, #StepStrip {{ border-bottom: 1px solid {T.BORDER}; }}
+#AppHeader QLabel {{ background: transparent; }}
+#AppTitleLabel, #ShootLabel, #StepTitle {{ font-size: 16px; font-weight: 600; }}
+#ShootLabel {{ font-size: 14px; }}
+#CountLabel {{ color: {T.TEXT_2}; font-size: 12px; }}
+#StepTitle {{ font-size: 18px; }}
+#AiLabel {{ color: {T.AI}; font-size: 14px; font-weight: 600; }}
+#FactName, #ModuleLabel {{ color: {T.TEXT_2}; font-size: 12px; }}
+#FactValue {{ font-size: 12px; }}
 
 /* ---------- Side panels ---------- */
 #Sidebar, #Inspector, #InspectorBody, #ViewerPanel {{
@@ -120,9 +110,9 @@ QToolTip {{
 QScrollArea#Inspector {{ border: none; }}
 
 QLabel#SectionTitle {{
-    color: {T.TEXT_3};
-    font-family: {_families(T.FONT_LABEL)};
-    font-size: 12px;
+    color: {T.TEXT};
+    font-size: 13px;
+    font-weight: 600;
     padding: 0px;
 }}
 QLabel#FieldLabel {{
@@ -177,10 +167,6 @@ QLabel#PaneCaption {{
 QLabel#PreviewCaptionLabel {{
     color: {T.TEXT_2};
     font-size: 12px;
-    background-color: {T.APP};
-    border: 1px solid {T.BORDER};
-    border-radius: {T.RADIUS}px;
-    padding: 9px 14px;
 }}
 
 /* ---------- Status bar ---------- */
@@ -246,19 +232,6 @@ QPushButton#PrimaryButton:disabled {{
     color: {T.TEXT_OFF};
     border: 1px solid {T.BORDER};
 }}
-/* ---------- Segmented tabs (Settings | Pipeline) ----------
-   SegmentBar paints the track and the sliding pill itself; the buttons only carry the text. */
-QPushButton[segment="true"] {{
-    background-color: transparent;
-    color: {T.TEXT_3};
-    border: none;
-    border-radius: 2px;
-    padding: 7px 12px;
-    font-weight: 700;
-}}
-QPushButton[segment="true"]:hover {{ color: {T.TEXT_2}; }}
-QPushButton[segment="true"]:checked {{ color: {T.ACCENT_INK}; }}
-
 /* ---------- Spin box ---------- */
 QSpinBox {{
     background-color: {T.RAISED};
