@@ -747,7 +747,8 @@ class BracketDelegate(QStyledItemDelegate):
         # long file name, or beside the Compare button, it would be cut off.
         parts = detail.split(" · ")
         kept = [part for part in parts if part.startswith(
-            ("sky kept: mask unsure", "sky kept: scene unsure", "adjustment not applied", UPDATING))]
+            ("sky kept: mask unsure", "sky kept: scene unsure", "adjustment not applied",
+             "This sky may not match", UPDATING))]
         if kept:
             detail = " · ".join(part for part in parts if part not in kept)
         steps, current = index.data(STEPS_ROLE) or ((), "")

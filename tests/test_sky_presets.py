@@ -19,7 +19,7 @@ from PySide6.QtWidgets import QApplication, QMenu
 from core import scheduler
 from core.image_io import existing_extra, imwrite_any
 from core.prototype import find_frames
-from processing import aeroswap as sky, scenesense, sky_presets as presets, tonesync
+from processing import aeroswap as sky, scenesense, sky_blend as blend, sky_presets as presets, tonesync
 from ui.main_window import MainWindow
 from ui.sky_gallery import thumbnail
 from ui.widgets import SCENE_ROLE
@@ -36,12 +36,10 @@ class LightingTests(unittest.TestCase):
         rng = np.random.default_rng(17)
         image = rng.integers(80, 220, (200, 300, 3), np.uint8)
         custom = rng.integers(0, 255, (123, 100, 3), np.uint8)
-        from processing.sky_replace import fill_frame
         for photo in (None, custom):
             result = sky.replace_sky(image, True, photo, mask(), strength=0)
-            new_sky = (sky.blue_sky(200, 300, sky.horizon_row(result.alpha)) if photo is None
-                       else fill_frame(photo, 300, 200))
-            np.testing.assert_array_equal(result.image, sky.composite(image, new_sky, result.alpha))
+            self.assertTrue(result.applied)
+            self.assertGreater(float(cv2.absdiff(result.image, image)[:70].mean()), 10)
             np.testing.assert_array_equal(result.image[result.alpha == 0], image[result.alpha == 0])
 
     def test_strength_caps_feather_and_evening_warmth(self):
@@ -67,7 +65,7 @@ class LightingTests(unittest.TestCase):
                 self.assertFalse(result.applied)
 
     def test_cache_sizes_types_and_fit(self):
-        self.assertEqual(presets.name(presets.DEFAULT), "Scattered Cumulus")
+        self.assertEqual(presets.name(presets.DEFAULT), "Morning Cirrus")
         self.assertEqual([presets.kind(p) for p in presets.PRESETS[:8]],
                          ["day", "day", "golden", "sunset", "blue-hour", "overcast", "day", "golden"])
         for path in presets.PRESETS:
@@ -79,6 +77,39 @@ class LightingTests(unittest.TestCase):
         # Same width, no stretching. The brightest band is retained on the horizon side.
         self.assertEqual(int(fitted[79, 0, 0]), 199)
         self.assertEqual(int(fitted[0, 0, 0]), 120)
+
+
+class LoadingTests(unittest.TestCase):
+    def test_own_photos_get_their_type_from_the_file_name(self):
+        for name, kind in (("my-blue-hour.jpg", "blue-hour"), ("Blue Hour 2.png", "blue-hour"),
+                           ("beach_sunset.jpg", "sunset"), ("holiday.jpg", "day"), ("03-golden.jpg", "golden")):
+            self.assertEqual(presets.type_of(Path(name)), kind, name)
+
+    def test_photos_added_to_the_folder_are_offered_and_broken_ones_are_skipped(self):
+        import subprocess, sys, shutil
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(__file__).resolve().parents[1]
+            for part in ("processing/sky_presets.py", "core/image_io.py"):
+                (Path(d) / part).parent.mkdir(exist_ok=True)
+                shutil.copy(root / part, Path(d) / part)
+            folder = Path(d) / "assets" / "skies"
+            folder.mkdir(parents=True)
+            shutil.copytree(root / "ui", Path(d) / "ui", ignore=shutil.ignore_patterns("assets", "__pycache__"))
+            imwrite_any(folder / "07-Morning-Cirrus.png", np.full((40, 60, 3), 200, np.uint8))
+            imwrite_any(folder / "my-dusk.JPG", np.full((40, 60, 3), 60, np.uint8))
+            (folder / "broken.jpg").write_bytes(b"not an image")
+            (folder / "notes.txt").write_text("x")
+            code = ("from PySide6.QtWidgets import QApplication; a = QApplication([]);"
+                    "from ui.sky_gallery import SkyGallery; from processing import sky_presets as p; g = SkyGallery();"
+                    "print([g.item(i).text() for i in range(g.count())], [p.kind(x) for x in p.PRESETS])")
+            out = subprocess.run([sys.executable, "-c", code], cwd=d, capture_output=True, text=True, timeout=120)
+            self.assertEqual(out.stdout.strip(), "['Morning Cirrus', 'my dusk'] ['day', 'day', 'blue-hour']", out.stderr)
+
+    def test_a_stray_pixel_does_not_move_the_sky(self):
+        photo = presets.load(presets.DEFAULT)
+        clean, stray = mask(), mask()
+        stray[190, 150] = 1
+        np.testing.assert_array_equal(presets.fit(photo, clean)[:80], presets.fit(photo, stray)[:80])
 
 
 class SceneAndBackupTests(unittest.TestCase):
@@ -148,6 +179,43 @@ class SceneAndBackupTests(unittest.TestCase):
                 self.wait(w)
                 self.assertTrue(w._sky_cache[0].applied)
             self.assertEqual(scenesense.saved_correction(output, scheduler.DEFAULT_DB), "exterior")
+
+    def test_night_photo_keeps_its_sky_and_offers_only_blue_hour(self):
+        image = np.full((200, 300, 3), 12, np.uint8)
+        image[:80] = (90, 45, 40)
+        imwrite_any(self.root / "house.jpg", image)
+        w = MainWindow()
+        self.addCleanup(w.close)
+        w.show()
+        blue = next(p for p in presets.PRESETS if presets.kind(p) == "blue-hour")
+        with patch.object(scenesense, "_probabilities", return_value=(.87, {})), \
+             patch.object(sky, "sky_probability", return_value=mask()), \
+             patch("ui.main_window.check_bracket", return_value={"verdict": "ok", "reasons": [], "metrics": {}}):
+            w.set_input(self.root)
+            self.wait(w)
+            w.straighten.setChecked(False)
+            w.web_export.setChecked(False)
+            w.batch_gallery.select_path(blue)               # not even a blue-hour batch sky is used by itself
+            w.process_or_cancel()
+            self.wait(w)
+            output = w.results[0][1]
+            self.assertFalse(sky.nosky_path(output).exists())
+            before = output.read_bytes()
+            w.preview_sky_selected()
+            self.wait(w)
+            self.assertIn("night or dusk", w.preview_status.text())
+            offered = [w.sky_gallery.item(i).data(Qt.UserRole) for i in range(w.sky_gallery.count())
+                       if w.sky_gallery.item(i).flags() & Qt.ItemIsEnabled]
+            self.assertEqual(offered, [blue])
+            w.preview_preset(presets.DEFAULT)
+            self.wait(w)
+            self.assertNotIn(0, w._sky_composite_cache)
+            self.assertIn("only a blue-hour sky", w.preview_status.text())
+            w.preview_preset(blue)
+            self.wait(w)
+            self.assertEqual(w._sky_composite_cache[0][1], blue)
+            self.assertTrue(w.save_sky_button.isEnabled())
+            self.assertEqual(output.read_bytes(), before)
 
     def test_backup_scan_and_legacy_resume_lookup(self):
         output = self.root / "house_fused.jpg"

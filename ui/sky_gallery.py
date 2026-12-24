@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QListWidget, QListWidgetItem
 from processing import sky_presets
 
 
-@lru_cache(maxsize=len(sky_presets.PRESETS))
+@lru_cache(maxsize=max(8, len(sky_presets.PRESETS)))
 def thumbnail(path):
     rgb = sky_presets.load(path)
     h, w = rgb.shape[:2]
@@ -36,7 +36,7 @@ class SkyGallery(QListWidget):
                 continue
             item = QListWidgetItem(icon, sky_presets.name(path))
             item.setData(Qt.UserRole, path)
-            item.setToolTip(f"{item.text()} · {sky_presets.kind(path)}")
+            item.setToolTip(f"{item.text()} · {sky_presets.type_of(path)}")
             self.addItem(item)
         self.select_path(sky_presets.DEFAULT)
 
@@ -45,6 +45,14 @@ class SkyGallery(QListWidget):
             if self.item(i).data(Qt.UserRole) == path:
                 self.setCurrentRow(i)
                 return
+
+    def only(self, kind):
+        """Offer only skies of this type; None offers all."""
+        for i in range(self.count()):
+            item = self.item(i)
+            allowed = kind is None or sky_presets.type_of(item.data(Qt.UserRole)) == kind
+            flags = Qt.ItemIsSelectable | Qt.ItemIsEnabled
+            item.setFlags(item.flags() | flags if allowed else item.flags() & ~flags)
 
     def path(self):
         item = self.currentItem()

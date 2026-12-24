@@ -9,10 +9,17 @@ import numpy as np
 from core.image_io import imread_any
 
 FOLDER = Path(__file__).resolve().parents[1] / "assets" / "skies"
+# Your own photos can be added to the folder. Their type comes from the file name: "my-blue-hour.jpg".
+WORDS = (("blue-hour", "blue-hour"), ("night", "blue-hour"), ("dusk", "blue-hour"), ("sunset", "sunset"),
+         ("golden", "golden"), ("sunrise", "golden"), ("dawn", "golden"), ("overcast", "overcast"),
+         ("cloudy", "overcast"), ("grey", "overcast"), ("gray", "overcast"))
+STRONG_LIGHT = ("clear", "sunny", "scattered")               # day skies with hard sunlight
 TYPES = {"01": "day", "02": "day", "03": "golden", "04": "sunset",
          "05": "blue-hour", "06": "overcast", "07": "day", "08": "golden"}
-PRESETS = tuple(sorted(p for p in FOLDER.glob("*") if p.suffix.lower() in (".jpg", ".png")))
-DEFAULT = next((p for p in PRESETS if p.stem == "02-Scattered-Cumulus"), None)
+PRESETS = tuple(sorted(p for p in FOLDER.glob("*") if p.suffix.lower() in (".jpg", ".jpeg", ".png")))
+DEFAULT = next((p for p in PRESETS if p.stem == "07-Morning-Cirrus"), None)
+
+STRAY = 0.002                      # share of the sky's pixels that may lie outside the fitted sky
 
 
 def name(path):
@@ -21,11 +28,29 @@ def name(path):
     return (rest if number.isdigit() and rest else stem).replace("-", " ")
 
 
+def type_of(path):
+    """day, golden, sunset, blue-hour or overcast, for any sky photo. None: the generated blue sky."""
+    if path is None:
+        return "day"
+    words = "-".join(Path(path).stem.lower().replace("_", " ").replace("-", " ").split())
+    for word, found in WORDS:
+        if word in words:
+            return found
+    return TYPES.get(words.partition("-")[0], "day") if Path(path) in PRESETS else "day"
+
+
 def kind(path):
-    return TYPES.get(path.stem.partition("-")[0], "day") if path in PRESETS else None
+    return type_of(path) if path in PRESETS else None
 
 
-@lru_cache(maxsize=len(PRESETS))
+def strong_light(path):
+    """True for skies that go with hard sun or a sunset."""
+    if path is None or type_of(path) in ("golden", "sunset"):
+        return True
+    return type_of(path) == "day" and any(word in Path(path).stem.lower() for word in STRONG_LIGHT)
+
+
+@lru_cache(maxsize=max(8, len(PRESETS)))
 def load(path):
     """Only preset files enter this cache. Custom sky photos stay user-editable."""
     if path not in PRESETS:
@@ -47,9 +72,12 @@ def fit(sky, alpha):
     mask = alpha > .5
     if not mask.any():
         raise ValueError("No visible sky in the refined mask")
-    cols = np.flatnonzero(mask.any(axis=0))
-    rows = np.flatnonzero(mask.any(axis=1))
-    left, right, bottom = int(cols[0]), int(cols[-1])+1, int(rows[-1])+1
+    # Ignore the last few pixels in each direction: one stray pixel must not move the whole sky.
+    cols, rows = mask.sum(axis=0), mask.sum(axis=1)
+    stray = STRAY * int(mask.sum())
+    left = int(np.searchsorted(np.cumsum(cols), stray, side="right"))
+    right = w - int(np.searchsorted(np.cumsum(cols[::-1]), stray, side="right"))
+    bottom = h - int(np.searchsorted(np.cumsum(rows[::-1]), stray, side="right"))
     width = right - left
     sh, sw = sky.shape[:2]
     scale = max(width / sw, bottom / sh)
