@@ -659,6 +659,9 @@ class BracketList(QListWidget):
                    "Choose a folder of RAW, TIFF or JPEG exposure brackets to get started.")
 
 
+UPDATING = "Updating…"                          # row note while a slider change is applied
+
+
 class BracketDelegate(QStyledItemDelegate):
     """Paints the rows MainWindow adds, without changing their text or data.
 
@@ -683,7 +686,7 @@ class BracketDelegate(QStyledItemDelegate):
             return QRectF()
         inner = rect.adjusted(self.PAD + 4, 9, -self.PAD, -8)
         line_top = inner.top() + 39 + (12 if row["steps"] else 0) + (18 if row["note"] else 0)
-        return QRectF(inner.right() - self.COMPARE_W, line_top - 5, self.COMPARE_W, self.COMPARE_H)
+        return QRectF(inner.right() - self.COMPARE_W, line_top, self.COMPARE_W, self.COMPARE_H)
 
     def compare_rect_for(self, option_rect, index):
         return self._compare_rect(QRectF(option_rect).adjusted(6, 1, -6, -1), self._parse(index))
@@ -743,7 +746,8 @@ class BracketDelegate(QStyledItemDelegate):
         # An outdoor photo that kept its old sky: the reason gets its own line, because after the
         # long file name, or beside the Compare button, it would be cut off.
         parts = detail.split(" · ")
-        kept = [part for part in parts if part.startswith(("sky kept: mask unsure", "adjustment not applied"))]
+        kept = [part for part in parts if part.startswith(
+            ("sky kept: mask unsure", "sky kept: scene unsure", "adjustment not applied", UPDATING))]
         if kept:
             detail = " · ".join(part for part in parts if part not in kept)
         steps, current = index.data(STEPS_ROLE) or ((), "")
@@ -914,7 +918,7 @@ class BracketDelegate(QStyledItemDelegate):
                 p.drawRoundedRect(QRectF(inner.left() + n * (seg_w + gap), inner.top() + 42, seg_w, 4), 2, 2)
             line_top += 12
         if row["note"]:
-            p.setPen(QColor(T.WARNING))
+            p.setPen(QColor(T.ACCENT_TEXT if row["note"] == UPDATING else T.WARNING))
             p.drawText(QRectF(inner.left(), line_top, inner.width(), 16), Qt.AlignVCenter | Qt.AlignLeft,
                        fm.elidedText(row["note"], Qt.ElideRight, int(inner.width())))
             line_top += 18
@@ -926,6 +930,8 @@ class BracketDelegate(QStyledItemDelegate):
             p.setPen(QColor(T.ACCENT_TEXT if row["current"] else
                             T.DANGER if row["state"] in ("failed", "skipped") else
                             T.WARNING if row["state"] == "problem" else T.TEXT_2))
+            if not button.isNull():
+                line_top = button.center().y() - 8      # on one line with the button
             p.drawText(QRectF(inner.left(), line_top, text_w, 16), Qt.AlignVCenter | Qt.AlignLeft,
                        fm.elidedText(text, Qt.ElideRight, int(text_w)))
         if not button.isNull():

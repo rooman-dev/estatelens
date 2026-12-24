@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from core import memory_guard, prototype as P, truevertical
-from processing import datashield as D, tonesync as T
+from processing import datashield as D, lumamerge, tonesync as T
 
 
 def frame(exposure, lens="main", name="a.dng"):
@@ -47,6 +47,45 @@ class ShotProblemsTests(unittest.TestCase):
         with patch.object(memory_guard, "frame_megapixels", side_effect=lambda p, half: {"s": 1, "b": 9}[p.stem]):
             need = memory_guard.estimate_mb([{"path": Path("s.dng")}, {"path": Path("b.dng")}], False)
         self.assertEqual(need, memory_guard.MB_PER_FRAME_MEGAPIXEL * 9 * 2)
+
+
+class ExposureGapTests(unittest.TestCase):
+    def test_only_a_repeat_next_to_a_big_gap_gets_a_middle_exposure(self):
+        from core.prototype import exposure_gap
+        gap = [frame(e, name=n) for e, n in ((1 / 5000, "dark.dng"), (1 / 45, "a.dng"), (1 / 45, "b.dng"))]
+        dark, bright, ratio = exposure_gap(gap)
+        self.assertEqual((dark["path"].name, bright["path"].name), ("dark.dng", "b.dng"))
+        self.assertAlmostEqual(ratio, 5000 / 45, places=3)
+        self.assertIsNone(exposure_gap([frame(e) for e in (1 / 800, 1 / 45, 1 / 45)]))      # small gap
+        self.assertIsNone(exposure_gap([frame(e) for e in (1 / 5000, 1 / 400, 1 / 45)]))    # a normal bracket
+        self.assertIsNone(exposure_gap([frame(e, name="a.jpg") for e in (1 / 5000, 1 / 45, 1 / 45)]))
+        self.assertIsNone(exposure_gap(gap[:2]))
+
+    def test_middle_exposure_is_what_the_camera_would_have_taken(self):
+        def develop(light):                     # rawpy's default tone curve
+            light = np.clip(light, 0, 1)
+            return (255 * np.where(light < 0.018, 4.5 * light, 1.099 * light ** 0.45 - 0.099)).astype(np.float32)
+        light = np.linspace(0, 1, 500)
+        made = lumamerge.middle_exposure(develop(light / 100), 100)
+        np.testing.assert_allclose(made, develop(light / 10), atol=0.5)
+
+    def test_wall_that_clips_colour_by_colour_is_not_taken_for_movement(self):
+        """A warm lit wall turns white in red first and blue last; something dark that moved is still found."""
+        def develop(light):
+            light = np.clip(light, 0, 1)
+            return (255 * np.where(light < 0.018, 4.5 * light, 1.099 * light ** 0.45 - 0.099)).astype(np.float32)
+        rng = np.random.default_rng(0)
+        glow = np.tile(np.geomspace(0.05, 6, 900, dtype=np.float32), (600, 1))
+        scene = np.dstack([glow, 0.8 * glow, 0.45 * glow])
+        dark = np.round(develop(scene / 100) + rng.normal(0, 0.5, scene.shape)).clip(0, 255).astype(np.float32)
+        moved = scene.copy()
+        moved[380:560, 620:800] = 0.05
+        middle = lumamerge.middle_exposure(dark, 100)
+        still = lumamerge.remove_ghosts([dark, middle, develop(scene)], made=True)
+        self.assertLess(still.fractions[2], 0.002)
+        result = lumamerge.remove_ghosts([dark, middle, develop(moved)], made=True)
+        self.assertGreater(result.images[2][420:520, 660:760].mean(), 200)       # the dark thing is gone
+        np.testing.assert_array_equal(result.images[2][:250], develop(moved)[:250])
 
 
 class ToneGroupTests(unittest.TestCase):

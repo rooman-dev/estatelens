@@ -36,6 +36,7 @@ import json
 import multiprocessing
 import queue
 import sqlite3
+import sys
 import threading
 import time
 from datetime import datetime
@@ -51,7 +52,7 @@ from core.prototype import (CLAHE_CLIP, JPEG_ONLY_WARNING, JPEG_QUALITY, SATURAT
                             read_bias, read_exif, read_shot)
 from core.image_io import existing_extra
 from core.memory_guard import GUIDE_FACTOR, OVERLAP, TILED_NOTE, choose_tile_size
-from core.truevertical import correct_perspective_with_diagnostics
+from core.truevertical import correct_perspective_with_diagnostics, line_picture
 
 DEFAULT_DB = Path("data/estatelens.db")
 MEMORY_SAMPLE_SECONDS = 0.02
@@ -333,6 +334,7 @@ def fuse_tiled_to_image(bracket, half_size, do_align, tile_size, overlap=OVERLAP
     height, width = images[0].shape[:2]
     if progress:
         progress("merge", "running", f"fusing in {tile_size} px tiles")
+    lines_from = line_picture(images) if do_perspective else None
     fused, tiles = mertens(images, tile_size, overlap)
     del images
     out = np.clip(fused * 255, 0, 255).astype(np.uint8)
@@ -343,7 +345,7 @@ def fuse_tiled_to_image(bracket, half_size, do_align, tile_size, overlap=OVERLAP
     if do_perspective:
         if progress:
             progress("straighten", "running", "")
-        out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"))
+        out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"), lines_from)
         note = (f"perspective {diag['correction_deg']:.1f} deg"
                 if diag["applied"] else f"no perspective ({diag['reason']})")
     if progress:
@@ -400,6 +402,14 @@ def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, satur
         exported = datashield.web_step(out, bracket[len(bracket) // 2]["path"], out_path)
         web = datashield.web_note(exported)
     return note, (width, height), tiles, sky, web
+
+
+def utf8_output():
+    """Print in UTF-8 even when output goes to a file or a pipe, where Windows picks an older
+    encoding that has no "⚠" and stops the job with an error."""
+    for stream in (sys.stdout, sys.stderr):
+        if (getattr(stream, "encoding", None) or "").lower().replace("-", "") != "utf8" and hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
 
 
 def run_job(conn, job):
@@ -616,6 +626,7 @@ def print_history(conn):
 
 
 def main():
+    utf8_output()
     parser = argparse.ArgumentParser(description="Queue and run bracket-fusion jobs from SQLite.")
     parser.add_argument("input_dir", type=Path, nargs="?", help="folder to queue (omit to only resume)")
     parser.add_argument("output_dir", type=Path, nargs="?")

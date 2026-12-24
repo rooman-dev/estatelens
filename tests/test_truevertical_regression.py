@@ -83,6 +83,51 @@ class FocalLengthTests(SingleThreaded):
                 self.assertLess(guessed["correction_deg"], pitch - 0.4)   # the guess under-reports
 
 
+class SameAnswerEveryRunTests(unittest.TestCase):
+    """The full-size merge differs with free memory (tile size) and threads; the correction must not."""
+
+    def exposures(self):
+        rng = np.random.default_rng(1)
+        scene = tilt(pillars(2400, 1800), 4).astype(np.float32)
+        scene += cv2.resize(rng.normal(0, 12, (450, 600, 3)).astype(np.float32), (2400, 1800))
+        return [np.clip(scene * gain, 0, 255).astype(np.float32) for gain in (0.4, 1.0, 1.9)]
+
+    def test_line_picture_is_small_and_identical_with_any_number_of_threads(self):
+        images, threads = self.exposures(), cv2.getNumThreads()
+        try:
+            pictures = []
+            for n in (1, 2, 8, 8):
+                cv2.setNumThreads(n)
+                pictures.append(tv.line_picture(images))
+                self.assertEqual(cv2.getNumThreads(), n)            # the rest of the merge keeps its threads
+        finally:
+            cv2.setNumThreads(threads)
+        self.assertEqual(max(pictures[0].shape), tv.WORK_SIZE)
+        for picture in pictures[1:]:
+            np.testing.assert_array_equal(picture, pictures[0])
+
+    def test_tiles_and_rounding_do_not_change_the_correction(self):
+        from core.scheduler import mertens
+        images = self.exposures()
+        rng, corrections = np.random.default_rng(2), []
+        for tile in (0, 1000):
+            merged = np.clip(mertens(images, tile, 256)[0] * 255, 0, 255).astype(np.int16)
+            merged = np.clip(merged + rng.integers(-1, 2, merged.shape), 0, 255).astype(np.uint8)
+            out, diag = tv.correct_perspective_with_diagnostics(merged, None, tv.line_picture(images))
+            self.assertTrue(diag["applied"], diag["reason"])
+            self.assertEqual(out.shape[1::-1], diag["output_size"])
+            corrections.append((diag["correction_deg"], diag["homography"].tolist()))
+        self.assertAlmostEqual(corrections[0][0], 4, delta=0.1)
+        self.assertEqual(corrections, corrections[:1] * 2)          # exactly equal, not just close
+        self.assertLess(tv.measure_verticality(out)[0], 0.1)        # the big photo really is straight
+
+    def test_declined_correction_returns_the_big_photo_untouched(self):
+        big = np.full((1800, 2400, 3), 128, np.uint8)
+        out, diag = tv.correct_perspective_with_diagnostics(big, None, big[::2, ::2])
+        self.assertFalse(diag["applied"])
+        self.assertIs(out, big)
+
+
 class StabilityTests(SingleThreaded):
     def fake_estimates(self, angles):
         """Make the first estimate and the re-estimates on the altered copies return these angles."""

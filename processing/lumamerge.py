@@ -315,6 +315,24 @@ def align_frames(images, crop=True):
     return AlignResult(out, uncertain, methods)
 
 
+# ----------------------------------------------------------- missing middle exposure
+
+MAX_GAP_EV = 5.0              # neighbouring exposures further apart than this leave tones no frame shows well
+
+
+def middle_exposure(dark, ratio):
+    """The frame a camera would have taken halfway between `dark` and one `ratio` times brighter.
+
+    `dark` is a developed RAW, float32 0-255 with rawpy's default tone curve (gamma 2.222, slope 4.5):
+    the curve is undone, the light scaled by the square root of `ratio`, and the curve applied again.
+    """
+    v = dark / 255.0
+    light = np.where(v < 0.081, v / 4.5, ((np.maximum(v, 0.081) + 0.099) / 1.099) ** (1 / 0.45))
+    light = np.clip(light * np.sqrt(ratio), 0, 1)
+    v = np.where(light < 0.018, 4.5 * light, 1.099 * np.maximum(light, 0.018) ** 0.45 - 0.099)
+    return (255.0 * v).astype(np.float32)
+
+
 # ----------------------------------------------------------- de-ghosting
 
 DEGHOST = True
@@ -402,10 +420,11 @@ def _noise_sigma(image):
     return worst
 
 
-def movement_mask(reference, frame):
+def movement_mask(reference, frame, made=False):
     """-> soft mask (float32, 0-1, frame size): where `frame` shows something the reference doesn't.
 
-    Both are float32 RGB 0-255 of one size, already aligned.
+    Both are float32 RGB 0-255 of one size, already aligned. `made`: the reference is a
+    middle_exposure(), so far darker than a bright `frame` that colours clip one after the other.
     """
     height, width = frame.shape[:2]
     scale = min(1.0, GHOST_WORK_EDGE / max(height, width))
@@ -417,7 +436,11 @@ def movement_mask(reference, frame):
     # Compared on the reference's brightness scale, so a dark frame's differences aren't tiny
     # just because the frame is dark. Each colour separately: a purple coat on a grey wall can
     # have the same average brightness as the wall.
-    in_ref = cv2.GaussianBlur(_predict(frm, back), (0, 0), GHOST_BLUR_SIGMA)
+    in_ref = _predict(frm, back)
+    if made:        # a clipped colour only says "at least this bright": movement if the reference is darker
+        at_least = np.array([np.interp(GHOST_HIGH, *back[c]) for c in range(3)], np.float32)
+        in_ref = np.where(frm >= GHOST_HIGH, np.maximum(ref, at_least), in_ref)
+    in_ref = cv2.GaussianBlur(in_ref, (0, 0), GHOST_BLUR_SIGMA)
     ref_blur = cv2.GaussianBlur(np.clip(ref, GHOST_LOW, GHOST_HIGH), (0, 0), GHOST_BLUR_SIGMA)
     in_ref = np.clip(in_ref, GHOST_LOW, GHOST_HIGH)
     diff = np.abs(in_ref - ref_blur).max(axis=2)
@@ -438,10 +461,11 @@ def movement_mask(reference, frame):
     return np.clip(soft, 0, 1), mappings
 
 
-def remove_ghosts(images):
+def remove_ghosts(images, made=False):
     """Make every frame agree with the middle one where something moved. Float32 RGB 0-255, one size.
 
     The reference frame is never changed, and neither is any pixel outside a moving area.
+    `made`: the middle one is a middle_exposure().
     """
     ref_index = len(images) // 2
     out, fractions, skipped = [], [], []
@@ -450,7 +474,7 @@ def remove_ghosts(images):
             out.append(image)
             fractions.append(0.0)
             continue
-        soft, mappings = movement_mask(images[ref_index], image)
+        soft, mappings = movement_mask(images[ref_index], image, made)
         fraction = float((soft > 0.5).mean())
         if fraction > GHOST_MAX_AREA:
             out.append(image)

@@ -6,6 +6,7 @@ from contextlib import closing
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -270,6 +271,56 @@ class RunTests(TempFolder):
         self.low_memory([False] * 4)
         move_slider()
 
+    def test_slider_on_an_uncached_photo_updates_its_row_and_leaves_the_tab_alone(self):
+        self.scan(1)
+        self.assertEqual(self.process(), ["done"])
+        w, seen = self.window, []
+        w._fused_cache.clear()
+        w.settings_tab.click()
+        w.list.setCurrentItem(w.bracket_items[0])
+        w.contrast.setValue(250)
+        w._post_timer.stop()
+        real = self.sky.return_value
+        self.sky.side_effect = lambda *a, **k: seen.append((w.bracket_items[0].text(), w.right_stack.currentIndex())) or real
+        w.run_post_queue()
+        self.settle()
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0][0].endswith(" · Updating…"), seen)
+        self.assertEqual((seen[0][1], w.right_stack.currentIndex()), (0, 0))
+        self.assertTrue(w.settings_tab.isChecked())
+        self.assertEqual(self.state(0), "done")
+        self.assertNotIn("Updating", w.bracket_items[0].text())
+
+    def test_parent_folder_offers_the_folders_that_have_photos(self):
+        for name, count in (("raw", 6), ("notes", 0)):
+            (self.dir / name).mkdir()
+            for n in range(count):
+                imwrite_any(self.dir / name / f"f{n}.jpg", photo())
+        imwrite_any(self.dir / "raw" / "f0_fused.jpg", photo())         # our own output: not a photo to open
+        w = self.window
+        w.set_input(self.dir)
+        self.wait()
+        self.assertEqual(w.subfolder_label.text(), "No photos here. Found 6 in: raw. Open that folder?")
+        self.assertFalse(w.subfolder_box.isHidden())
+        self.assertEqual([b.text() for b in w.subfolder_buttons], ["Open raw"])
+        self.assertEqual(w.list.count(), 0)
+        w.subfolder_buttons[0].click()
+        self.wait()
+        self.assertEqual((w.input_dir, len(w.brackets)), (self.dir / "raw", 2))
+        self.assertTrue(w.subfolder_box.isHidden())
+
+    def test_several_subfolders_get_a_button_each_most_photos_first(self):
+        for name, count in (("a", 1), ("b", 3)):
+            (self.dir / name).mkdir()
+            for n in range(count):
+                (self.dir / name / f"f{n}.dng").write_bytes(b"")
+                (self.dir / name / f"f{n}.jpg").write_bytes(b"")        # the RAW's own JPEG: same photo
+        self.window.set_input(self.dir)
+        self.wait()
+        self.assertEqual(self.window.subfolder_label.text(),
+                         "No photos here. Found 3 in: b, 1 in: a. Open one of them?")
+        self.assertEqual([b.text() for b in self.window.subfolder_buttons], ["Open b", "Open a"])
+
     def test_label_sky_and_tone_share_one_answer_from_before_contrast(self):
         seen = []
 
@@ -359,7 +410,7 @@ class RunTests(TempFolder):
                         side_effect=lambda image, focal: (image, {"applied": False, "reason": "straight"})) as correct, \
              mock.patch("cv2.createMergeMertens", wraps=cv2.createMergeMertens) as merge:
             self.assertEqual(self.process(), ["done", "done"])
-        self.assertEqual(merge.call_count, 1)
+        self.assertEqual(merge.call_count, 2)       # the bracket, and its small copy for finding lines
         self.assertEqual(correct.call_count, 1)
         self.assertEqual(self.sky.call_count, 2)
         self.assertEqual(self.web.call_count, 2)
@@ -490,6 +541,39 @@ class RunTests(TempFolder):
         self.scan(0)
         self.assertEqual(self.window.list.item(0).text(), "⚠ No RAW, TIFF or JPEG photos found")
         self.assertEqual(self.window.progress_label.text(), "")
+
+
+class BeforePaneSizeTests(unittest.TestCase):
+    def test_portrait_raw_reports_its_upright_size(self):
+        from ui.main_window import load_before_image
+        for flip, size in ((0, (4080, 3072)), (3, (4080, 3072)), (5, (3072, 4080)), (6, (3072, 4080))):
+            raw = mock.MagicMock()
+            raw.__enter__.return_value = raw
+            raw.sizes = SimpleNamespace(flip=flip, iwidth=4080, iheight=3072)
+            with mock.patch("ui.main_window.rawpy.imread", return_value=raw):
+                self.assertEqual(load_before_image(Path("a.dng"))[1], size)
+
+    def test_perspective_is_only_blamed_when_the_photo_was_straightened(self):
+        from ui.main_window import describe_sizes
+        sizes = (0, (3072, 4080), (2900, 3900), False)
+        self.assertIn("(cropped by perspective correction)", describe_sizes(*sizes, True))
+        self.assertIn("(cropped to the area every frame shows)", describe_sizes(*sizes, False))
+        self.assertTrue(describe_sizes(*sizes).endswith("(cropped)"))                # not known
+        self.assertNotIn("cropped", describe_sizes(0, (3072, 4080), (3072, 4080), False, True))
+
+
+class RedirectedOutputTests(unittest.TestCase):
+    def test_warning_sign_can_be_printed_to_a_file(self):
+        code = ("import sys; from unittest import mock; from core import scheduler\n"
+                "with mock.patch('argparse.ArgumentParser.parse_args', side_effect=SystemExit):\n"
+                "    try: scheduler.main()\n"
+                "    except SystemExit: pass\n"
+                "print('⚠ repeated exposure')")
+        env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+        done = subprocess.run([sys.executable, "-c", code], capture_output=True, env=env,
+                              cwd=Path(__file__).resolve().parents[1])
+        self.assertEqual(done.returncode, 0, done.stderr.decode("utf-8", "replace"))
+        self.assertIn("⚠ repeated exposure", done.stdout.decode("utf-8"))
 
 
 class PreflightTests(TempFolder):

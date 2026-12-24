@@ -9,9 +9,9 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QMimeData, QPoint, QPointF, Qt, QThreadPool, QUrl  # noqa: E402
+from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, QThreadPool, QUrl  # noqa: E402
 from PySide6.QtGui import QDropEvent, QStandardItem, QStandardItemModel  # noqa: E402
-from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton  # noqa: E402
+from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton, QStyleOptionViewItem  # noqa: E402
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -61,6 +61,26 @@ class BracketRowTests(unittest.TestCase):
         self.assertEqual((row["note"], row["detail"]), (note, "long_fused.jpg · level · web ✓"))
         interior = parse("Bracket 1  (1/50 ISO97)  — ✓ long_fused.jpg · sky kept: interior", 0)
         self.assertEqual((interior["note"], interior["detail"]), ("", "long_fused.jpg · sky kept: interior"))
+
+    def test_scene_unsure_is_shown_before_the_file_name(self):
+        row = parse("Bracket 1  (1/50)  — ✓ long_fused.jpg · level · sky kept: scene unsure · web ✓", 0)
+        self.assertEqual((row["note"], row["detail"]), ("sky kept: scene unsure", "long_fused.jpg · level · web ✓"))
+
+    def test_compare_button_stays_clear_of_the_note_and_inside_the_row(self):
+        delegate, card = BracketDelegate(), QRectF(6, 1, 300, 0)
+        for note in ("", "sky kept: scene unsure", "sky kept: mask unsure around trees (51%)", "Updating…"):
+            for steps in ((), ("done",) * 10):
+                model = QStandardItemModel()
+                item = QStandardItem(f"Bracket 1  (1/50)  — ✓ long_fused.jpg · {note}")
+                item.setData(0, Qt.UserRole)
+                item.setData((steps, ""), STEPS_ROLE)
+                model.appendRow(item)
+                index, option = model.index(0, 0), QStyleOptionViewItem()
+                card.setHeight(delegate.sizeHint(option, index).height() - 2)
+                button = delegate._compare_rect(card, delegate._parse(index))
+                above = 39 + 16 if note else 37             # the note line, or the exposures line
+                self.assertGreaterEqual(button.top(), card.top() + 9 + above + (12 if steps else 0))
+                self.assertLessEqual(button.bottom(), card.bottom())
 
     def test_other_rows(self):
         self.assertEqual(parse("      IMG_0001.CR3", 0), {"kind": "file", "text": "IMG_0001.CR3"})

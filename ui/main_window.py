@@ -66,7 +66,7 @@ from core.preflight import bracket_bytes, check_output
 from core.prototype import (
     BRACKET_SIZE, CLAHE_CLIP, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
     bracket_warnings, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
-    unsupported_warning,
+    is_own_output, pair_stem, unsupported_warning,
 )
 from processing import aeroswap, datashield, tonesync, scenesense, sky_presets
 from processing.single_image import prepare_single
@@ -81,7 +81,7 @@ from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
 from ui.motion import Toast, Tween, fade_in, fade_window_in
 from ui.style import T, apply_theme
 from ui.widgets import (
-    SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, AnimatedButton, BracketList, BracketPreviewCard, SegmentBar, ElidedLabel, FolderCard, PipelineView, ProgressBar, ToggleSwitch, app_logo,
+    SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, UPDATING, AnimatedButton, BracketList, BracketPreviewCard, SegmentBar, ElidedLabel, FolderCard, PipelineView, ProgressBar, ToggleSwitch, app_logo,
     count_photos, new_pipeline_record, pipeline_summary, update_pipeline_record,
     describe_output, divider, field_label, help_text, icon, icon_pixmap, section_title,
 )
@@ -100,6 +100,7 @@ MEMORY_RETRIES = 3          # when a bracket doesn't fit in memory: this many mo
 MEMORY_WAIT_S = 5.0         # this far apart, before the run is paused
 PAUSED_FOR_MEMORY = "Not enough free memory: close other apps, then press Resume"
 LOW_MEMORY = "low memory"
+MAX_SUBFOLDERS = 5          # folders offered when the chosen one has no photos itself
 NOT_APPLIED = "adjustment not applied"
 ASK = aeroswap._ASK_SCENESENSE      # no verdict known: AeroSwap asks SceneSense itself
 RUN_CLICK_GUARD_S = 0.6     # Process turns into Cancel: ignore the second click of a double-click
@@ -161,9 +162,15 @@ def load_before_image(path, half_size=True):
     with rawpy.imread(str(path)) as raw:
         # iwidth/iheight are the full-resolution postprocessed dimensions (verified
         # to match a full decode exactly), so they survive the half_size shortcut.
-        full_size = (raw.sizes.iwidth, raw.sizes.iheight)
+        # They are the sensor's, though: a camera held on its side is only turned when decoding.
+        full_size = upright_size(raw.sizes)
         # half_size keeps a 24MP decode quick; it still lands well above PREVIEW_LONG_EDGE.
         return raw.postprocess(use_camera_wb=True, output_bps=8, half_size=half_size), full_size
+
+
+def upright_size(sizes):
+    """(width, height) of a RAW as it is meant to be seen; flip 5 and 6 are quarter turns."""
+    return (sizes.iheight, sizes.iwidth) if sizes.flip in (5, 6) else (sizes.iwidth, sizes.iheight)
 
 
 def load_thumbnail(path, long_edge=THUMB_LONG_EDGE):
@@ -182,9 +189,7 @@ def load_thumbnail(path, long_edge=THUMB_LONG_EDGE):
         return to_qimage(downscale(cv2.cvtColor(img, cv2.COLOR_BGR2RGB), long_edge))
     with rawpy.imread(str(path)) as raw:
         flip = raw.sizes.flip
-        width, height = raw.sizes.iwidth, raw.sizes.iheight
-        if flip in (5, 6):                      # the camera was held on its side
-            width, height = height, width
+        width, height = upright_size(raw.sizes)
         try:
             thumb = raw.extract_thumb()
         except (rawpy.LibRawNoThumbnailError, rawpy.LibRawUnsupportedThumbnailError):
@@ -281,13 +286,14 @@ def to_qimage(rgb):
     return QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
 
 
-def describe_sizes(index, before_size, after_size, half_size):
+def describe_sizes(index, before_size, after_size, half_size, straightened=None):
     """Caption for a before/after pair, in real pixels rather than display pixels.
 
     Dimensions can differ for two unrelated reasons -- the half-size decode option
     and the perspective crop -- so only name the crop when the output is smaller
     than half-size alone would explain. A couple of pixels of rounding slack keeps
-    an odd-numbered sensor dimension from reading as a crop.
+    an odd-numbered sensor dimension from reading as a crop. Without straightening
+    (`straightened` False, or None if unknown), lining up hand-held frames cut the edges.
     """
     (before_w, before_h), (after_w, after_h) = before_size, after_size
     if (before_w, before_h) == (after_w, after_h):
@@ -298,7 +304,8 @@ def describe_sizes(index, before_size, after_size, half_size):
     if half_size:
         notes.append("half size")
     if after_w < expected_w - 2 or after_h < expected_h - 2:
-        notes.append("cropped by perspective correction")
+        notes.append("cropped by perspective correction" if straightened else
+                     "cropped" if straightened is None else "cropped to the area every frame shows")
     suffix = f" ({', '.join(notes)})" if notes else ""
     return f"Bracket {index + 1}: {before_w}×{before_h} → {after_w}×{after_h}{suffix}"
 
@@ -629,10 +636,27 @@ class SkySaveWorker(QObject):
             self.finished.emit()
 
 
+def photo_subfolders(folder):
+    """[(subfolder, number of photos)] directly inside `folder`, most photos first. Reads names only."""
+    found = []
+    for sub in sorted(p for p in folder.iterdir() if p.is_dir()):
+        try:
+            names = [p for p in sub.iterdir() if p.is_file() and not is_own_output(p)]
+        except OSError:
+            continue                        # a folder Windows won't let us read
+        raws = {pair_stem(p) for p in names if p.suffix.lower() in RAW_EXTS}
+        count = sum(p.suffix.lower() in RAW_EXTS | TIFF_EXTS
+                    or (p.suffix.lower() in JPEG_EXTS and pair_stem(p) not in raws) for p in names)
+        if count:
+            found.append((sub, count))
+    return sorted(found, key=lambda item: -item[1])
+
+
 class ScanWorker(QObject):
     """Finds files and groups them into brackets."""
 
     recovery = Signal(object)
+    subfolders = Signal(object)             # [(folder, photo count)] when only its subfolders have photos
     finished = Signal(object, object, str)  # brackets, warnings, error message ("" if none)
 
     def __init__(self, folder, frames_per_bracket=BRACKET_SIZE):
@@ -647,6 +671,11 @@ class ScanWorker(QObject):
             skipped = [unsupported] if unsupported else []
             frames = find_frames(self.folder)
             if not frames:
+                inside = photo_subfolders(self.folder)
+                if inside:
+                    self.subfolders.emit(inside)
+                    self.finished.emit([], skipped, "")
+                    return
                 self.finished.emit([], skipped + ["No RAW, TIFF or JPEG photos found"], "")
                 return
             rows = desktop_jobs.lookup(self.folder)
@@ -1216,6 +1245,7 @@ class MainWindow(QMainWindow):
         self._results_half_size = {}     # bracket index -> half-size option its output was fused with
         self._corrections = {}
         self._scene_types = {}           # bracket index -> SceneSense label
+        self._straightened = {}          # bracket index -> was its perspective corrected
         self._verdicts = {}              # bracket index -> outdoors? True, False or None (unsure)
         self._applied_sliders = {}       # bracket index -> slider values its file was last made with
         self._sky_thread = None
@@ -1262,6 +1292,15 @@ class MainWindow(QMainWindow):
         self.frames_per_bracket.valueChanged.connect(self.on_frames_per_bracket_changed)
         self.frames_label.setVisible(False)
         self.frames_per_bracket.setVisible(False)
+        # Shown only when the chosen folder has no photos but folders inside it do.
+        self.subfolder_box = QWidget()
+        self.subfolder_box.setLayout(QVBoxLayout())
+        self.subfolder_box.layout().setContentsMargins(0, 0, 0, 0)
+        self.subfolder_label = field_label("")
+        self.subfolder_label.setWordWrap(True)
+        self.subfolder_box.layout().addWidget(self.subfolder_label)
+        self.subfolder_buttons = []
+        self.subfolder_box.setVisible(False)
         self.output_button = FolderCard(
             "Output folder", "folder-out", "Choose where to save",
             "Drop it here or click to browse",
@@ -1428,6 +1467,7 @@ class MainWindow(QMainWindow):
         frames_row.addWidget(self.frames_label, 1)
         frames_row.addWidget(self.frames_per_bracket)
         side.addLayout(frames_row)
+        side.addWidget(self.subfolder_box)
         side.addSpacing(4)
         side.addWidget(divider())
         side.addSpacing(8)
@@ -1684,8 +1724,31 @@ class MainWindow(QMainWindow):
         self._recovery = None
         self._resuming = None
         self._cancelled_run = self._paused = False
+        self.clear_subfolders()
         self.status.setText("Scanning…")
         self.start_worker(ScanWorker(self.input_dir, self.frames_per_bracket.value()))
+
+    def clear_subfolders(self):
+        for button in self.subfolder_buttons:
+            button.deleteLater()
+        self.subfolder_buttons = []
+        self.subfolder_box.setVisible(False)
+
+    @Slot(object)
+    def offer_subfolders(self, found):
+        """The chosen folder has no photos itself: offer the ones inside it."""
+        self.clear_subfolders()
+        shown = found[:MAX_SUBFOLDERS]
+        where = ", ".join(f"{count} in: {folder.name}" for folder, count in shown)
+        more = f" and {len(found) - len(shown)} more" if len(found) > len(shown) else ""
+        question = "Open that folder?" if len(found) == 1 else "Open one of them?"
+        self.subfolder_label.setText(f"No photos here. Found {where}{more}. {question}")
+        for folder, _count in shown:
+            button = AnimatedButton(f"Open {folder.name}")
+            button.clicked.connect(lambda _checked=False, folder=folder: self.set_input(folder))
+            self.subfolder_box.layout().addWidget(button)
+            self.subfolder_buttons.append(button)
+        self.subfolder_box.setVisible(True)
 
     def on_frames_per_bracket_changed(self, _value):
         if self.input_dir is not None and not self._busy:
@@ -1735,7 +1798,8 @@ class MainWindow(QMainWindow):
         self.progress.setMaximum(max(len(brackets), 1))
         self.progress.ranged = bool(brackets)     # nothing found: no "0 / 1 brackets"
         self.progress.setValue(0)
-        self.status.setText("Checking the photos…" if brackets else "Nothing to process.")
+        self.status.setText("Checking the photos…" if brackets else
+                            self.subfolder_label.text() if self.subfolder_buttons else "Nothing to process.")
         self.start_quality_checks()
 
     # --- quality gate ------------------------------------------------------------
@@ -1987,6 +2051,8 @@ class MainWindow(QMainWindow):
     @Slot(int)
     def on_bracket_started(self, i):
         self.status.setText(f"Processing bracket {i + 1} of {len(self.brackets)}…")
+        if self._refusing_one:
+            return                          # its row keeps the finished result and says "Updating…"
         item = self.bracket_items[i]
         item.setText(f"{item.text().split('  —')[0]}  — working…")
 
@@ -2082,6 +2148,9 @@ class MainWindow(QMainWindow):
             self.results[i] = (before_path, after_path)
             self._bracket_sliders.setdefault(i, self._batch_sliders)   # what it was just made with
             self._applied_sliders[i] = self._bracket_sliders[i]
+            record = self._pipeline.get(i)
+            if record is not None:
+                self._straightened[i] = record["steps"]["straighten"]["note"].startswith("straightened")
             if i == self.selected_index():
                 self.sync_sliders()
             # Re-fused after a slider move, but the user has gone on to another bracket: keep that one on screen.
@@ -2303,6 +2372,7 @@ class MainWindow(QMainWindow):
             self._refusing_one = True
             item = self.bracket_items[index]
             self._before_adjustment = (index, item.text(), item.foreground(), self._pipeline.get(index))
+            item.setText(f"{item.text().split(f' · {NOT_APPLIED}')[0]} · {UPDATING}")
             self.progress.setMaximum(1)
             self.progress.setValue(0)
             self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
@@ -2628,6 +2698,10 @@ class MainWindow(QMainWindow):
         self.before_pane.set_frames(frames[:split])
         self.after_pane.set_frames(frames[split:])
 
+    def size_caption(self, index, sizes):
+        return describe_sizes(index, *sizes, self._results_half_size.get(index, False),
+                              self._straightened.get(index))
+
     def show_preview(self, index):
         """Display bracket `index`, decoding it first if it is not cached yet."""
         self._preview_wanted = index
@@ -2705,7 +2779,7 @@ class MainWindow(QMainWindow):
         self.before_caption.setText(f"Before — {before_path.name} ({source})")
         self.after_caption.setText(f"After — {after_path.name}")
         # Real file dimensions, not the scaled-to-fit preview the panes are showing.
-        self.preview_status.setText(describe_sizes(index, *sizes, self._results_half_size.get(index, False)))
+        self.preview_status.setText(self.size_caption(index, sizes))
         self.update_sky_buttons()
 
     # --- compare popup (display only) -------------------------------------------
@@ -2739,8 +2813,7 @@ class MainWindow(QMainWindow):
         if dialog is None or dialog.index != index or index not in self._preview_cache:
             return False
         before, after, sizes = self._preview_cache[index]
-        dialog.set_images(before, after,
-                          describe_sizes(index, *sizes, self._results_half_size.get(index, False)))
+        dialog.set_images(before, after, self.size_caption(index, sizes))
         dialog.canvas.zoom.reset((sizes[1],))
         return True
 
@@ -2829,8 +2902,11 @@ class MainWindow(QMainWindow):
             self._pipeline[i] = new_pipeline_record(None)   # queued: no start time yet
             self.set_pipeline_row(i)
         self._run_active = True
-        self._follow_live = True
         self._run_started = time.perf_counter()        # for the "done in N s" notice only
+        if self._refusing_one:                         # a slider move: stay on the tab the user is on
+            self.refresh_pipeline_view()
+            return
+        self._follow_live = True
         self.pipeline_tab.setChecked(True)
         self.right_stack.setCurrentIndex(1)
         self.refresh_pipeline_view()
@@ -2918,6 +2994,7 @@ class MainWindow(QMainWindow):
         self._corrections = {}
         self._scene_types = {}
         self._verdicts = {}
+        self._straightened = {}
         self._applied_sliders = {}
         self._sky_cache = {}
         self._sky_composite_cache = {}
@@ -2995,6 +3072,7 @@ class MainWindow(QMainWindow):
 
         if isinstance(worker, ScanWorker):
             worker.recovery.connect(self.remember_run)
+            worker.subfolders.connect(self.offer_subfolders)
             worker.finished.connect(self.on_pipeline_reset)
             worker.finished.connect(self.on_scan_finished)
         else:

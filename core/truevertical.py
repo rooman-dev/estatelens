@@ -141,6 +141,26 @@ def detect_vertical_segments(image):
     return segs / scale
 
 
+def line_picture(images):
+    """The bracket's aligned exposures merged at line-detection size, to find the lines in.
+
+    The full-size merge is not the same from run to run: it is cut into tiles whose size depends
+    on the free memory, and its threads round differently. Neither can be seen in the photo, but
+    they add or lose a few weak edges, and that moved one photo's correction between 0.9 and
+    1.5 deg. This small merge is never tiled and uses one thread, so the same exposures always
+    give the same lines. It takes about 0.1 s.
+    """
+    scale = min(1.0, WORK_SIZE / max(images[0].shape[:2]))
+    small = [cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA) for image in images]
+    threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        fused = cv2.createMergeMertens().process(small)
+    finally:
+        cv2.setNumThreads(threads)
+    return np.clip(fused * 255, 0, 255).astype(np.uint8)
+
+
 def _angle_from_vertical(segs):
     dx = segs[:, 2] - segs[:, 0]
     dy = segs[:, 3] - segs[:, 1]
@@ -407,7 +427,7 @@ def _estimate_once(image, focal_px):
     return diag
 
 
-def correct_perspective_with_diagnostics(image, focal_px=None):
+def correct_perspective_with_diagnostics(image, focal_px=None, lines_from=None):
     """Correct the image and measure the result.
 
     Returns (image, diagnostics). If the correction is not trustworthy, the input is
@@ -417,7 +437,12 @@ def correct_perspective_with_diagnostics(image, focal_px=None):
     Safety check after warping ("never make it worse, only apply what can be checked"):
     the lines are re-measured on the corrected image. If they are less vertical than
     before, or no lines can be found to confirm the result, the original is returned.
+
+    `lines_from` is an optional smaller picture of the same scene (see line_picture): every
+    decision is then made on it, and only the finished correction is applied to `image`.
     """
+    if lines_from is not None:
+        return _correct_like(image, focal_px, lines_from)
     diag = estimate_correction(image, focal_px)
     before = diag["before"]     # measured on the lines the estimate already found
     diag["before_deg"], diag["before_p90_deg"] = before[0], before[1]
@@ -435,6 +460,22 @@ def correct_perspective_with_diagnostics(image, focal_px=None):
             out, after = warped, measured
     diag["residual_deg"], diag["residual_p90_deg"], diag["residual_lines"] = after
     return out, diag
+
+
+def _correct_like(image, focal_px, small):
+    """Correct `image` exactly as its smaller copy `small` is corrected."""
+    h, w = image.shape[:2]
+    to_small = np.diag([small.shape[1] / w, small.shape[0] / h, 1.0])
+    focal_px = float(focal_px or DEFAULT_FOCAL_FRAC * max(h, w))
+    _, diag = correct_perspective_with_diagnostics(small, focal_px * max(small.shape[:2]) / max(h, w))
+    diag["focal_px"] = focal_px
+    if not diag["applied"]:
+        return image, diag
+    out_w = int(diag["output_size"][0] * w / small.shape[1])
+    homography = np.linalg.inv(to_small) @ diag["homography"] @ to_small
+    diag.update(homography=homography, output_size=(out_w, int(out_w * h / w)))
+    return cv2.warpPerspective(image, homography, diag["output_size"], flags=cv2.INTER_CUBIC,
+                               borderMode=cv2.BORDER_REPLICATE), diag
 
 
 def correct_perspective(image, focal_px=None):

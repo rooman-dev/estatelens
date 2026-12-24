@@ -21,7 +21,7 @@ import numpy as np
 import rawpy
 
 from core.image_io import imread_any, write_image
-from core.truevertical import correct_perspective_with_diagnostics
+from core.truevertical import correct_perspective_with_diagnostics, line_picture
 from processing import lumamerge
 
 RAW_EXTS = {".cr2", ".nef", ".arw", ".dng", ".orf", ".srw"}
@@ -337,6 +337,23 @@ def bracket_warnings(bracket):
     return warnings
 
 
+def exposure_gap(bracket):
+    """(darkest frame, brightest frame, their brightness ratio) if a RAW bracket has a repeated exposure
+    where its middle one should be, and too big a gap for the merge; otherwise None.
+
+    Merging those leaves a flat grey patch wherever the bright frames are pure white and the dark
+    one is nearly black (a lit wall, for example).
+    """
+    if len(bracket) < 3 or any(f["path"].suffix.lower() not in RAW_EXTS or not brightness(f) for f in bracket):
+        return None
+    frames = sorted(bracket, key=brightness)
+    levels = [float(np.log2(brightness(f))) for f in frames]
+    steps = [b - a for a, b in zip(levels, levels[1:])]
+    if max(steps) <= lumamerge.MAX_GAP_EV or sum(step >= SAME_EXPOSURE_EV for step in steps) != 1:
+        return None
+    return frames[0], frames[-1], brightness(frames[-1]) / brightness(frames[0])
+
+
 def has_timestamps(frames):
     """False if any frame lacks an EXIF timestamp, so bracket boundaries can't be found by time."""
     return all(f["timestamp"] is not None for f in frames)
@@ -427,6 +444,9 @@ def prepare_frames(bracket, half_size, do_align, warnings=None, progress=None, i
     warnings = [] if warnings is None else warnings
     warnings += bracket_warnings(bracket)
     kept, _others = one_lens(bracket)
+    gap = exposure_gap(kept)
+    if gap:                                 # the repeated frame adds nothing: its place goes to a made one
+        kept = [f for f in kept if f is gap[0]] + [next(f for f in kept if brightness(f) == brightness(gap[1]))]
     images = []
     for n, f in enumerate(kept, 1):
         _report(progress, "read", "running", f"frame {n} of {len(kept)}")
@@ -446,9 +466,11 @@ def prepare_frames(bracket, half_size, do_align, warnings=None, progress=None, i
         _report(progress, "align", "done", result.note or "frames line up")
     else:
         _report(progress, "align", "skipped", "off")
+    if gap:
+        images.insert(1, lumamerge.middle_exposure(images[0], gap[2]))
     if lumamerge.DEGHOST and len(images) > 1:
         _report(progress, "merge", "running", "checking for movement")
-        ghosts = lumamerge.remove_ghosts(images)
+        ghosts = lumamerge.remove_ghosts(images, made=gap is not None)
         images = ghosts.images
         if ghosts.note:
             warnings.append(ghosts.note)
@@ -498,6 +520,7 @@ def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=No
     info = {}
     images = prepare_frames(bracket, half_size, do_align, warnings, progress, info)
     _report(progress, "merge", "running", f"{len(images)} exposures")
+    lines_from = line_picture(images) if do_perspective else None
     fused = cv2.createMergeMertens().process(images)
     out = np.clip(fused * 255, 0, 255).astype(np.uint8)
     _report(progress, "merge", "done", f"{len(images)} exposures merged")
@@ -507,7 +530,7 @@ def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=No
         # truevertical only uses the image for grayscale edge detection and a
         # channel-agnostic warp, so it is happy with RGB. It declines images it
         # cannot correct and returns them unchanged; say so instead of going quiet.
-        out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"))
+        out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"), lines_from)
         note = (f"perspective {diag['correction_deg']:.1f} deg"
                 if diag["applied"] else f"no perspective ({diag['reason']})")
         _report(progress, "straighten", "done", note)
