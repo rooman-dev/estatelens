@@ -327,8 +327,9 @@ def mertens(images, tile_size, overlap, guide_factor=GUIDE_FACTOR):
 
 
 def fuse_tiled_to_image(bracket, half_size, do_align, tile_size, overlap=OVERLAP, *,
-                        do_perspective=True, warnings=None, progress=None):
-    """Shared desktop and IronCore path. Only Mertens runs in overlapping tiles."""
+                        do_perspective=True, warnings=None, progress=None, preview=None):
+    """Shared desktop and IronCore path. Only Mertens runs in overlapping tiles.
+    `preview` is as in prototype.fuse_to_image()."""
     info = {}
     images = prepare_frames(bracket, half_size, do_align, warnings, progress, info)
     height, width = images[0].shape[:2]
@@ -341,6 +342,8 @@ def fuse_tiled_to_image(bracket, half_size, do_align, tile_size, overlap=OVERLAP
     del fused
     if progress:
         progress("merge", "done", f"{tiles} tiles merged")
+    if preview:
+        preview("merge", out)
     note = None
     if do_perspective:
         if progress:
@@ -348,6 +351,8 @@ def fuse_tiled_to_image(bracket, half_size, do_align, tile_size, overlap=OVERLAP
         out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"), lines_from)
         note = (f"perspective {diag['correction_deg']:.1f} deg"
                 if diag["applied"] else f"no perspective ({diag['reason']})")
+        if preview and diag["applied"]:
+            preview("straighten", out)
     if progress:
         progress("straighten", "done" if do_perspective else "skipped", note or "off")
         progress("enhance", "running", "checking for a dark room")

@@ -510,12 +510,13 @@ def enhance(img, clahe_clip=CLAHE_CLIP, saturation=SATURATION):
     return img
 
 
-def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=None, progress=None):
+def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=None, progress=None, preview=None):
     """Decode, align, fuse and straighten one bracket, before any post-processing.
 
     Returns (RGB uint8 image, note about the perspective step or None). The image is
     what enhance_and_save() takes, so callers can keep it and re-apply contrast and
-    saturation without fusing again. `progress` is as in prepare_frames().
+    saturation without fusing again. `progress` is as in prepare_frames(). `preview`, if given, is called
+    as preview(step, image) after the merge and after a straightening; it must not change the image.
     """
     info = {}
     images = prepare_frames(bracket, half_size, do_align, warnings, progress, info)
@@ -524,6 +525,8 @@ def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=No
     fused = cv2.createMergeMertens().process(images)
     out = np.clip(fused * 255, 0, 255).astype(np.uint8)
     _report(progress, "merge", "done", f"{len(images)} exposures merged")
+    if preview:
+        preview("merge", out)
     note = None
     if do_perspective:
         _report(progress, "straighten", "running")
@@ -534,6 +537,8 @@ def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=No
         note = (f"perspective {diag['correction_deg']:.1f} deg"
                 if diag["applied"] else f"no perspective ({diag['reason']})")
         _report(progress, "straighten", "done", note)
+        if preview and diag["applied"]:
+            preview("straighten", out)
     else:
         _report(progress, "straighten", "skipped", "off")
     _report(progress, "enhance", "running", "checking for a dark room")

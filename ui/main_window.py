@@ -79,6 +79,7 @@ from ui.zoom import Zoom
 from ui.sky_gallery import SkyGallery
 from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
 from ui.motion import Toast, Tween, fade_in, fade_window_in
+from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_preview, to_qimage
 from ui.style import T, apply_theme
 from ui.widgets import (
     SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, UPDATING, AnimatedButton, BracketList, BracketPreviewCard, SegmentBar, ElidedLabel, FolderCard, PipelineView, ProgressBar, ToggleSwitch, app_logo,
@@ -89,7 +90,6 @@ from ui.widgets import (
 WARNING_COLOR = QColor(T.WARNING)
 OK_COLOR = QColor(T.SUCCESS)
 FAIL_COLOR = QColor(T.DANGER)
-PREVIEW_LONG_EDGE = 1200
 THUMB_LONG_EDGE = 720       # the "now processing" card's picture
 FUSED_CACHE_SIZE = 4        # a 24MP fused RGB image is ~72 MB
 SLIDER_SCALE = 100          # QSlider holds ints; value 150 means 1.50
@@ -282,21 +282,6 @@ class ThumbnailTask(QRunnable):
             self.signals.ready.emit(self.generation, self.index, None, str(e))
 
 
-def downscale(img, long_edge=PREVIEW_LONG_EDGE):
-    """Shrink to `long_edge` on the long side. Never enlarges."""
-    scale = min(1.0, long_edge / max(img.shape[:2]))
-    if scale == 1.0:
-        return img
-    return cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-
-
-def to_qimage(rgb):
-    """RGB uint8 array -> QImage that owns its pixels (the array may be freed after)."""
-    rgb = np.ascontiguousarray(rgb)
-    h, w, _ = rgb.shape
-    return QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
-
-
 def describe_sizes(index, before_size, after_size, half_size, straightened=None):
     """Caption for a before/after pair, in real pixels rather than display pixels.
 
@@ -486,18 +471,24 @@ class SceneCorrectionWorker(QObject):
     ready = Signal(int, str, str)
     redone = Signal(int, bool, str)         # index, whether the sky and web copy worked, row note; before ready
     step_changed = Signal(int, str, str, str)
+    preview_ready = Signal(int, str)
     finished = Signal()
 
     def __init__(self, index, label, paths, replace_sky=True, web_export=True,
-                 sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH):
+                 sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH, previews=None):
         super().__init__()
         self.index, self.label = index, label
+        self.previews = previews
         self.source, self.output = paths
         self.replace_sky, self.web_export = replace_sky, web_export
         self.sky_path, self.strength = sky_path, strength
 
     def report(self, step, status, note=""):
         self.step_changed.emit(self.index, step, status, note)
+
+    def keep(self, step, picture):
+        if keep_preview(self.previews, self.index, step, picture):
+            self.preview_ready.emit(self.index, step)
 
     def apply_sky(self):
         """Replace the sky of the saved photo. Returns (worked, note for the list row)."""
@@ -511,9 +502,11 @@ class SceneCorrectionWorker(QObject):
         web = self.web_export or datashield.web_path(self.output).exists()
         errors = []
         note, _final = finish_output(read_rgb(self.output), self.output, self.source, True, web, self.report,
-                                     errors, self.sky_path, self.strength, exterior=True)
+                                     errors, self.sky_path, self.strength, exterior=True, preview=self.keep)
         if untoned:     # finish_output drops that copy: it has no new sky
             self.report("tone", "done", "matched before the scene was corrected")
+            if self.previews is not None:
+                self.previews.drop(self.index, "tone")      # it shows the old sky
         return not errors, note
 
     @Slot()
@@ -542,9 +535,12 @@ class SceneCorrectionWorker(QObject):
             else:
                 self.report("sky", *(("done", "kept: interior") if self.replace_sky else ("skipped", "off")))
                 if restored:
+                    if self.previews is not None:
+                        self.previews.drop(self.index, "sky", "tone", "web")
                     self.report("tone", "skipped", "undone together with the sky")
                     if web:
                         self.report("web", "done", "web copy saved")
+                        self.keep("web", lambda: read_rgb(datashield.web_path(self.output)))
                 self.redone.emit(self.index, True, "")
             self.ready.emit(self.index, self.label, "")
         except Exception as exc:
@@ -767,12 +763,15 @@ class FuseWorker(QObject):
     # index, step id (see PIPELINE_STEPS), status (running, done, skipped, failed, waiting), note.
     # Reporting only: nothing in the pipeline reads it back.
     step_changed = Signal(int, str, str, str)
+    preview_ready = Signal(int, str)   # index, step id: a new small copy is in `previews`
 
     def __init__(self, brackets, out_dir, settings, clahe_clip, saturation, indices=None,
                  replace_sky=True, web_export=True, tone_sync=False, *, saved=None,
                  frames_per_bracket=BRACKET_SIZE, track=True,
-                 sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH):
+                 sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH, previews=None):
         super().__init__()
+        self.previews = previews    # StepPreviews, or None
+        self._held = []             # when one photo is made again: its previews, until that has worked
         self.brackets = brackets
         self.out_dir = out_dir
         self.settings = settings
@@ -797,6 +796,28 @@ class FuseWorker(QObject):
         self._running_step = (index, step) if status == "running" else None
         self.step_changed.emit(index, step, status, note)
 
+    def keep(self, index, step, picture):
+        """Save a small copy of the photo after `step`, for the window only."""
+        if self.previews is None:
+            return
+        if self.track:
+            if keep_preview(self.previews, index, step, picture):
+                self.preview_ready.emit(index, step)
+            return
+        try:
+            self._held.append((step, downscale(picture() if callable(picture) else picture).copy()))
+        except Exception:
+            pass
+
+    def replace_previews(self, index):
+        """The photo was made again: its new previews take the place of the old ones."""
+        if self.previews is not None:
+            self.previews.drop(index)
+            for step, picture in self._held:
+                if keep_preview(self.previews, index, step, picture):
+                    self.preview_ready.emit(index, step)
+        self._held = []
+
     def cancel(self):
         # Called directly from the GUI thread, not through a signal: this worker's
         # thread is busy inside run() and would not process a queued call until it ended.
@@ -812,6 +833,9 @@ class FuseWorker(QObject):
                 conn = scheduler.connect(scheduler.DEFAULT_DB)
                 self.ids = desktop_jobs.queue(conn, self.brackets, self.indices, self.out_dir,
                                               self.options, self.saved)
+            if self.track and self.previews is not None:
+                for i in self.indices:
+                    self.previews.drop(i)
             self.run_checked.emit()
             self.process_jobs(conn)
         except Exception as e:
@@ -903,16 +927,21 @@ class FuseWorker(QObject):
                 def progress(step, status, note="", index=i):
                     self.report(index, step, status, note)
 
+                def preview(step, picture, index=i):
+                    self.keep(index, step, picture)
+
                 if len(bracket) == 1:
-                    image, perspective_note = prepare_single(middle_path, half_size, self.settings.straighten, progress)
+                    image, perspective_note = prepare_single(middle_path, half_size, self.settings.straighten,
+                                                             progress, preview)
                 elif tile_size:
                     image, perspective_note, _, _ = scheduler.fuse_tiled_to_image(
                         bracket, half_size, self.settings.align, tile_size,
-                        do_perspective=self.settings.straighten, warnings=warnings, progress=progress)
+                        do_perspective=self.settings.straighten, warnings=warnings, progress=progress,
+                        preview=preview)
                 else:
                     image, perspective_note = fuse_to_image(
                         bracket, half_size, self.settings.align, self.settings.straighten, warnings,
-                        progress=progress)
+                        progress=progress, preview=preview)
                 self.fused_size_mode.emit(i, half_size)
                 try:
                     cache = SliderCache(image)
@@ -922,6 +951,7 @@ class FuseWorker(QObject):
                 self.report(i, "enhance", "running", "contrast, colour, writing the JPEG")
                 enhanced = enhance_and_save(image, out_path, self.clahe_clip, self.saturation)
                 self.report(i, "enhance", "done", out_path.name)
+                self.keep(i, "enhance", enhanced)
             except Exception as e:
                 reason = plain_error(e)
                 if not self.track and is_low_memory(e):
@@ -959,7 +989,9 @@ class FuseWorker(QObject):
                                              self.replace_sky, self.web_export, errors=errors,
                                              sky_path=self.sky_path, strength=self.strength, exterior=verdict,
                                              progress=lambda step, status, note, i=i: self.report(
-                                                 i, step, status, note))
+                                                 i, step, status, note), preview=preview)
+                if not self.track:
+                    self.replace_previews(i)
                 if self.tone_sync:
                     self.report(i, "tone", "waiting", "runs after the whole shoot")
                 else:
@@ -996,6 +1028,12 @@ class FuseWorker(QObject):
                 with conn:
                     conn.executemany("UPDATE jobs SET tone_result = ? WHERE job_id = ?",
                                      [(note, self.ids[i]) for i, note in notes.items()])
+            for item in tone_items:
+                if notes[item["index"]].startswith("tone matched"):     # its files were written again
+                    out = item["out_path"]
+                    self.keep(item["index"], "tone", lambda: read_rgb(out))
+                    if self.web_export:
+                        self.keep(item["index"], "web", lambda: read_rgb(datashield.web_path(out)))
             for index, row_note in notes.items():
                 self.report(index, "tone", "failed" if error else "done", row_note)
             self.tone_done.emit(notes)
@@ -1038,13 +1076,16 @@ class PostWorker(QObject):
 
     done = Signal(int, object, float, str)  # index, after QImage, seconds taken, error ("" if none)
     redone = Signal(int, bool, str)         # index, whether sky and web export worked, row text; before done
+    step_changed = Signal(int, str, str, str)
+    preview_ready = Signal(int, str)
     finished = Signal()
 
     def __init__(self, index, image, clahe_clip, saturation, out_path, source_path=None,
                  replace_sky=True, web_export=True, sky_path=sky_presets.DEFAULT,
-                 strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK):
+                 strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK, previews=None):
         super().__init__()
         self.index = index
+        self.previews = previews
         self.sky_path, self.strength, self.exterior = sky_path, strength, exterior
         self.image = image
         self.clahe_clip = clahe_clip
@@ -1054,17 +1095,28 @@ class PostWorker(QObject):
         self.replace_sky = replace_sky
         self.web_export = web_export
 
+    def keep(self, step, picture):
+        if keep_preview(self.previews, self.index, step, picture):
+            self.preview_ready.emit(self.index, step)
+
     @Slot()
     def run(self):
         start = time.perf_counter()
         try:
             image = self.image.read()
+            toned = existing_extra(tonesync.untoned_path(self.out_path)).is_file()
             out = enhance_and_save(image, self.out_path, self.clahe_clip, self.saturation)
             # Rewriting the JPEG drops a replaced sky and outdates the web copy: redo both.
+            if self.previews is not None:
+                self.previews.drop(self.index, "enhance", "sky", "tone", "web")
+            self.keep("enhance", out)
             errors = []
             note, out = finish_output(out, self.out_path, self.source_path or self.out_path,
                                       self.replace_sky, self.web_export, errors=errors, sky_path=self.sky_path,
-                                      strength=self.strength, exterior=self.exterior)
+                                      strength=self.strength, exterior=self.exterior, preview=self.keep,
+                                      progress=lambda *step: self.step_changed.emit(self.index, *step))
+            if toned:
+                self.step_changed.emit(self.index, "tone", "skipped", "undone by the new contrast or colour")
             self.redone.emit(self.index, not errors, Path(self.out_path).name + note)
             # Build the preview from the array we already have instead of re-reading the JPEG.
             after = to_qimage(downscale(out))
@@ -1097,7 +1149,7 @@ def straighten_note(note):
 
 
 def finish_output(enhanced, out_path, source_path, replace_sky, web_export, progress=None, errors=None,
-                  sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK):
+                  sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK, preview=None):
     """The steps after the processed JPEG is written: AeroSwap sky step, then DataShield web export.
 
     Returns (short note for the list row, final RGB image). A failing step is
@@ -1105,7 +1157,9 @@ def finish_output(enhanced, out_path, source_path, replace_sky, web_export, prog
     processed JPEG already on disk is kept either way.
     `exterior` is SceneSense's verdict on the merged image (see aeroswap.sky_step).
     `progress`, if given, is told as each step starts and ends (see FuseWorker.step_changed).
+    `preview`, if given, is called with (step, image or a function that reads it) when a step made a new image.
     """
+    preview = preview or (lambda step, picture: None)
     report = progress or (lambda step, status, note="": None)
     errors = [] if errors is None else errors
     final, notes = enhanced, []
@@ -1131,6 +1185,7 @@ def finish_output(enhanced, out_path, source_path, replace_sky, web_export, prog
                 if warning:
                     notes.append(warning)
                 report("sky", "done", warning or "sky replaced, original kept as *_nosky.jpg")
+                preview("sky", final)
             else:
                 notes.append(f"sky kept: {aeroswap.short_reason(result.reason)}")
                 report("sky", "done", f"kept: {aeroswap.short_reason(result.reason)}")
@@ -1149,6 +1204,7 @@ def finish_output(enhanced, out_path, source_path, replace_sky, web_export, prog
             notes.append("web ✓" if exported.exif_copied else "web ✓ (saved without camera details)")
             report("web", "done", "web copy saved" if exported.exif_copied
                    else "web copy saved, without camera details")
+            preview("web", lambda: read_rgb(datashield.web_path(out_path)))
         except Exception as e:
             reason = plain_error(e)
             notes.append(f"web copy failed: {reason}")
@@ -1248,6 +1304,7 @@ class MainWindow(QMainWindow):
         self._quality_pool.setMaxThreadCount(2)
         self._quality_signals = QualitySignals()
         self._quality_signals.checked.connect(self.on_bracket_checked)
+        self.step_previews = StepPreviews()     # small copies after each step, written by the workers
         self._lined_up = {}           # compare popup: before photos already lined up with their result
 
         # Previews get their own thread so decoding a RAW never locks the toolbar.
@@ -1999,7 +2056,8 @@ class MainWindow(QMainWindow):
                                      web_export=self.web_export.isChecked(),
                                      tone_sync=self.tone_sync.isChecked(), saved=saved,
                                      sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100,
-                                     frames_per_bracket=self.frames_per_bracket.value()))
+                                     frames_per_bracket=self.frames_per_bracket.value(),
+                                     previews=self.step_previews))
 
     @Slot()
     def on_run_checked(self):
@@ -2257,7 +2315,8 @@ class MainWindow(QMainWindow):
     def correct_scene(self, index, label):
         worker = SceneCorrectionWorker(index, label, self.results[index], self.replace_skies.isChecked(),
                                        self.web_export.isChecked(), self.batch_gallery.path(),
-                                       self.lighting.value() / 100)
+                                       self.lighting.value() / 100, previews=self.step_previews)
+        worker.preview_ready.connect(self.on_step_preview)
         worker.step_changed.connect(self.on_correction_step)
         worker.redone.connect(self.on_correction_redone)
         self.start_sky_task(worker, worker.ready, self.on_scene_corrected, "Updating the scene…")
@@ -2394,7 +2453,8 @@ class MainWindow(QMainWindow):
                                          *self.post_settings(index), indices=[index],
                                          replace_sky=self.replace_skies.isChecked(),
                                          web_export=self.web_export.isChecked(), track=False,
-                                         sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100))
+                                         sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100,
+                                         previews=self.step_previews))
             return
         self._fused_cache.move_to_end(index)
         clahe_clip, saturation = self.post_settings(index)
@@ -2402,7 +2462,10 @@ class MainWindow(QMainWindow):
                             source_path=self.results[index][0],
                             replace_sky=self.replace_skies.isChecked(),
                             web_export=self.web_export.isChecked(), exterior=self._verdicts.get(index, ASK),
-                            sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100)
+                            sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100,
+                            previews=self.step_previews)
+        worker.step_changed.connect(self.on_correction_step)
+        worker.preview_ready.connect(self.on_step_preview)
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
@@ -2963,6 +3026,10 @@ class MainWindow(QMainWindow):
         if index == self._pipeline_focus:
             self.refresh_pipeline_view()
 
+    @Slot(int, str)
+    def on_step_preview(self, index, _step):
+        """A worker saved a new small copy of photo `index`."""
+
     @Slot(int, bool, str, object, object)
     def on_pipeline_bracket_done(self, index, ok, _message, _before, _after):
         record = self._pipeline.get(index)
@@ -2986,6 +3053,7 @@ class MainWindow(QMainWindow):
     def on_pipeline_reset(self):
         """A new scan: bracket numbers now mean different photos."""
         self._pipeline = {}
+        self.step_previews.clear()
         self._pipeline_focus = self._live_index = None
         self._thumbs, self._thumb_failed, self._thumb_loading = {}, set(), set()
         self._frame_cache.clear()
@@ -3122,6 +3190,7 @@ class MainWindow(QMainWindow):
             # Pipeline view only: these slots read the reports and change no state the run uses.
             worker.bracket_started.connect(self.on_pipeline_started)
             worker.step_changed.connect(self.on_step_changed)
+            worker.preview_ready.connect(self.on_step_preview)
             worker.bracket_done.connect(self.on_pipeline_bracket_done)
             worker.finished.connect(self.on_pipeline_run_finished)
             self.on_pipeline_run_queued(worker.indices)
@@ -3251,6 +3320,7 @@ class MainWindow(QMainWindow):
         self.reset_quality()
         self._quality_pool.waitForDone()                 # at most two brackets still being checked
         QThreadPool.globalInstance().waitForDone(3000)   # a "now processing" picture still loading
+        self.step_previews.close()
         event.accept()
 
 
