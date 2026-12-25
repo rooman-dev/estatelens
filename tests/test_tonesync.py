@@ -154,6 +154,31 @@ class ToneStepTests(unittest.TestCase):
             # Within each group the images are close, so changes stay small (no pull toward the other group).
             self.assertTrue(all(abs(applied) < 2.0 for _, _, applied in outcome.values()))
 
+    def test_colour_is_matched_too_in_the_whole_run_and_for_one_photo(self):
+        """The app passes the measurements as a generator; the colour target used to come out empty."""
+        import cv2
+        with tempfile.TemporaryDirectory() as d:
+            items = self._shoot(d, (0.7, 0.7, 0.7))
+            yellow = room(0.7, seed=2).astype(np.float32) * (0.88, 1.0, 1.06)      # B, G, R: a warm cast
+            cv2.imwrite(str(items[2]["out_path"]), np.clip(yellow, 0, 255).astype(np.uint8),
+                        [cv2.IMWRITE_JPEG_QUALITY, 95])
+            before = [T.measure(cv2.imread(str(i["out_path"]))) for i in items]
+            gap = before[2].b - before[0].b
+            self.assertGreater(gap, 5)                          # there is a cast to correct
+            _status, reason, _moved, alone = T.match_one({k: (i["out_path"], "interior")
+                                                          for k, i in enumerate(items)}, 2)
+            self.assertIsNone(reason)
+            outcome = T.tone_step(items)
+            together = cv2.imread(str(items[2]["out_path"]))
+            for picture in (alone, together):                   # 70% of the way, like the brightness
+                self.assertAlmostEqual(T.measure(picture).b - before[0].b, 0.3 * gap, delta=0.6)
+            self.assertIsNone(outcome[items[2]["name"]][1])
+
+    def test_target_is_the_same_from_a_list_and_a_generator(self):
+        stats = [T.measure(room(level, seed=k)) for k, level in enumerate((0.55, 0.7, 0.85))]
+        self.assertEqual(T.group_target(s for s in stats), T.group_target(stats))
+        self.assertIsNotNone(T.group_target(s for s in stats)["a"])
+
     def test_row_notes(self):
         self.assertEqual(T.short_note("corrected", None, -2.34), "tone matched (-2.3 L)")
         self.assertEqual(T.short_note("corrected", "capped: needed dL=-23.0, moved -12", -12.0),

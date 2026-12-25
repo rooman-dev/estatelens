@@ -208,6 +208,7 @@ def _median(values):
 
 def group_target(stats):
     """Per-channel median of a group's ImageStats -> {L, a, b}."""
+    stats = list(stats)        # read three times below: a generator would be empty after the first
     return {"L": _median(s.L for s in stats), "a": _median(s.a for s in stats), "b": _median(s.b for s in stats)}
 
 
@@ -487,8 +488,6 @@ def match_one(photos, index, strength=DEFAULT_STRENGTH):
         if i == index:
             own = image
     result = SyncResult()
-    # The stats go in as a generator, as in tone_step(). group_target() reads it three times, so only the
-    # brightness target is found and colour is left alone; both have to be corrected together.
     target = group_target(stats[i] for i in members)
     report = _correct_one(index, group, own, stats[index], target, strength, MAX_DL, MAX_DAB, result)
     return report.status, report.reason, report.applied_dL, result.corrected.get(index)
