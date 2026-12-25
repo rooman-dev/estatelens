@@ -1,9 +1,10 @@
-"""The screen before a folder is open: drop area, recent shoots, the nine steps in words."""
+"""The screens before a shoot is open: the start page with recent shoots, and the scan."""
 
 import json
 import os
 import shutil
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -15,6 +16,7 @@ from PySide6.QtGui import QColor, QFontInfo, QImage
 from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from core import scheduler
+from core.prototype import find_frames
 from ui.main_window import MainWindow
 from ui.start_page import recent_shoots, shoot_name
 from ui.style import T, apply_theme
@@ -70,7 +72,7 @@ class StartScreenTests(unittest.TestCase):
         app.processEvents()
         return w
 
-    def test_only_the_drop_area_shows_before_a_folder(self):
+    def test_only_the_start_page_shows_before_a_folder(self):
         w = self.window()
         self.assertTrue(w.start_page.isVisible())
         for part in (w.list, w.before_pane, w.after_pane, w.panel, w.strip, w.start_page.recent):
@@ -88,7 +90,7 @@ class StartScreenTests(unittest.TestCase):
             for k in range(3):
                 image.save(str(folder / f"p{n}_{k}.jpg"))
         w = self.window()
-        row, = w.start_page.rows
+        row, = w.start_page.cards
         self.assertTrue(row.isVisible())
         self.assertEqual((row.text(), row.count), ("House", "2 photos"))
         self.assertIsNotNone(row._pixmap)
@@ -96,7 +98,64 @@ class StartScreenTests(unittest.TestCase):
             row.click()
         self.assertEqual(w.input_dir, folder)
         self.assertFalse(w.start_page.isVisible())
-        self.assertTrue(w.list.isVisible())
+        self.assertTrue(w.scan_page.isVisible())
+        self.assertEqual(w.scan_page.title.text(), "Scanning House")
+        self.assertEqual((w.scan_page.files.text(), w.scan_page.photos.text()), ("", ""))    # nothing known yet
+
+    def shoot(self, photos=2, level=90):
+        folder = self.dir / "House"
+        folder.mkdir()
+        image = QImage(60, 40, QImage.Format_RGB888)
+        image.fill(QColor(level, level, level))
+        for n in range(photos * 3):
+            image.save(str(folder / f"p{n}.jpg"))
+        return folder
+
+    def settle(self, w, until=lambda: False):
+        end = time.monotonic() + 30
+        while time.monotonic() < end and not until() and (w._thread or w._checks_left or w._thumb_loading):
+            app.processEvents()
+            time.sleep(0.005)
+        app.processEvents()
+
+    def test_the_scan_shows_the_files_read_and_then_the_photos_found(self):
+        folder, w = self.shoot(), self.window()
+        read, counts = [], []
+        show = w.scan_page.show_read
+        with patch.object(w.scan_page, "show_count", side_effect=lambda n: counts.append((n, len(read)))):
+            w.set_input(folder)
+            w._worker.read.connect(lambda n, total: read.append((n, total)))
+            self.settle(w)
+        self.assertEqual(read, [(n, 6) for n in range(7)])
+        self.assertEqual(counts, [(2, 7)])                       # only after the last file
+        self.assertEqual(w.scan_page.files.text(), "6 of 6 files read")
+        self.assertTrue(w.list.isVisible())                      # and the shoot opens by itself
+        self.assertFalse(w.scan_page.isVisible())
+        show(1, 1)
+        self.assertEqual(w.scan_page.files.text(), "1 of 1 file read")
+
+    def test_cancel_ends_the_scan_and_goes_back_to_the_start_page(self):
+        folder, w = self.shoot(), self.window()
+        w.set_input(folder)
+        w.scan_page.cancel.click()
+        self.assertFalse(w.scan_page.cancel.isEnabled())
+        self.settle(w)
+        self.assertTrue(w.start_page.isVisible())
+        self.assertEqual((w.input_dir, w.brackets, w.list.count(), w.windowTitle()), (None, [], 0, "EstateLens"))
+        w.set_input(folder)                                      # the next scan is not cancelled
+        self.settle(w)
+        self.assertEqual(len(w.brackets), 2)
+
+    def test_find_frames_returns_the_same_with_and_without_a_callback(self):
+        folder = self.shoot()
+        (folder / "broken.jpg").write_bytes(b"no picture")
+        (folder / "notes.txt").write_text("x")
+        seen = []
+        plain = find_frames(folder)
+        self.assertEqual(plain, find_frames(folder, lambda *n: seen.append(n)))
+        self.assertEqual([f["path"].name for f in plain], sorted(f["path"].name for f in plain))
+        self.assertEqual((len(plain), sum(bool(f["damage"]) for f in plain)), (7, 1))
+        self.assertEqual(seen, [(n, 7) for n in range(8)])
 
     def test_every_text_uses_outfit(self):
         old = app.font(), app.palette(), app.styleSheet()

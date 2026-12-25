@@ -210,7 +210,7 @@ class RunTests(TempFolder):
         guard = self.low_memory([True, False, False, False, True, True])       # the third retry fits
         self.assertEqual(self.process(), ["done"] * 3)
         self.assertEqual(guard.call_count, 6)
-        self.assertIn("Done: 3 processed", self.window.status.text())
+        self.assertIn("Done. 3 finished", self.window.status.text())
 
     def test_lasting_low_memory_pauses_the_run_and_resume_finishes_it(self):
         self.scan(3)
@@ -424,20 +424,20 @@ class RunTests(TempFolder):
         ok = self.web.return_value
         self.web.side_effect = [ok, ok, RuntimeError("cjpeg failed")]
         self.assertEqual(self.process(), ["done", "problem", "problem"])
-        self.assertIn("Done: 1 processed, 2 with problems.", self.window.status.text())
-        self.assertTrue(self.window.toast._text.startswith("1 processed, 2 with problems"))
+        self.assertIn("Done. 3 finished, 2 need a look", self.window.status.text())
+        self.assertTrue(self.window.toast._text.startswith("3 finished, 2 need a look"))
         self.assertIn("sky replacement failed", self.window.bracket_items[1].text())
         self.assertNotIn("CUDA", self.window.bracket_items[1].text())
         self.sky.side_effect = self.web.side_effect = None
         self.assertEqual(self.process(), ["done"] * 3)          # the next run starts with a clean count
-        self.assertIn("Done: 3 processed.", self.window.status.text())
+        self.assertIn("Done. 3 finished", self.window.status.text())
 
     def test_failed_tone_step_is_a_problem_on_every_bracket(self):
         self.scan(2)
         self.window.tone_sync.setChecked(True)
         self.tone.side_effect = RuntimeError("x")
         self.assertEqual(self.process(), ["problem", "problem"])
-        self.assertIn("0 processed, 2 with problems", self.window.status.text())
+        self.assertIn("2 finished, 2 need a look", self.window.status.text())
 
     def test_low_memory_desktop_matches_whole_within_tiled_tolerance(self):
         from processing import lumamerge
@@ -481,7 +481,7 @@ class RunTests(TempFolder):
                    side_effect=lambda bracket, *a, **k: fuse_to_image(bracket, *a, **k)
                    if bracket[0]["path"].stem != "f03" else (_ for _ in ()).throw(damaged))
         self.assertEqual(self.process(), ["done", "failed", "done"])
-        self.assertIn("Done: 2 processed, 1 failed.", self.window.status.text())
+        self.assertIn("Done. 2 finished, 1 failed", self.window.status.text())
         self.assertIn(messages.plain_error(damaged), self.window.bracket_items[1].text())
         self.assertEqual(self.jobs()[1]["error"], messages.plain_error(damaged))
 
@@ -499,7 +499,7 @@ class RunTests(TempFolder):
         self.assertEqual(self.process(), ["done", "failed", "ready"])
         self.assertEqual(writer.call_count, 2)                  # the third bracket was never tried
         self.assertIn("Stopped: The output disk is full.", self.window.status.text())
-        self.assertIn("1 processed, 1 failed, 1 not processed", self.window.status.text())
+        self.assertIn("1 finished, 1 failed, 1 not processed", self.window.status.text())
         self.assertIn("not processed", self.window.bracket_items[2].text())
         self.tone.assert_not_called()
 
@@ -645,8 +645,8 @@ class MessageTests(unittest.TestCase):
                 self.assertNotIn(word, plain)
 
     def test_summary_counts(self):
-        self.assertEqual(messages.run_summary(10, 2, 1), "10 processed, 2 with problems, 1 failed")
-        self.assertEqual(messages.run_summary(3, 0, 0), "3 processed")
+        self.assertEqual(messages.run_summary(10, 2, 1), "10 finished, 2 need a look, 1 failed")
+        self.assertEqual(messages.run_summary(5, 1), "5 finished, 1 needs a look")
 
     def test_a_failed_optional_step_is_only_red_on_that_step(self):
         record = new_pipeline_record(0.0)

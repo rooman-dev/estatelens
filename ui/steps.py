@@ -399,7 +399,7 @@ class StepPanel(Panel):
         self._grid = QGridLayout(facts)
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setHorizontalSpacing(14)
-        self._grid.setVerticalSpacing(11)
+        self._grid.setVerticalSpacing(10)
         self._grid.setColumnStretch(1, 1)
         self.result.box.addWidget(facts)
         self.result.box.addWidget(message)

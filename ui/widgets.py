@@ -224,13 +224,19 @@ class ProgressBar(QProgressBar):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.ranged = False                       # no real range until the first scan sets one
+        self.thickness = 8                        # px
+        self.partial = 0.0                        # how far the photos in progress are, in photos
         self._shown = Tween(self)                 # the fill glides to the new value
 
     def _fraction(self):
         span = self.maximum() - self.minimum()
         if span <= 0 or self.value() < self.minimum():     # value() is -1 before anything is set
             return 0.0
-        return min(1.0, (self.value() - self.minimum()) / span)
+        return min(1.0, (self.value() - self.minimum() + self.partial) / span)
+
+    def set_partial(self, photos):
+        self.partial = photos
+        self._follow()
 
     def _follow(self):
         target = self._fraction()
@@ -254,7 +260,7 @@ class ProgressBar(QProgressBar):
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        h = min(8.0, self.height())
+        h = min(float(self.thickness), self.height())
         track = QRectF(0, (self.height() - h) / 2, self.width(), h)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(255, 255, 255, 31))
@@ -889,8 +895,8 @@ class BracketDelegate(QStyledItemDelegate):
         p.setPen(QColor(colour))
         line.translate(0, 19)
         p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter, p.fontMetrics().elidedText(text, Qt.ElideRight, int(line.width())))
-        if row["state"] == "working" and row["steps"]:           # steps that have ended, out of all
-            share = sum(step in ("done", "skipped", "failed", "waiting") for step in row["steps"]) / len(row["steps"])
+        if row["state"] == "working" and row["steps"]:           # modules that have ended, out of all
+            share = modules_done(row["steps"]) / len(MODULES)
             track = QRectF(line.left(), cell.bottom() - 6, line.width(), 4)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(255, 255, 255, 31))
@@ -924,7 +930,8 @@ class BracketDelegate(QStyledItemDelegate):
             return UPDATING, T.TEXT
         if state == "working":
             running = next((step for step, status in zip(PIPELINE_STEPS, row["steps"]) if status == "running"), None)
-            return WORK_WORDS[running[0]] if running else "Working", T.TEXT
+            words = WORK_WORDS[running[0]] if running else "Working"
+            return f"{words}, {min(modules_done(row['steps']) + 1, len(MODULES))} of {len(MODULES)}", T.TEXT_2
         if state in ("ready", "done") and cls.needs_a_look(row):
             return "Needs a look", T.WARNING
         if state == "ready" and row["steps"]:
@@ -934,8 +941,15 @@ class BracketDelegate(QStyledItemDelegate):
     @classmethod
     def needs_a_look(cls, row):
         """True if a warning says something about this photo's result, not only how it was made."""
-        texts = [text.lstrip("⚠ ") for text, colour in cls._lines(row) if colour == T.WARNING]
-        return any(text and not text.startswith(ONLY_INFO) for text in texts)
+        if row["note"] and row["note"] != UPDATING:
+            return True
+        texts = re.findall(r"⚠\s*([^·⚠]+)", f"{row['detail']} · {row['sub']}")         # all of them, not only the first
+        return any(not text.startswith(ONLY_INFO) for text in texts)
+
+    def wants_a_look(self, index):
+        """True if the finished photo's row in the list asks the user to look at it."""
+        row = self._parse(index)
+        return row["state"] == "problem" or row["state"] == "done" and self.needs_a_look(row)
 
     @staticmethod
     def _lines(row):
@@ -1220,10 +1234,19 @@ PIPELINE_STEPS = (
 WORK_WORDS = {"memory": "Checking", "read": "Reading files", "align": "Lining up", "merge": "Merging",
               "straighten": "Straightening", "enhance": "Setting colour", "scene": "Finding the room",
               "sky": "Checking the sky", "web": "Saving", "tone": "Matching"}
+# The reports that belong to each of the nine modules, in the order of the module bar.
+MODULES = (("read",), ("memory",), ("align", "merge"), ("straighten",), ("enhance",), ("scene",), ("sky",), ("tone",), ("web",))
 SCENE_ROLE = Qt.UserRole + 4
 QUALITY_ROLE = Qt.UserRole + 3  # list-row data: (quality gate verdict, [reasons in plain words])
 THUMB_ROLE = Qt.UserRole + 5     # list-row data: the photo's small picture (QPixmap)
 STEPS_ROLE = Qt.UserRole + 2    # list-row data: (statuses in PIPELINE_STEPS order, current-step text)
+
+def modules_done(statuses):
+    """How many of the nine modules have ended for a photo; `statuses` are in PIPELINE_STEPS order."""
+    ended = {sid for (sid, _m, _n), status in zip(PIPELINE_STEPS, statuses)
+             if status in ("done", "skipped", "failed", "waiting")}
+    return sum(ended.issuperset(reports) for reports in MODULES)
+
 
 def new_pipeline_record(now):
     """An empty record of one bracket's run: every step pending."""

@@ -12,14 +12,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import cv2
 import numpy as np
-from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from core import scheduler
 from core.image_io import existing_extra, imwrite_any
 from core.prototype import find_frames
-from processing import aeroswap as sky, scenesense, sky_blend as blend, sky_presets as presets, tonesync
+from processing import aeroswap as sky, scenesense, sky_presets as presets, tonesync
 from ui.main_window import MainWindow
 from ui.sky_gallery import thumbnail
 from ui.widgets import SCENE_ROLE

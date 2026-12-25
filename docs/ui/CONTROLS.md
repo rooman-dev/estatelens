@@ -8,10 +8,11 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Input and output folder cards (click, drop, open in File Explorer) | **Settings > Folders…**; also **File > Choose output folder…** and **File > Show…** |
 | Close shoot | **File > Close shoot** (new; off while something is being processed) |
 | Process | White button at the right of the module bar: **Process all**, **Process again**, **Stop** (was Cancel) or **Resume** |
-| Number of finished photos, progress, messages | Under the photos. The output folder is in the tooltip of the last message |
+| Number of finished photos, progress, messages | Under the photos: "Photo 4: merging" during a run, "5 finished, 1 needs a look" after it and when the shoot is opened again. The bar moves with every module that has ended. The output folder is in the tooltip of the last message |
 | Photo list | Left. File names are in the Exposures module and in the tooltip |
 | Quality result and warnings | Two or three words in the list, the full text in the yellow box on the right |
-| Current step of a photo | In the list while it is processed, with a small progress line |
+| Current step of a photo | In the list while it is processed ("Merging, 3 of 9"), with a small progress line |
+| Progress of a scan, **Cancel** (new) | Scanning page: files read, then the photos found. It closes by itself |
 | Frames per photo, folders found inside | Above the list, only when needed |
 | Scene, **Correct the scene…** | **Change the result** in the Scene module; also right click on a photo |
 | Compare | Tools on the left; on a photo's picture in the list; right click on a photo; **View** menu |

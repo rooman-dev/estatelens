@@ -209,31 +209,41 @@ def damage(path):
         return "can't be read"
 
 
-def find_frames(folder):
-    """The photos in `folder`. A damaged one has "damage" set and no EXIF; group_brackets() leaves it out."""
+def find_frames(folder, progress=None):
+    """The photos in `folder`. A damaged one has "damage" set and no EXIF; group_brackets() leaves it out.
+
+    `progress(read, total)` is called before the first photo file and after each one. It only
+    watches: the result is the same without it. An exception it raises ends the search.
+    """
     frames = []
     paths = sorted(path for path in folder.iterdir() if path.is_file() and not is_own_output(path))
     raws = [path for path in paths if path.suffix.lower() in RAW_EXTS]
     raw_stems = {pair_stem(path) for path in raws}
+    photos = [path for path in paths if path.suffix.lower() in RAW_EXTS | TIFF_EXTS | JPEG_EXTS]
+    if progress:
+        progress(0, len(photos))
     raw_times = {read_shot(path)[0] for path in raws} - {None}
-    for path in paths:
-        if path.suffix.lower() in RAW_EXTS | TIFF_EXTS | JPEG_EXTS:
-            # Cameras often save a JPEG alongside each RAW. Treating both as
-            # exposures duplicates frames and changes the bracket boundaries.
-            if path.suffix.lower() in JPEG_EXTS and pair_stem(path) in raw_stems:
-                continue
-            exact, lens = read_shot(path)
-            if path.suffix.lower() in JPEG_EXTS and exact in raw_times:
-                continue
-            problem = damage(path)
-            if problem:
-                frames.append({"path": path, "timestamp": None, "exposure": None, "f_number": None,
-                               "iso": None, "bias": None, "lens": None, "damage": problem})
-                continue
-            timestamp, exposure, f_number, iso = read_exif(path)
-            frames.append({"path": path, "timestamp": timestamp,
-                           "exposure": exposure, "f_number": f_number, "iso": iso,
-                           "bias": read_bias(path), "lens": lens, "damage": None})
+    for read, path in enumerate(photos):
+        if progress and read:
+            progress(read, len(photos))
+        # Cameras often save a JPEG alongside each RAW. Treating both as
+        # exposures duplicates frames and changes the bracket boundaries.
+        if path.suffix.lower() in JPEG_EXTS and pair_stem(path) in raw_stems:
+            continue
+        exact, lens = read_shot(path)
+        if path.suffix.lower() in JPEG_EXTS and exact in raw_times:
+            continue
+        problem = damage(path)
+        if problem:
+            frames.append({"path": path, "timestamp": None, "exposure": None, "f_number": None,
+                           "iso": None, "bias": None, "lens": None, "damage": problem})
+            continue
+        timestamp, exposure, f_number, iso = read_exif(path)
+        frames.append({"path": path, "timestamp": timestamp,
+                       "exposure": exposure, "f_number": f_number, "iso": iso,
+                       "bias": read_bias(path), "lens": lens, "damage": None})
+    if progress:
+        progress(len(photos), len(photos))
     return frames
 
 

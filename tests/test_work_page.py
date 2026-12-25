@@ -21,6 +21,7 @@ from ui.main_window import FuseSettings, FuseWorker, MainWindow  # noqa: E402
 from ui.step_previews import to_qimage  # noqa: E402
 from ui.steps import STEPS, Photo, Told  # noqa: E402
 from ui.style import apply_theme  # noqa: E402
+from ui.widgets import MODULES, BracketDelegate  # noqa: E402
 from ui.work_page import Histogram  # noqa: E402
 
 app = QApplication.instance() or QApplication([])
@@ -42,6 +43,7 @@ class WorkPageTests(unittest.TestCase):
         self.addCleanup(self.w.close)
         with patch.object(self.w, "scan"):
             self.w.set_input(Path(self.folder.name))
+            self.w.pages.setCurrentWidget(self.w.work)       # as when the scan is done
         self.w.show()
 
     def size(self, width, height):
@@ -146,7 +148,7 @@ class WorkPageTests(unittest.TestCase):
         self.assertEqual(w._step, "sky")
         w._busy = True
         w.close_shoot()                                                             # not during a run
-        self.assertEqual(w.pages.currentIndex(), 1)
+        self.assertIn(w.pages.currentWidget(), (w.scan_page, w.work))
         w._busy = False
         w.close_shoot()
         self.assertEqual((w.pages.currentIndex(), w.input_dir, w.windowTitle()), (0, None, "EstateLens"))
@@ -232,6 +234,41 @@ class WorkPageTests(unittest.TestCase):
         self.assertEqual((w.brightness.value(), w.lighting.value(), w.sky_gallery.path()), (0, 40, sky_presets.DEFAULT))
         self.assertEqual({step for step, feet in w.panel.feet.items() for b in feet.findChildren(QPushButton)
                           if b.text().startswith("Copy")}, {"straighten", "colour", "export"})
+
+    def test_the_progress_shown_is_the_modules_that_really_ended(self):
+        self.assertEqual([set(m) for m in MODULES], [set(s.reports) for s in STEPS])
+        w = self.w
+        for i in range(2):
+            w.bracket_items.append(w.add_item(f"Photo {i + 1}  (1/50)", index=i))
+        w.brackets = [[{"path": Path("a.jpg")}]] * 2
+        w.progress.setMaximum(2)
+        w._run_indices = [0, 1]
+        w.on_pipeline_run_queued([0, 1])
+        w.on_pipeline_started(0)
+        self.assertEqual(w.progress._fraction(), 0)
+        w.on_bracket_started(0)
+        for step in ("memory", "read", "align"):
+            w.on_step_changed(0, step, "running", "")
+            w.on_step_changed(0, step, "done", "")
+        w.on_step_changed(0, "merge", "running", "")
+        self.assertEqual(w.status.text(), "Photo 1: merging")
+        self.assertAlmostEqual(w.progress._fraction(), 2 / 9 / 2)       # Exposures and Check, of one photo in two
+        row = w.list.itemDelegate()._parse(w.list.indexFromItem(w.bracket_items[0]))
+        self.assertEqual(BracketDelegate._state(row)[0], "Merging, 3 of 9")
+        w.on_pipeline_run_finished()
+        self.assertEqual(w.progress._fraction(), 0)
+
+    def test_every_warning_counts_as_needs_a_look_not_only_the_first(self):
+        w = self.w
+        for i, (text, look) in enumerate((
+                ("⚠ full size (tiled, low memory) · a.jpg", False),
+                ("⚠ full size (tiled, low memory) · ⚠ 2 of 3 frames may not line up: check for double edges · a.jpg", True),
+                ("a.jpg · web ✓ · sky kept: scene unsure", True), ("a.jpg · sky kept: interior · web ✓", False))):
+            w.bracket_items.append(w.add_item(f"Photo {i + 1}  (1/50)  — ✓ {text}", index=i))
+            w.results[i] = (Path("a"), Path("b"))
+            index = w.list.indexFromItem(w.bracket_items[i])
+            self.assertEqual(w.list.itemDelegate().wants_a_look(index), look, text)
+        self.assertEqual(w.look_count(), 2)
 
     def test_colour_fits_without_scrolling_at_1440x900(self):
         w = self.w

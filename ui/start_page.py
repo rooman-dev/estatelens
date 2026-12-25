@@ -1,4 +1,4 @@
-"""What the window shows before a folder is open: one place to drop a folder, and the last shoots.
+"""What the window shows before a shoot is open: the start page with the last shoots, and the scan.
 
 The recent shoots come from the runs already saved in IronCore's database, which is only read here.
 """
@@ -10,12 +10,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
-from PySide6.QtWidgets import QAbstractButton, QFrame, QLabel, QSizePolicy, QVBoxLayout, QWidget
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import QAbstractButton, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
-from ui.style import T, pt
-from ui.widgets import AnimatedButton, FolderCard, icon_pixmap
+from ui.style import T, sized
+from ui.widgets import AnimatedButton, ProgressBar, icon_pixmap
 
+BACKDROP = Path(__file__).parent / "assets" / "start.jpg"
+COLUMN = 640                # px: the width of what stands on these pages
+TILES = 5                   # found photos shown while a folder is scanned
 RECENT = 3
 
 
@@ -80,7 +83,16 @@ class RecentTask(QRunnable):
                 pass                    # the row stays without a picture
 
 
-class RecentRow(QAbstractButton):
+def cover(p, area, pixmap, x=0.5, y=0.5):
+    """Fill `area` with the picture, cutting off what doesn't fit; x and y say which part is kept."""
+    scale = max(area.width() / pixmap.width(), area.height() / pixmap.height())
+    w, h = area.width() / scale, area.height() / scale
+    p.drawPixmap(area, pixmap, QRectF((pixmap.width() - w) * x, (pixmap.height() - h) * y, w, h))
+
+
+class RecentCard(QAbstractButton):
+    PICTURE, TEXT = 130, 62
+
     def __init__(self, shoot):
         super().__init__()
         self.shoot = shoot
@@ -93,10 +105,11 @@ class RecentRow(QAbstractButton):
         self.setFocusPolicy(Qt.TabFocus)
         self.setAttribute(Qt.WA_Hover, True)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setFixedHeight(60)
+        self.setMaximumWidth(300)
+        self.setFixedHeight(self.PICTURE + self.TEXT)
 
     def sizeHint(self):
-        return QSize(400, 60)
+        return QSize(300, self.height())
 
     def set_picture(self, image):
         self._pixmap = QPixmap.fromImage(image)
@@ -104,139 +117,179 @@ class RecentRow(QAbstractButton):
 
     def paintEvent(self, _event):
         p = QPainter(self)
-        p.setRenderHint(QPainter.SmoothPixmapTransform)
-        area = QRectF(self.rect())
-        if self.underMouse() or self.isDown():
-            p.fillRect(area, QColor(T.PRESSED if self.isDown() else T.HOVER))
-        p.setPen(QColor(T.BORDER))
-        p.drawLine(area.bottomLeft() - QPointF(0, 1), area.bottomRight() - QPointF(0, 1))
-        well = QRectF(8, 7, 68, 45)
+        p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        area = QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        shape = QPainterPath()
+        shape.addRoundedRect(area, T.RADIUS, T.RADIUS)
+        p.setClipPath(shape)
+        p.fillRect(area, QColor(T.PANEL))
+        well = QRectF(area.left(), area.top(), area.width(), self.PICTURE)
         if self._pixmap is not None:
-            w, h = self._pixmap.width(), self._pixmap.height()
-            scale = max(well.width() / w, well.height() / h)
-            part_w, part_h = well.width() / scale, well.height() / scale
-            p.drawPixmap(well, self._pixmap, QRectF((w - part_w) / 2, (h - part_h) / 2, part_w, part_h))
+            cover(p, well, self._pixmap, y=0.4)
         else:
-            p.drawPixmap(int(well.center().x() - 9), int(well.center().y() - 9), icon_pixmap("image", T.TEXT_3, 18))
-        bold, small = QFont(self.font()), QFont(self.font())
-        bold.setPointSizeF(pt(14.5))
-        bold.setWeight(QFont.DemiBold)
-        small.setPointSizeF(pt(13.5))
-        line = QRectF(90, 0, area.width() - 102, area.height())
-        p.setFont(small)
-        p.setPen(QColor(T.TEXT_2))
-        p.drawText(line, Qt.AlignRight | Qt.AlignVCenter, self.count)
-        room = line.width() - QFontMetrics(small).horizontalAdvance(self.count) - 12
-        p.setFont(bold)
-        p.setPen(QColor(T.TEXT))
-        p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter,
-                   QFontMetrics(bold).elidedText(self.text(), Qt.ElideMiddle, int(room)))
-        if self.hasFocus():
-            p.setPen(QPen(QColor(T.ACCENT), 1))
-            p.drawRect(area.adjusted(0.5, 0.5, -1.5, -1.5))
+            p.drawPixmap(well.center() - QPointF(9, 9), icon_pixmap("image", T.TEXT_3, 18))
+        p.setClipping(False)
+        line = QRectF(area.left() + 14, well.bottom() + 9, area.width() - 28, 21)
+        for text, colour, size, weight in ((self.text(), T.TEXT, T.FONT_PX, QFont.DemiBold),
+                                           (self.count, T.TEXT_2, T.SMALL_PX, QFont.Normal)):
+            p.setFont(sized(self.font(), size, weight))
+            p.setPen(QColor(colour))
+            p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter,
+                       p.fontMetrics().elidedText(text, Qt.ElideMiddle, int(line.width())))
+            line.translate(0, 21)
+        if self.underMouse() or self.hasFocus():
+            p.setPen(QPen(QColor(T.ACCENT), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(area, T.RADIUS, T.RADIUS)
 
 
-class DropArea(QFrame):
-    """The large area in the middle. A dropped photo opens the folder it is in."""
-    folderDropped = Signal(str)
+class _SkyPage(QWidget):
+    """A column in the middle of the window, over a darkened evening sky."""
 
-    def __init__(self):
+    def __init__(self, title, line):
         super().__init__()
-        self.setObjectName("DropArea")
-        self.setAcceptDrops(True)
-        self.setFixedHeight(280)
-        self._over = False
-        column = QVBoxLayout(self)
-        column.setContentsMargins(24, 24, 24, 24)
-        column.setSpacing(8)
-        title, line = QLabel("Open a shoot folder"), QLabel("Drop a folder of RAW, TIFF or JPEG photos here")
-        title.setObjectName("StartTitle")
-        line.setObjectName("StartLine")
-        self.button = AnimatedButton("Choose folder", variant="primary", trailing=None)
-        self.button.setObjectName("PrimaryButton")
-        self.button.setCursor(Qt.PointingHandCursor)
-        column.addStretch(1)
-        for label in (title, line):
-            label.setAlignment(Qt.AlignCenter)
-            label.setAttribute(Qt.WA_TransparentForMouseEvents)
-            column.addWidget(label)
-        column.addSpacing(14)
-        column.addWidget(self.button, 0, Qt.AlignHCenter)
-        column.addStretch(1)
-
-    def dragEnterEvent(self, event):
-        self._over = FolderCard._dropped_folder(event.mimeData()) is not None
-        event.acceptProposedAction() if self._over else event.ignore()
-        self.update()
-
-    def dragLeaveEvent(self, _event):
-        self._over = False
-        self.update()
-
-    def dropEvent(self, event):
-        folder = FolderCard._dropped_folder(event.mimeData())
-        self._over = False
-        self.update()
-        if folder is not None:
-            event.acceptProposedAction()
-            self.folderDropped.emit(str(folder))
-
-    def paintEvent(self, _event):
-        p = QPainter(self)
-        p.setPen(QPen(QColor(T.ACCENT if self._over else T.BORDER), 1, Qt.SolidLine if self._over else Qt.DashLine))
-        p.setBrush(QColor(T.HOVER if self._over else T.PANEL))
-        p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), T.RADIUS, T.RADIUS)
-
-
-class StartPage(QWidget):
-    folderChosen = Signal(str)          # dropped, or a recent shoot was clicked
-
-    def __init__(self):
-        super().__init__()
-        self.setObjectName("StartPage")
+        self._sky, self._drawn = QPixmap(str(BACKDROP)), None
+        self.title, self.line = QLabel(title), QLabel(line)
+        self.title.setObjectName("StartTitle")
+        self.line.setObjectName("StartLine")
         middle = QWidget()
-        column = QVBoxLayout(middle)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.setSpacing(0)
-        self.drop = DropArea()
-        self.drop.folderDropped.connect(self.folderChosen)
-        column.addWidget(self.drop)
-        self.recent = QWidget()
-        self._rows = QVBoxLayout(self.recent)
-        self._rows.setContentsMargins(0, 24, 0, 0)
-        self._rows.setSpacing(0)
-        heading = QLabel("Recent shoots")
-        heading.setObjectName("SectionTitle")
-        self._rows.addWidget(heading)
-        self._rows.addSpacing(6)
-        self.recent.setVisible(False)
-        column.addWidget(self.recent)
-        self.rows = []
+        middle.setMaximumWidth(COLUMN)
+        self.column = QVBoxLayout(middle)
+        self.column.setContentsMargins(0, 0, 0, 0)
+        self.column.setSpacing(0)
+        self.column.addWidget(self.title)
+        self.column.addSpacing(10)
+        self.column.addWidget(self.line)
+        across = QHBoxLayout()
+        across.addStretch(1)
+        across.addWidget(middle, 1000)
+        across.addStretch(1)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(24, 16, 24, 16)
         outer.addStretch(1)
-        outer.addWidget(middle)
+        outer.addLayout(across)
         outer.addStretch(1)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        side = max(24, (self.width() - 640) // 2)
-        self.layout().setContentsMargins(side, 16, side, 16)
+    def paintEvent(self, _event):
+        ratio = self.devicePixelRatioF()
+        if self._drawn is None or self._drawn.size() != self.size() * ratio:        # made once per size
+            self._drawn = QPixmap(self.size() * ratio)
+            self._drawn.setDevicePixelRatio(ratio)
+            self._drawn.fill(QColor(T.CANVAS))
+            p, area = QPainter(self._drawn), QRectF(self.rect())
+            p.setRenderHint(QPainter.SmoothPixmapTransform)
+            if not self._sky.isNull():
+                cover(p, area, self._sky, y=1)
+            shade = QLinearGradient(area.topLeft(), area.topRight())
+            for at, alpha in ((0, 0xE0), (0.55, 0xA8), (1, 0x40)):
+                shade.setColorAt(at, QColor(8, 9, 12, alpha))
+            p.fillRect(area, shade)
+            p.end()
+        QPainter(self).drawPixmap(0, 0, self._drawn)
+
+
+class StartPage(_SkyPage):
+    folderChosen = Signal(str)          # a recent shoot was clicked
+
+    def __init__(self):
+        super().__init__("Open a shoot folder",
+                         "Choose or drop a folder of RAW, TIFF or JPEG photos. EstateLens groups them for you.")
+        self.button = AnimatedButton("Choose folder", variant="primary", trailing=None)
+        self.button.setObjectName("PrimaryButton")
+        self.button.setCursor(Qt.PointingHandCursor)
+        self.button.setFixedHeight(48)
+        self.column.addSpacing(24)
+        self.column.addWidget(self.button, 0, Qt.AlignLeft)
+        self.recent = QWidget()
+        self._cards = QHBoxLayout(self.recent)
+        self._cards.setContentsMargins(0, 36, 0, 0)
+        self._cards.setSpacing(14)
+        self._cards.setAlignment(Qt.AlignLeft)
+        self.recent.setVisible(False)
+        self.column.addWidget(self.recent)
+        self.cards = []
 
     def show_shoots(self, shoots):
-        for row in self.rows:
-            row.deleteLater()
-        self.rows = []
+        for card in self.cards:
+            card.deleteLater()
+        self.cards = []
         for shoot in shoots:
-            row = RecentRow(shoot)
-            row.clicked.connect(lambda _on=False, folder=str(shoot.folder): self.folderChosen.emit(folder))
-            self._rows.addWidget(row)
-            self.rows.append(row)
+            card = RecentCard(shoot)
+            card.clicked.connect(lambda _on=False, folder=str(shoot.folder): self.folderChosen.emit(folder))
+            self._cards.addWidget(card)
+            self.cards.append(card)
         self.recent.setVisible(bool(shoots))
 
     def show_picture(self, shoot, image):
-        for row in self.rows:
-            if row.shoot == shoot:
-                row.set_picture(image)
+        for card in self.cards:
+            if card.shoot == shoot:
+                card.set_picture(image)
 
 
+class FoundPhotos(QWidget):
+    """The first photos of the shoot: an empty place each, until its picture is loaded."""
+
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(86)             # kept free from the start, so nothing jumps
+        self.pictures = []                  # QPixmap or None
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        width = (self.width() - 9 * (TILES - 1)) / TILES
+        for i, pixmap in enumerate(self.pictures):
+            tile = QRectF(i * (width + 9), 0, width, self.height())
+            p.fillRect(tile, QColor(20, 18, 24, 170))
+            if pixmap is not None:
+                cover(p, tile, pixmap)
+
+
+class ScanPage(_SkyPage):
+    """What is really known while a folder is read: the files read so far, then the photos found."""
+
+    def __init__(self):
+        super().__init__("Scanning", "Reading capture times and grouping the frames of each photo.")
+        self.bar = ProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.thickness = 12
+        self.bar.setFixedHeight(12)
+        self.files, self.photos, self.found = QLabel(), QLabel(), FoundPhotos()
+        self.cancel = AnimatedButton("Cancel")
+        self.cancel.setFixedHeight(42)
+        self.cancel.setMinimumWidth(92)
+        below = QHBoxLayout()
+        below.addWidget(self.files)
+        below.addStretch(1)
+        below.addWidget(self.photos)
+        self.column.addSpacing(26)
+        self.column.addWidget(self.bar)
+        self.column.addSpacing(12)
+        self.column.addLayout(below)
+        self.column.addSpacing(26)
+        self.column.addWidget(self.found)
+        self.column.addSpacing(26)
+        self.column.addWidget(self.cancel, 0, Qt.AlignLeft)
+
+    def start(self, name):
+        self.title.setText(f"Scanning {name}")
+        self.files.clear()
+        self.photos.clear()
+        self.show_found([])
+        self.bar.setMaximum(1)
+        self.bar.setValue(0)
+        self.cancel.setEnabled(True)
+        self.cancel.setText("Cancel")
+
+    def show_read(self, read, total):
+        self.bar.setMaximum(max(total, 1))
+        self.bar.setValue(read)
+        self.files.setText(f"{read} of {total} file{'' if total == 1 else 's'} read")
+
+    def show_count(self, photos):
+        """Known only after all files are read and grouped."""
+        self.photos.setText(f"{photos} photo{'' if photos == 1 else 's'} found")
+
+    def show_found(self, pictures):
+        self.found.pictures = pictures
+        self.found.update()

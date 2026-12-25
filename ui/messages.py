@@ -2,7 +2,7 @@
 
     plain_error(exception or text) -> one plain sentence; the original goes to the log
     plain_warning(text)            -> a pipeline warning reworded
-    run_summary(...)               -> "10 processed, 2 with problems, 1 failed"
+    run_summary(...)               -> "10 finished, 2 need a look, 1 failed"
 """
 
 import errno
@@ -114,7 +114,7 @@ def plain_warning(text):
     return text
 
 
-def run_summary(processed, problems, failed):
-    """The counts never overlap: `processed` are the brackets where everything worked."""
-    return (f"{processed} processed" + (f", {problems} with problems" if problems else "")
+def run_summary(finished, look, failed=0):
+    """`finished` counts every photo with a saved result; `look` says how many of those have a warning."""
+    return (f"{finished} finished" + (f", {look} need{'s' if look == 1 else ''} a look" if look else "")
             + (f", {failed} failed" if failed else ""))

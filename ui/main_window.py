@@ -84,16 +84,16 @@ from ui.sky_gallery import SkyGallery
 from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
 from ui.manual_controls import Choice, Control, Removal, StepTools
 from ui.motion import Toast, fade_window_in
-from ui.start_page import RecentSignals, RecentTask, StartPage, shoot_name
+from ui.start_page import TILES, RecentSignals, RecentTask, ScanPage, StartPage, shoot_name
 from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_preview, to_array, to_qimage
 from ui.style import T, apply_theme, dark_title_bar
 from ui.viewer import ImagePane, Viewer
 from ui.work_page import BAR_HEIGHT, MARGIN, STAT_HEIGHT, PhotoCard, ToolButton, ToolColumn, WorkPage
 from ui.steps import NO_PREVIEW, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell
 from ui.widgets import (
-    SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, THUMB_ROLE, UPDATING, AnimatedButton, BracketList, ElidedLabel, FolderCard,
-    PickBox, ProgressBar, Slider, ToggleSwitch, app_logo, count_photos, new_pipeline_record, pipeline_summary, row_warnings,
-    update_pipeline_record, describe_output, divider, field_label, help_text,
+    KEPT, MODULES, SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, THUMB_ROLE, UPDATING, WORK_WORDS, AnimatedButton, BracketList,
+    ElidedLabel, FolderCard, PickBox, ProgressBar, Slider, ToggleSwitch, app_logo, count_photos, modules_done, new_pipeline_record,
+    pipeline_summary, row_warnings, update_pipeline_record, describe_output, divider, field_label, help_text,
 )
 
 WARNING_COLOR = QColor(T.WARNING)
@@ -552,9 +552,14 @@ def photo_subfolders(folder):
     return sorted(found, key=lambda item: -item[1])
 
 
+class ScanCancelled(Exception):
+    pass
+
+
 class ScanWorker(QObject):
     """Finds files and groups them into brackets."""
 
+    read = Signal(int, int)                 # photo files read so far, all photo files
     recovery = Signal(object)
     subfolders = Signal(object)             # [(folder, photo count)] when only its subfolders have photos
     finished = Signal(object, object, str)  # brackets, warnings, error message ("" if none)
@@ -563,13 +568,19 @@ class ScanWorker(QObject):
         super().__init__()
         self.folder = folder
         self.frames_per_bracket = frames_per_bracket   # used only for files without EXIF timestamps
+        self.cancelled = False              # set by the window; the scan stops after the current file
+
+    def on_file_read(self, read, total):
+        if self.cancelled:
+            raise ScanCancelled
+        self.read.emit(read, total)
 
     @Slot()
     def run(self):
         try:
             unsupported = unsupported_warning(self.folder)
             skipped = [unsupported] if unsupported else []
-            frames = find_frames(self.folder)
+            frames = find_frames(self.folder, self.on_file_read)
             if not frames:
                 inside = photo_subfolders(self.folder)
                 if inside:
@@ -589,6 +600,8 @@ class ScanWorker(QObject):
                     return
             brackets, warnings = group_brackets(frames, self.frames_per_bracket)
             self.finished.emit(brackets, skipped + warnings, "")
+        except ScanCancelled:
+            self.finished.emit([], [], "")
         except Exception as e:
             self.finished.emit([], [], plain_error(e))
 
@@ -972,7 +985,8 @@ class FuseWorker(QObject):
                     # All requested JPEGs have been published before we mark this complete.
                     desktop_jobs.record_result(conn, self.ids[i], group, label, half_size, memory_note,
                                                prefix, plain_error(errors[0]) if errors else None,
-                                               confidence, bool(correction), turn.angle)
+                                               confidence, bool(correction), turn.angle,
+                                               " · ".join(p for p in note.split(" · ") if p.startswith(KEPT)))
                 self.processed += 1
                 tone_items.append({"name": out_path.stem, "out_path": out_path, "source_path": middle_path,
                                    "group": group, "index": i, "web": self.web_options(i)})
@@ -1735,15 +1749,19 @@ class MainWindow(QMainWindow):
 
         # Until a folder is open, one page to choose it takes the place of the three columns.
         self.start_page = StartPage()
-        self.start_page.drop.button.clicked.connect(self.choose_input)
+        self.start_page.button.clicked.connect(self.choose_input)
         self.start_page.folderChosen.connect(lambda folder: self.set_input(Path(folder)))
         self._recent_signals = RecentSignals()
         self._recent_signals.found.connect(self.start_page.show_shoots)
         self._recent_signals.picture.connect(self.start_page.show_picture)
         self._recent_asked = False
+        self.scan_page = ScanPage()
+        self.scan_page.cancel.clicked.connect(self.cancel_scan)
+        self._scan_cancelled = False
         self.pages = QStackedWidget()
         self.pages.addWidget(self.start_page)
         self.pages.addWidget(self.work)
+        self.pages.addWidget(self.scan_page)
         self.setCentralWidget(self.pages)
         # A short notice above the module bar when a run ends; it never blocks anything.
         self.toast = Toast(self.pages, T, bottom=BAR_HEIGHT + STAT_HEIGHT + 2 * MARGIN,
@@ -1955,9 +1973,8 @@ class MainWindow(QMainWindow):
 
     def set_input(self, folder):
         self.input_dir = folder
-        if self.pages.currentIndex() == 0:
-            self.pages.setCurrentIndex(1)
-            self.list.setFocus()
+        self.scan_page.start(shoot_name(folder))
+        self.pages.setCurrentWidget(self.scan_page)
         self.input_label.setText(str(folder))
         folder = Path(folder)
         self.setWindowTitle(f"{shoot_name(folder)} - EstateLens")
@@ -1969,6 +1986,25 @@ class MainWindow(QMainWindow):
         self.clear_previews()
         self.scan()
 
+    def cancel_scan(self):
+        """Back to the start page, as soon as the file being read is done."""
+        if isinstance(self._worker, ScanWorker):
+            self._scan_cancelled = self._worker.cancelled = True
+            self.scan_page.cancel.setEnabled(False)
+            self.scan_page.cancel.setText("Cancelling…")
+        else:
+            self.close_shoot()
+
+    def show_scan(self):
+        """The photos found so far. The page closes by itself once the first ones have their pictures."""
+        if self.pages.currentWidget() is not self.scan_page:
+            return
+        first = range(min(TILES, len(self.brackets)))
+        self.scan_page.show_found([QPixmap.fromImage(self._thumbs[i]) if i in self._thumbs else None for i in first])
+        if all(i in self._thumbs or i in self._thumb_failed for i in first) or not self._checks_left:
+            self.pages.setCurrentWidget(self.work)
+            self.list.setFocus()
+
     def scan(self):
         """(Re)group the input folder; keeps the chosen output folder."""
         self.list.clear()
@@ -1978,7 +2014,7 @@ class MainWindow(QMainWindow):
         self._recovery = None
         self._resuming = None
         self._manual = {}
-        self._cancelled_run = self._paused = False
+        self._cancelled_run = self._paused = self._scan_cancelled = False
         self.clear_subfolders()
         self.status.setText("Scanning…")
         self.start_worker(ScanWorker(self.input_dir, self.frames_per_bracket.value()))
@@ -2026,6 +2062,8 @@ class MainWindow(QMainWindow):
 
     @Slot(object, object, str)
     def on_scan_finished(self, brackets, warnings, error):
+        if self._scan_cancelled:
+            return                                  # on_thread_finished goes back to the start page
         self.brackets = brackets
         self.bracket_items = []
         self.list.clear()
@@ -2061,6 +2099,8 @@ class MainWindow(QMainWindow):
         self.status.setText("Checking the photos…" if brackets else
                             self.subfolder_label.text() if self.subfolder_buttons else "Nothing to process.")
         self.start_quality_checks()
+        self.scan_page.show_count(len(brackets))
+        self.show_scan()
         if self.bracket_items and self.list.currentItem() is None:
             self._pipeline_focus = 0            # the strip shows the first photo until one is picked
             self.refresh_pipeline_view()
@@ -2098,6 +2138,7 @@ class MainWindow(QMainWindow):
             usable = len(self.processable())
             self.status.setText(f"{usable} photo{'' if usable == 1 else 's'} ready." if usable else "No photo can be processed.")
             self.set_busy(self._busy)             # Process may be enabled now
+            self.show_scan()
             self.offer_resume()
 
     def rejected(self, index):
@@ -2288,8 +2329,13 @@ class MainWindow(QMainWindow):
         self.show_done(saved)
         self.list.setCurrentItem(self.bracket_items[min(saved.done)])
         n = len(saved.done)
-        self.status.setText(f"{n} photo{'' if n == 1 else 's'} finished earlier")
+        self.status.setText(run_summary(n, self.look_count()))
         self.status.setToolTip(f"Saved in {self.output_dir}")
+
+    def look_count(self):
+        """How many finished photos the list marks with "Needs a look"."""
+        rows = self.list.itemDelegate()
+        return sum(rows.wants_a_look(self.list.indexFromItem(self.bracket_items[i])) for i in self.results)
 
     def show_done(self, saved):
         """Put the photos an earlier session finished back on their rows."""
@@ -2310,8 +2356,9 @@ class MainWindow(QMainWindow):
                     self._turn[i] = settings["auto_angle"]
                 self._applied[i] = self.values(i), manual.copy(self._manual.get(i))
                 self._saved_rows[i] = row["warnings"] or ""
+                kept = f" · {settings['kept']}" if settings.get("kept") and not settings.get("corrected") else ""
                 item = self.bracket_items[i]
-                item.setText(f"{item.text().split('  —')[0]}  — ✓ {row['warnings'] or ''}{out.name}")
+                item.setText(f"{item.text().split('  —')[0]}  — ✓ {row['warnings'] or ''}{out.name}{kept}")
                 item.setForeground(OK_COLOR)
             self.progress.setValue(len(saved.done))
             self.update_count()
@@ -2594,6 +2641,7 @@ class MainWindow(QMainWindow):
         base = item.text().split("  —")[0]
         item.setText(f"{base}  — ✓ {message}" if ok else f"{base}  — ✗ failed: {message}")
         item.setForeground(OK_COLOR if ok else FAIL_COLOR)
+        self.progress.partial = self.photos_in_progress(without=i)
         self.progress.setValue(self.progress.value() + 1)
         self._preview_cache.pop(i, None)  # the file on disk was just rewritten
         self._sky_cache.pop(i, None)
@@ -3620,6 +3668,7 @@ class MainWindow(QMainWindow):
                 self.bracket_items[index].setData(THUMB_ROLE, QPixmap.fromImage(image))
         else:
             self._thumb_failed.add(index)
+        self.show_scan()
         if index == self._pipeline_focus:
             self.refresh_pipeline_view()
 
@@ -3645,6 +3694,12 @@ class MainWindow(QMainWindow):
         self.set_pipeline_row(index)
         self.refresh_pipeline_view()
 
+    def photos_in_progress(self, without=None):
+        """How far the photos being processed are, in photos: 3 of 9 modules done is a third of one."""
+        running = [r for i, r in self._pipeline.items() if i in self._run_indices and i != without
+                   and r["ok"] is None and r["t0"] is not None]
+        return sum(modules_done(pipeline_summary(record)[0]) for record in running) / len(MODULES)
+
     @Slot(int, str, str, str)
     def on_step_changed(self, index, step, status, note):
         record = self._pipeline.get(index)
@@ -3654,6 +3709,10 @@ class MainWindow(QMainWindow):
             note = straighten_note(note)                # same plain words the row uses
         update_pipeline_record(record, step, status, note, time.perf_counter())
         self.set_pipeline_row(index)
+        if self._run_active:
+            self.progress.set_partial(self.photos_in_progress())
+            if status == "running" and not self._refusing_one:
+                self.status.setText(f"Photo {index + 1}: {WORK_WORDS[step][0].lower()}{WORK_WORDS[step][1:]}")
         if index == self._pipeline_focus:
             shown = next((s.id for s in STEPS if step in s.reports), None)
             if status == "running" and self._run_active and self._follow_live and not self._step_picked \
@@ -3687,6 +3746,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def on_pipeline_run_finished(self):
+        self.progress.set_partial(0.0)
         self._run_active = False
         self._live_index = None
         for i, record in list(self._pipeline.items()):
@@ -3788,7 +3848,7 @@ class MainWindow(QMainWindow):
         if not self._refusing_one:
             self._cancelled_run = cancelled
         if self._paused and not self._refusing_one:
-            done = run_summary(fused - problems, problems, failed)
+            done = run_summary(fused, self.look_count(), failed)
             self.status.setText(f"{PAUSED_FOR_MEMORY}. {done}, {left} still to do.")
             self._run_started = None
             self.toast.show_message(PAUSED_FOR_MEMORY, "warning")
@@ -3797,12 +3857,12 @@ class MainWindow(QMainWindow):
             reason = reason or (self._fail_reasons[0] if self._fail_reasons else "No photo could be used.")
             self.status.setText(f"Nothing was processed: {reason}")
         else:
-            summary = run_summary(fused - problems, problems, failed)
+            summary = run_summary(fused, self.look_count(), failed)
             summary += f", {left} not processed" if left else ""
             summary += f", {skipped} rejected and skipped" if skipped else ""
             self.status.setText(f"Cancelled: {summary}. You can resume later." if cancelled else
                                 f"Stopped: {reason} {summary}." if reason else
-                                f"Done: {summary}.")
+                                f"Photo {self._run_indices[0] + 1} is updated." if self._refusing_one else f"Done. {summary}")
             if fused:
                 self.status.setToolTip(f"{self.status.text()}\nSaved in {self.output_dir}")
         if left and (fused or failed):
@@ -3826,6 +3886,7 @@ class MainWindow(QMainWindow):
         thread.finished.connect(self.on_thread_finished)
 
         if isinstance(worker, ScanWorker):
+            worker.read.connect(self.scan_page.show_read)
             worker.recovery.connect(self.remember_run)
             worker.subfolders.connect(self.offer_subfolders)
             worker.finished.connect(self.on_pipeline_reset)
@@ -3873,6 +3934,10 @@ class MainWindow(QMainWindow):
     def on_thread_finished(self):
         ended(self._thread)
         self._thread = self._worker = None
+        if self._scan_cancelled:
+            self._scan_cancelled = False
+            self.close_shoot()
+            return
         self.offer_resume()
         self.run_post_queue()
 
@@ -3918,12 +3983,12 @@ class MainWindow(QMainWindow):
         if cancelled:
             text, kind = f"Cancelled · {fused} {plural} finished{took}. You can resume later.", "warning"
         elif not fused or reason:
-            text = (f"Stopped: {reason} {run_summary(fused - problems, problems, failed)}"
+            text = (f"Stopped: {reason} {run_summary(fused, self.look_count(), failed)}"
                     + (f", {left} not processed" if left else "") if fused else f"Nothing was processed: {reason}")
             self.toast.show_message(text, "danger", hold_ms=9000)
             return
         elif failed or problems:
-            text, kind = run_summary(fused - problems, problems, failed) + took, "warning"
+            text, kind = f"{run_summary(fused, self.look_count(), failed)}{took and ',' + took}", "warning"
         else:
             text, kind = f"{fused} {plural} processed{took}", "success"
         if skipped:
