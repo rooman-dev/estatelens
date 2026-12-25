@@ -67,6 +67,7 @@ class Photo:
     warnings: list = field(default_factory=list)    # what the merge warned about
     sliders: object = None                          # (contrast, colour) its file was made with
     adjusted: list = field(default_factory=list)    # [(name, value)]: brightness, warmth, shadows, if not 0
+    angle: float = 0.0                              # how far Straighten turned it, with its direction
     scene: str = ""                                 # "Kitchen 97%"
     outdoors: object = None                         # the answer the sky step used: True, False, None
     sizes: tuple = ()                               # real sizes of the first and the finished photo: "2268 × 4032"
@@ -128,7 +129,7 @@ def _words(step_id, note, photo):
     """A finished step's report in a few words."""
     if step_id == "straighten":
         if note.startswith("straightened"):
-            return f"Turned {note.split()[1]}" + (" by hand" if note.endswith("by hand") else "")
+            return f"Turned {'-' if photo.angle < 0 else ''}{note.split()[1].lstrip('-')}" + (" by hand" if note.endswith("by hand") else "")
         if note == "already straight":
             return "Already straight"
         return first_upper(note.replace("not straightened: ", "Left alone, ").replace("not straightened", "Left alone"))

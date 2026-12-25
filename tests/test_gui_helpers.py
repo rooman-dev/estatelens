@@ -24,6 +24,11 @@ class StraightenNoteTests(unittest.TestCase):
             with self.subTest(note=note):
                 self.assertEqual(straighten_note(note), text)
 
+    def test_the_direction_is_the_one_the_slider_shows(self):
+        self.assertEqual(straighten_note("perspective 6.6 deg", -6.6), "straightened -6.6°")
+        self.assertEqual(straighten_note("perspective -3.0 deg by hand", -3.0), "straightened -3.0° by hand")
+        self.assertEqual(straighten_note("perspective 6.6 deg", 6.6), "straightened 6.6°")
+
 
 if __name__ == "__main__":
     unittest.main()

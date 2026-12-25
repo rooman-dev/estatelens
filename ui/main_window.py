@@ -230,7 +230,7 @@ def load_thumbnail(path, long_edge=THUMB_LONG_EDGE):
 
 
 class PreviewSignals(QObject):
-    frames = Signal(int, int, object)
+    frames = Signal(int, int, object, object)
     full = Signal(object, object, str)
 
 
@@ -242,6 +242,18 @@ def load_frames(bracket):
         except Exception:
             images.append(None)
     return images
+
+
+def raw_size(path):
+    """(width, height) of a camera file as it is seen, without decoding it. None if it can't be read."""
+    try:
+        if path.suffix.lower() in JPEG_EXTS | TIFF_EXTS:
+            size = QImageReader(str(path)).size()
+            return (size.width(), size.height()) if size.isValid() else None
+        with rawpy.imread(str(path)) as raw:
+            return upright_size(raw.sizes)
+    except Exception:
+        return None
 
 
 def frame_labels(bracket, images, result):
@@ -977,7 +989,7 @@ class FuseWorker(QObject):
                     self.report(i, "tone", "waiting", "runs after the whole shoot")
                 else:
                     self.report(i, "tone", "skipped", "off")
-                note = f" · {straighten_note(perspective_note)}" + note if perspective_note else note
+                note = f" · {straighten_note(perspective_note, turn.angle if angle is None else angle)}" + note if perspective_note else note
                 if memory_note:
                     warnings.insert(0, memory_note)
                 prefix = "".join(f"⚠ {plain_warning(w).lstrip('⚠ ')} · " for w in warnings)
@@ -1122,7 +1134,7 @@ class PostWorker(QObject):
         self.report("straighten", "done", note)
         if note.startswith("perspective"):
             self.keep("straighten", image)
-        return brighten_if_dark_room(image), straighten_note(note)
+        return brighten_if_dark_room(image), straighten_note(note, turn.angle if angle is None else angle)
 
     def export(self, stage):
         """Only the web copy, from the finished photo as it is on disk."""
@@ -1199,12 +1211,13 @@ def signed(value):
     return f"{value:+d}" if value else "0"
 
 
-def straighten_note(note):
-    """'perspective 6.7 deg' / 'no perspective (reason)' from fuse_to_image -> short row text."""
+def straighten_note(note, angle=0.0):
+    """'perspective 6.7 deg' / 'no perspective (reason)' from fuse_to_image -> short row text.
+    The note has no direction; `angle` gives it the sign the Wall tilt slider shows."""
     if not note:
         return "not straightened"
     if note.startswith("perspective"):
-        return f"straightened {note.split()[1]}°" + (" by hand" if note.endswith("by hand") else "")
+        return f"straightened {'-' if angle < 0 else ''}{note.split()[1].lstrip('-')}°" + (" by hand" if note.endswith("by hand") else "")
     for key, text in STRAIGHTEN_REASONS:
         if key in note:
             return text
@@ -1367,6 +1380,7 @@ class MainWindow(QMainWindow):
         self._thumb_pool = QThreadPool(self)
         self._thumb_pool.setMaxThreadCount(1)
         self._frame_cache = OrderedDict()
+        self._raw_sizes = {}         # photo index -> (width, height) of its camera files
         self._frames_loading = set()
         self._frame_pool = QThreadPool(self)
         self._frame_pool.setMaxThreadCount(1)
@@ -1949,7 +1963,10 @@ class MainWindow(QMainWindow):
             button.setEnabled(zoomed)
         self.zoom_in_button.setEnabled(bool(self.zoom.sizes) and self.zoom.factor < self.zoom.max_factor() - 1e-6)
         found = self._preview_cache.get(self._preview_wanted)
-        self.size_label.setText("{} × {}".format(*found[2][1]) if found else "")
+        size = found[2][1] if found else None
+        if self._step in ("exposures", "check") and not whole:      # the camera files are on screen
+            size = found[2][0] if found else self._raw_sizes.get(self._preview_wanted)
+        self.size_label.setText("{} × {}".format(*size) if size else "")
 
     def photo_menu(self, pos):
         """Right click on a photo."""
@@ -3307,11 +3324,12 @@ class MainWindow(QMainWindow):
             view.update()
 
     @Slot(int, int, object)
-    def on_frames_ready(self, generation, index, images):
+    def on_frames_ready(self, generation, index, images, size=None):
         if generation != self._thumb_generation:
             return
         self._frames_loading.discard(index)
         self._frame_cache[index] = images
+        self._raw_sizes[index] = size
         while len(self._frame_cache) > 20:
             self._frame_cache.popitem(last=False)
         if index == self._preview_wanted:
@@ -3339,7 +3357,8 @@ class MainWindow(QMainWindow):
             return
         self._frames_loading.add(index)
         generation, bracket, signals = self._thumb_generation, self.brackets[index], self._signals
-        self._frame_pool.start(lambda: signals.frames.emit(generation, index, load_frames(bracket)))
+        middle = self.middle_frame(index)
+        self._frame_pool.start(lambda: signals.frames.emit(generation, index, load_frames(bracket), raw_size(middle)))
 
     # --- one step of one photo ------------------------------------------------------
 
@@ -3388,6 +3407,8 @@ class MainWindow(QMainWindow):
         if index < len(self.bracket_items):
             photo.scene = self.bracket_items[index].data(SCENE_ROLE) or ""
         photo.outdoors = self._verdicts.get(index)
+        angle = self.values(index)["straighten"]["angle"]
+        photo.angle = self._turn.get(index, 0.0) if angle is None else angle
         if index in self.results:
             output = Path(self.results[index][1])
             web = datashield.web_path(output)
@@ -3689,8 +3710,7 @@ class MainWindow(QMainWindow):
         self._pipeline[index] = new_pipeline_record(time.perf_counter())
         self._live_index = index
         if self._follow_live and not self._refusing_one:
-            self._pipeline_focus = index
-            self.show_preview(index)
+            self.follow_photo(index)
         self.set_pipeline_row(index)
         self.refresh_pipeline_view()
 
@@ -3763,6 +3783,7 @@ class MainWindow(QMainWindow):
         self._pipeline_focus = self._live_index = None
         self._thumbs, self._thumb_failed, self._thumb_loading = {}, set(), set()
         self._frame_cache.clear()
+        self._raw_sizes = {}
         self._frames_loading.clear()
         self._run_warnings, self._saved_rows = {}, {}
         self._thumb_generation += 1
@@ -3777,10 +3798,17 @@ class MainWindow(QMainWindow):
         self.refresh_pipeline_view()
         self.update_sky_buttons()
 
+    def follow_photo(self, index):
+        """Show the photo being processed, and mark it in the list."""
+        if index != self.selected_index() and index < len(self.bracket_items):
+            self.list.setCurrentItem(self.bracket_items[index])     # its slots show the photo
+        else:
+            self._pipeline_focus = index
+            self.show_preview(index)
+
     def follow_live(self):
         self._follow_live = True
-        self._pipeline_focus = self._live_index
-        self.show_preview(self._live_index)
+        self.follow_photo(self._live_index)
         self.refresh_pipeline_view()
 
     def stop_following(self):

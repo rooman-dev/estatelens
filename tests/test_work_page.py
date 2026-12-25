@@ -270,6 +270,39 @@ class WorkPageTests(unittest.TestCase):
             self.assertEqual(w.list.itemDelegate().wants_a_look(index), look, text)
         self.assertEqual(w.look_count(), 2)
 
+    def test_the_list_marks_the_photo_that_is_followed(self):
+        w = self.w
+        w.brackets = [[{"path": Path(f"{i}.jpg"), "exposure": 1, "f_number": 4, "iso": 100}] for i in range(3)]
+        w.bracket_items = [w.add_item(f"Photo {i + 1}  (1/50)", index=i) for i in range(3)]
+        w.list.setCurrentItem(w.bracket_items[0])
+        w._run_indices = [0, 1, 2]
+        w.on_pipeline_run_queued([0, 1, 2])
+        w.on_pipeline_started(1)
+        self.assertEqual((w.selected_index(), w._preview_wanted, w._pipeline_focus, w._follow_live), (1, 1, 1, True))
+        w.list.setCurrentItem(w.bracket_items[0])               # the user looks at another photo
+        self.assertFalse(w._follow_live)
+        w.on_pipeline_started(2)
+        self.assertEqual((w.selected_index(), w._preview_wanted), (0, 0))
+        w.follow_button.click()
+        self.assertEqual((w.selected_index(), w._preview_wanted, w._follow_live), (2, 2, True))
+        w.on_pipeline_run_finished()
+
+    def test_exposures_and_check_show_the_size_of_the_camera_files(self):
+        w = self.w
+        w.brackets = [[{"path": Path("a.jpg")}]]
+        w._preview_wanted = 0
+        w._raw_sizes = {0: (4032, 2268)}
+        for step in ("exposures", "check"):
+            w._step = step
+            w.refresh_readouts()
+            self.assertEqual(w.size_label.text(), "4032 × 2268")
+        w._preview_cache[0] = (None, None, ((4032, 2268), (3900, 2100)))
+        for step, size in (("exposures", "4032 × 2268"), ("check", "4032 × 2268"), ("colour", "3900 × 2100")):
+            w._step = step
+            w.refresh_readouts()
+            self.assertEqual(w.size_label.text(), size)
+        w._preview_cache.clear()
+
     def test_colour_fits_without_scrolling_at_1440x900(self):
         w = self.w
         w._suggestion = (160, 110)
