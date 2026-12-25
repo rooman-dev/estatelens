@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import cv2
 import numpy as np
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from core import scheduler
 from core.image_io import existing_extra, imwrite_any
@@ -28,6 +28,23 @@ def mask():
     alpha = np.zeros((200, 300), np.float32)
     alpha[:80] = 1
     return alpha
+
+
+class LibraryTests(unittest.TestCase):
+    def test_eight_skies_keep_their_names_types_and_default(self):
+        self.assertEqual([(p.name, presets.type_of(p)) for p in presets.PRESETS],
+                         [("01-Clear-Midday.png", "day"), ("02-Scattered-Cumulus.png", "day"),
+                          ("03-Golden-Hour.png", "golden"), ("04-Dramatic-Sunset.png", "sunset"),
+                          ("05-Blue-Hour.png", "blue-hour"), ("06-Overcast.png", "overcast"),
+                          ("07-Morning-Cirrus.png", "day"), ("08-Pastel-Dawn.png", "golden")])
+        self.assertEqual(presets.DEFAULT.name, "07-Morning-Cirrus.png")
+
+    def test_the_sky_page_says_the_skies_are_ai_made(self):
+        _app = QApplication.instance() or QApplication([])
+        window = MainWindow()
+        self.addCleanup(window.close)
+        said = [label.text() for label in window.findChildren(QLabel)]
+        self.assertIn("The eight library skies are AI-made.", said)
 
 
 class LightingTests(unittest.TestCase):

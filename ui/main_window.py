@@ -1823,6 +1823,10 @@ class MainWindow(QMainWindow):
         sky = page["sky"]
         sky.setSpacing(8)
         sky.addWidget(self.sky_gallery)
+        made = QLabel("The eight library skies are AI-made.")
+        made.setObjectName("FactName")
+        made.setWordWrap(True)
+        sky.addWidget(made)
         chosen = QHBoxLayout()
         label = QLabel("Chosen sky")
         label.setObjectName("FactName")
