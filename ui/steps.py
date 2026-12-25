@@ -67,6 +67,7 @@ class Photo:
     earlier: bool = False                           # finished in an earlier session
     warnings: list = field(default_factory=list)    # what the merge warned about
     sliders: object = None                          # (contrast, colour) its file was made with
+    adjusted: list = field(default_factory=list)    # [(name, value)]: brightness, warmth, shadows, if not 0
     scene: str = ""                                 # "Kitchen 97%"
     outdoors: object = None                         # the answer the sky step used: True, False, None
     sizes: str = ""                                 # real pixel sizes of the first and the finished photo
@@ -113,7 +114,7 @@ def _words(step_id, note, photo):
     """A finished step's report in a few words."""
     if step_id == "straighten":
         if note.startswith("straightened"):
-            return f"Turned {note.split()[1]}"
+            return f"Turned {note.split()[1]}" + (" by hand" if note.endswith("by hand") else "")
         if note == "already straight":
             return "Already straight"
         return first_upper(note.replace("not straightened: ", "Left alone, ").replace("not straightened", "Left alone"))
@@ -171,7 +172,7 @@ def tell(step_id, photo):
             return Told("earlier", photo.scene, [("Scene", photo.scene)])
         if step_id == "colour" and photo.sliders:
             return Told("earlier", _words("colour", "", photo), [("Contrast", f"{photo.sliders[0]:.1f}"),
-                                                                 ("Colour", f"{photo.sliders[1]:.2f}")])
+                                                                 ("Colour", f"{photo.sliders[1]:.2f}"), *photo.adjusted])
         facts = [("Saved result", photo.row)] if photo.row and step_id == "merge" else []
         if step_id == "export":
             facts = [("Photo", photo.output)] + ([("Web copy", photo.web)] if photo.web else [])
@@ -196,7 +197,8 @@ def tell(step_id, photo):
         facts = [("Merged", first_upper(note)), ("Lined up", first_upper(align["note"]) or align["status"])]
         facts += [("Warning", first_upper(w)) for w in photo.warnings]
     elif step_id == "colour" and photo.sliders:
-        facts = [("Contrast", f"{photo.sliders[0]:.1f}"), ("Colour", f"{photo.sliders[1]:.2f}"), ("Saved as", note)]
+        facts = [("Contrast", f"{photo.sliders[0]:.1f}"), ("Colour", f"{photo.sliders[1]:.2f}"),
+                 *photo.adjusted, ("Saved as", note)]
     elif step_id == "scene":
         facts = [("Scene", photo.scene or words),
                  ("For the sky", {True: "Outdoors", False: "Indoors", None: "Unsure, so left alone"}[photo.outdoors])]

@@ -16,6 +16,7 @@ import numpy as np
 from core import manual, truevertical
 from core.image_io import WriteError
 from core.staged import StagedOutput
+from processing.adjust import adjust
 from tests.test_honest_failures import FULL, RunTests as _RunTests
 from ui.main_window import MainWindow
 
@@ -75,6 +76,35 @@ class TurnTests(unittest.TestCase):
         self.assertLess(out.shape[1], 400)
         self.assertEqual(note, "perspective -10.0 deg by hand")
         self.assertEqual(info["turn"].angle, 0)
+
+
+class AdjustTests(unittest.TestCase):
+    ramp = np.repeat(np.arange(256, dtype=np.uint8)[None, :, None], 3, axis=2)
+
+    def test_neutral_is_the_same_photo(self):
+        self.assertIs(adjust(self.ramp), self.ramp)
+
+    def test_each_slider_moves_what_its_name_says(self):
+        grey = self.ramp[0, :, 0].astype(int)
+        for value in (-50, 50):
+            sign = np.sign(value)
+            with self.subTest(value=value):
+                out = adjust(self.ramp, brightness=value)[0].astype(int)
+                self.assertTrue(((out[60:200, 0] - grey[60:200]) * sign > 20).all())
+                self.assertEqual((out[0, 0], out[255, 0]), (0, 255))
+                warm = adjust(self.ramp, warmth=value)[0].astype(int)
+                self.assertGreater((warm[128, 0] - warm[128, 2]) * sign, 20)
+                dark = adjust(self.ramp, shadows=value)[0].astype(int)
+                self.assertGreater((dark[40, 0] - 40) * sign, 8)
+                self.assertLess(abs(dark[200] - 200).max(), 2)
+                for picture in (out, warm, dark):       # never a darker result for a lighter tone
+                    self.assertTrue((np.diff(picture, axis=0) >= 0).all())
+
+    def test_shadows_keep_the_colour(self):
+        colour = np.full((4, 4, 3), (60, 30, 20), np.uint8)
+        red, green, blue = adjust(colour, shadows=50)[0, 0].astype(float)
+        self.assertAlmostEqual(red / green, 2, delta=0.1)
+        self.assertAlmostEqual(green / blue, 1.5, delta=0.1)
 
 
 class StagedOutputTests(unittest.TestCase):
@@ -239,6 +269,28 @@ class ManualRunTests(_RunTests):
         self.assertIn("set to 0 by hand", w.bracket_items[0].text())
         w = self.reopen_same()
         self.assertEqual(w.values(0)["straighten"]["angle"], 0)
+
+    def test_new_colour_sliders_change_the_file_and_do_not_teach_echolearn(self):
+        self.scan(1)
+        self.process()
+        w, out = self.window, self.window.results[0][1]
+        with mock.patch("ui.main_window.echolearn.log_adjustment") as learned:
+            for slider in (w.brightness, w.warmth, w.shadows, w.angle):
+                before = out.read_bytes()
+                w.list.setCurrentItem(w.bracket_items[0])
+                slider.setSliderDown(True)
+                slider.setValue(30)
+                slider.setSliderDown(False)
+                w._post_timer.stop()
+                w.reprocess_selected()
+                self.settle()
+                self.assertNotEqual(out.read_bytes(), before)
+            learned.assert_not_called()
+            w.contrast.setSliderDown(True)
+            w.contrast.setValue(200)
+            w.contrast.setSliderDown(False)
+            learned.assert_called_once()
+            self.assertEqual(learned.call_args.args[1:], ("clahe_clip", 1.5, 2.0))
 
     def test_dragging_shows_a_quick_preview_and_writes_nothing(self):
         self.scan(1)

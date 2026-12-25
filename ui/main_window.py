@@ -67,10 +67,11 @@ from core.preflight import bracket_bytes, check_output
 from core.truevertical import Turn, hand_note
 from core.prototype import (
     BRACKET_SIZE, CLAHE_CLIP, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
-    bracket_warnings, brighten_if_dark_room, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
+    bracket_warnings, brighten_if_dark_room, enhance, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
     is_own_output, pair_stem, unsupported_warning,
 )
 from processing import aeroswap, datashield, tonesync, scenesense, sky_presets
+from processing.adjust import LIMIT, adjust
 from processing.single_image import prepare_single
 from processing.quality_gate import check_bracket, flag_missing_exposure, plain_reasons
 from processing.scenesense import classify_scene, is_exterior
@@ -763,6 +764,12 @@ class Kept:
     turn: object = None     # truevertical.Turn
 
 
+def colour_and_save(image, path, colour):
+    """The Colour step with one photo's values. Writes the photo and returns it."""
+    image = adjust(image, colour["brightness"], colour["warmth"], colour["shadows"])
+    return enhance_and_save(image, path, colour["clahe_clip"], colour["saturation"])
+
+
 def recognise(image, out_path):
     """SceneSense's answers for the straightened photo, or None for a photo it can't classify.
 
@@ -1013,8 +1020,7 @@ class FuseWorker(QObject):
                 self.report(i, "enhance", "running", "contrast, colour, writing the JPEG")
                 if stage:
                     stage.__enter__()
-                enhanced = enhance_and_save(image, write_path, values["colour"]["clahe_clip"],
-                                            values["colour"]["saturation"])
+                enhanced = colour_and_save(image, write_path, values["colour"])
                 self.report(i, "enhance", "done", out_path.name)
                 self.keep(i, "base", image)
                 self.keep(i, "enhance", enhanced)
@@ -1227,9 +1233,8 @@ class PostWorker(QObject):
         else:
             image = self.kept.fused.read()
         toned = existing_extra(tonesync.untoned_path(self.out_path)).is_file()
-        colour = self.values["colour"]
         self.report("enhance", "running", "contrast, colour, writing the JPEG")
-        out = enhance_and_save(image, stage.path, colour["clahe_clip"], colour["saturation"])
+        out = colour_and_save(image, stage.path, self.values["colour"])
         self.report("enhance", "done", self.out_path.name)
         self.keep("enhance", out)
         note, final = self.finish(out, stage)
@@ -1554,10 +1559,15 @@ class MainWindow(QMainWindow):
                     "Local contrast."),
             Control("colour", "saturation", "Colour strength", *SATURATION_RANGE, lambda v: f"{v:.2f}", SLIDER_SCALE,
                     "How strong the colours are."),
+            *(Control("colour", name, title, -LIMIT, LIMIT, 1, lambda v: f"{v:+d}" if v else "0", tip=tip)
+              for name, title, tip in (
+                  ("brightness", "Brightness", "Lighter or darker middle tones. White and black stay as they are."),
+                  ("warmth", "Warmth", "Right for warmer light, left for cooler."),
+                  ("shadows", "Shadows", "Opens up or deepens only the dark parts."))),
         ]
         by_name = {control.name: control for control in self.controls}
-        self.angle, self.contrast, self.saturation = (
-            by_name[name].slider for name in ("angle", "clahe_clip", "saturation"))
+        self.angle, self.contrast, self.saturation, self.brightness, self.warmth, self.shadows = (
+            by_name[name].slider for name in ("angle", "clahe_clip", "saturation", "brightness", "warmth", "shadows"))
         # Which photos the sliders change, and the way back to the batch values.
         self.slider_scope = help_text("")
         self.edit_all_button = AnimatedButton("Edit all", variant="ghost")
@@ -1676,6 +1686,7 @@ class MainWindow(QMainWindow):
         self.shoot_label.setObjectName("ShootLabel")
         self.count_label = QLabel()
         self.count_label.setObjectName("CountLabel")
+        self.count_label.setContentsMargins(1, 0, 0, 0)     # under the first letter of the shoot name
         self.count_label.setVisible(False)          # until a folder is open
         names = QGridLayout()                       # both names share a row, so they line up
         names.setHorizontalSpacing(24)
@@ -2477,9 +2488,15 @@ class MainWindow(QMainWindow):
         self.preview_status.setText(f"{BY_ID[step].name}: quick preview")
 
     def quick_source(self, index, step):
+        if step == "colour":
+            return self.step_previews.get(index, "base")
         return self.step_previews.get(index, "merge") or self.step_previews.get(index, "read")
 
     def quick_result(self, index, step, image):
+        if step == "colour":
+            colour = self.values(index)["colour"]
+            return enhance(adjust(image, colour["brightness"], colour["warmth"], colour["shadows"]),
+                           colour["clahe_clip"], colour["saturation"])
         cached = self._fused_cache.get(index)
         turn = cached[1].turn if cached else Turn()
         return turn.by_hand(image, self.values(index)["straighten"]["angle"])
@@ -3082,6 +3099,8 @@ class MainWindow(QMainWindow):
         if index in self._applied:
             colour = self._applied[index][0]["colour"]
             photo.sliders = colour["clahe_clip"], colour["saturation"]
+            photo.adjusted = [(name.title(), f"{colour[name]:+d}") for name in ("brightness", "warmth", "shadows")
+                              if colour[name]]
         if index < len(self.bracket_items):
             photo.scene = self.bracket_items[index].data(SCENE_ROLE) or ""
         photo.outdoors = self._verdicts.get(index)

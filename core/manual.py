@@ -9,7 +9,7 @@ import json
 
 from core.prototype import CLAHE_CLIP, SATURATION
 
-COLOUR = {"clahe_clip": CLAHE_CLIP, "saturation": SATURATION}
+COLOUR = {"clahe_clip": CLAHE_CLIP, "saturation": SATURATION, "brightness": 0, "warmth": 0, "shadows": 0}
 EXPORT = {}
 ORDER = ("straighten", "colour", "export")
 
