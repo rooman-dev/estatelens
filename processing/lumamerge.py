@@ -335,6 +335,40 @@ def middle_exposure(dark, ratio):
     return (255.0 * v).astype(np.float32)
 
 
+# ----------------------------------------------------------- only two exposures left
+
+# With two exposures the merge takes a bright sky from the dark frame and everything else from the bright one, and
+# that pulls the dark parts next to the sky below black (house 1, photo 12: 19% of the photo). Measured on 17 photos.
+UNDERSHOOT = 0.02             # share of the merged photo below black from which it is merged again
+FLOOR = 0.7                   # shadows keep at least this share of the bright frame's light ...
+FLOOR_FULL, FLOOR_NONE = 100.0, 200.0   # ... in full up to this brightness (0-255), fading to nothing at this one
+FLOOR_SOFT = 12.0             # brightness over which the photo passes into the floor, so no edge shows
+
+
+def merge_two(images, ratio, merge):
+    """Merge a dark and a bright exposure (float32 0-255) with `merge`, a function of a list of frames.
+
+    `ratio`: how many times brighter the second one was exposed, or None if that is unknown or they are
+    not developed RAWs (see middle_exposure). A merge without the fault is returned as it is.
+    """
+    merged = merge(images)
+    if float((merged.mean(axis=2) < 0).mean()) <= UNDERSHOOT:
+        return merged
+    dark, bright = sorted(images, key=np.mean)
+    if ratio:
+        merged = merge([dark, middle_exposure(dark, max(ratio, 1 / ratio)), bright])
+    return shadow_floor(merged, bright)
+
+
+def shadow_floor(merged, bright):
+    """`merged` (float32, 0-1), with shadows no darker than the bright frame (0-255) shows them."""
+    light = cv2.GaussianBlur(bright.mean(axis=2), (0, 0), max(bright.shape[:2]) / 1000)
+    share = FLOOR * np.clip((FLOOR_NONE - light) / (FLOOR_NONE - FLOOR_FULL), 0, 1)
+    floor = bright * share[:, :, None]
+    weight = np.clip((floor.mean(axis=2) - 255 * merged.mean(axis=2)) / FLOOR_SOFT + 0.5, 0, 1)[:, :, None]
+    return (np.maximum(merged, 0) * (1 - weight) + floor / 255 * weight).astype(np.float32)
+
+
 # ----------------------------------------------------------- de-ghosting
 
 DEGHOST = True

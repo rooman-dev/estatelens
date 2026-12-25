@@ -449,7 +449,8 @@ def prepare_frames(bracket, half_size, do_align, warnings=None, progress=None, i
     Frames shot with another lens are left out. `warnings`, a list, receives text for the user.
     `progress`, if given, is called as progress(step, status, note) as each step starts and
     ends; it only reports, and the result is the same with or without it. `info`, a dict,
-    receives "focal_px": the lens's focal length in pixels from EXIF, or None if unknown.
+    receives "focal_px": the lens's focal length in pixels from EXIF, or None if unknown, and with exactly
+    two exposures "pair": how many times brighter the second is, or None if unknown or not RAW.
     """
     warnings = [] if warnings is None else warnings
     warnings += bracket_warnings(bracket)
@@ -466,6 +467,9 @@ def prepare_frames(bracket, half_size, do_align, warnings=None, progress=None, i
     height, width = images[0].shape[:2]
     if info is not None:
         info["focal_px"] = focal_px(read_focal_35mm(kept[0]["path"]), width, height)
+        if len(kept) == 2 and not gap:
+            raw = all(f["path"].suffix.lower() in RAW_EXTS and brightness(f) for f in kept)
+            info["pair"] = brightness(kept[1]) / brightness(kept[0]) if raw else None
     _report(progress, "read", "done", f"{len(images)} frames, {width}×{height}")
     if do_align:
         _report(progress, "align", "running")
@@ -511,6 +515,13 @@ def enhance(img, clahe_clip=CLAHE_CLIP, saturation=SATURATION):
     return img
 
 
+def merge_exposures(images, info, merge):
+    """`merge(images)`, except for the exactly two exposures `info` (from prepare_frames) says are left."""
+    if len(images) == 2 and "pair" in info:
+        return lumamerge.merge_two(images, info["pair"], merge)
+    return merge(images)
+
+
 def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=None, progress=None, preview=None,
                   *, angle=None, info=None):
     """Decode, align, fuse and straighten one bracket, before any post-processing.
@@ -526,7 +537,7 @@ def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=No
     images = prepare_frames(bracket, half_size, do_align, warnings, progress, info)
     _report(progress, "merge", "running", f"{len(images)} exposures")
     lines_from = line_picture(images) if do_perspective else None
-    fused = cv2.createMergeMertens().process(images)
+    fused = merge_exposures(images, info, cv2.createMergeMertens().process)
     out = np.clip(fused * 255, 0, 255).astype(np.uint8)
     _report(progress, "merge", "done", f"{len(images)} exposures merged")
     if preview:

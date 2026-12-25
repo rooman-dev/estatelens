@@ -47,7 +47,7 @@ import numpy as np
 import psutil
 
 from core.prototype import (CLAHE_CLIP, JPEG_ONLY_WARNING, JPEG_QUALITY, SATURATION, brightness,
-                            enhance, find_frames, group_brackets, is_jpeg_only, prepare_frames,
+                            enhance, find_frames, group_brackets, is_jpeg_only, merge_exposures, prepare_frames,
                             read_bias, read_exif, read_shot)
 from core.image_io import existing_extra
 from core.memory_guard import GUIDE_FACTOR, OVERLAP, TILED_NOTE, choose_tile_size
@@ -336,7 +336,14 @@ def fuse_tiled_to_image(bracket, half_size, do_align, tile_size, overlap=OVERLAP
     if progress:
         progress("merge", "running", f"fusing in {tile_size} px tiles")
     lines_from = line_picture(images) if do_perspective else None
-    fused, tiles = mertens(images, tile_size, overlap)
+    tiles = 0
+
+    def merge(frames):
+        nonlocal tiles
+        fused, tiles = mertens(frames, tile_size, overlap)
+        return fused
+
+    fused = merge_exposures(images, info, merge)
     del images
     out = np.clip(fused * 255, 0, 255).astype(np.uint8)
     del fused

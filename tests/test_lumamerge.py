@@ -105,6 +105,50 @@ class AlignTests(unittest.TestCase):
             self.assertFalse(L.plausible(bad, W, H))
 
 
+class TwoExposureTests(unittest.TestCase):
+    """A bright sky above a dark gate, shot 3.6 stops apart, as in house 1 photo 12."""
+    RATIO = 12.5
+
+    def _frames(self, sky=0.12, gate=0.002):
+        light = np.full((960, 640), sky, np.float32)
+        light[500:] = gate * (1 + 0.5 * np.sin(np.arange(640) / 6))      # planks
+        light += np.random.default_rng(0).normal(0, 0.0002, light.shape)
+        def developed(x):
+            x = np.clip(x, 0, 1)
+            return np.dstack([255 * np.where(x < 0.018, 4.5 * x, 1.099 * np.maximum(x, 1e-6) ** 0.45 - 0.099)] * 3
+                             ).astype(np.float32)
+        return [developed(light), developed(light * self.RATIO)]
+
+    @staticmethod
+    def _merge(images):
+        return cv2.createMergeMertens().process(images)
+
+    def test_dark_parts_beside_a_bright_sky_are_not_black(self):
+        dark, bright = frames = self._frames()
+        plain = self._merge(frames)
+        self.assertGreater((plain.mean(axis=2) < 0).mean(), 0.05)           # the fault is there
+        out = L.merge_two(frames, self.RATIO, self._merge)
+        self.assertGreaterEqual(out.min(), 0)
+        gate, shown = 255 * out[600:].mean(), bright[600:].mean()
+        self.assertGreater(gate, 0.6 * shown)
+        self.assertLess(gate, 1.4 * shown)
+        self.assertLess(out[:300].mean(), 0.98)                             # the sky does not blow out
+        self.assertGreater(255 * L.merge_two(frames, None, self._merge)[600:].mean(), 0.6 * shown)     # not RAW
+
+    def test_a_merge_without_the_fault_stays_as_it_is(self):
+        frames = self._frames(sky=0.05, gate=0.03)
+        self.assertTrue(np.array_equal(L.merge_two(frames, self.RATIO, self._merge), self._merge(frames)))
+
+    def test_only_exactly_two_exposures_are_merged_that_way(self):
+        from unittest.mock import patch
+        from core.prototype import merge_exposures
+        with patch("processing.lumamerge.merge_two", return_value="two") as two:
+            self.assertEqual(merge_exposures([1, 2], {"pair": 12.5}, len), "two")
+            self.assertEqual(merge_exposures([1, 2, 3], {}, len), 3)
+            self.assertEqual(merge_exposures([1, 2, 3], {"pair": 12.5}, len), 3)
+        two.assert_called_once()
+
+
 class DarkRoomTests(unittest.TestCase):
     def _photo(self, level):
         ramp = np.tile(np.linspace(0, 2 * level, 400), (300, 1))
