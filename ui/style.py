@@ -81,6 +81,7 @@ _QSS = f"""
 QMainWindow, QWidget {{
     background-color: {T.PANEL};
     color: {T.TEXT};
+    font-family: {", ".join(f'"{name}"' for name in T.FONT_FAMILIES)};   /* lists and menus have their own font on Windows */
     font-size: {T.FONT_PX}px;
 }}
 
@@ -96,7 +97,8 @@ QToolTip {{
 #AppHeader, #StepStrip {{ border-bottom: 1px solid {T.BORDER}; }}
 #AppHeader QLabel {{ background: transparent; }}
 #AppTitleLabel, #ShootLabel, #StepTitle {{ font-size: 16px; font-weight: 600; }}
-#ShootLabel {{ font-size: 14px; }}
+#StartTitle {{ font-size: 22px; font-weight: 600; }}
+#StartLine {{ color: {T.TEXT_2}; font-size: 13px; }}
 #CountLabel {{ color: {T.TEXT_2}; font-size: 12px; }}
 #StepTitle {{ font-size: 18px; }}
 #AiLabel {{ color: {T.AI}; font-size: 14px; font-weight: 600; }}

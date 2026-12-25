@@ -173,7 +173,7 @@ def divider():
 
 class ProgressBar(QProgressBar):
     """QProgressBar that announces range and value changes, so a label beside it can show
-    "2 / 5 brackets" while the bar itself stays a thin line. Behaves exactly like QProgressBar."""
+    "2 / 5 photos" while the bar itself stays a thin line. Behaves exactly like QProgressBar."""
 
     changed = Signal()
 
@@ -565,13 +565,13 @@ class BracketList(QListWidget):
         title.setWeight(QFont.DemiBold)
         p.setFont(title)
         p.setPen(QColor(T.TEXT))
-        p.drawText(QRectF(16, cy + 28, area.width() - 32, 20), Qt.AlignHCenter, "No brackets yet")
+        p.drawText(QRectF(16, cy + 28, area.width() - 32, 20), Qt.AlignHCenter, "No photos to show")
         body = QFont(self.font())
         body.setPixelSize(12)
         p.setFont(body)
         p.setPen(QColor(T.TEXT_3))
         p.drawText(QRectF(24, cy + 52, area.width() - 48, 60), Qt.AlignHCenter | Qt.TextWordWrap,
-                   "Choose a folder of RAW, TIFF or JPEG exposure brackets to get started.")
+                   "Choose a folder of RAW, TIFF or JPEG photos.")
 
 
 UPDATING = "Updating…"                          # row note while a slider change is applied

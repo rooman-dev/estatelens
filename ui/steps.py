@@ -23,24 +23,31 @@ class Step:
     name: str
     module: str
     sentence: str
+    intro: str                  # what it does, before a folder is open
     reports: tuple = ()         # the pipeline steps (see widgets.PIPELINE_STEPS) this one stands for
     ai: bool = False
 
 
 STEPS = (
-    Step("exposures", "Exposures", "ChromaRaw", "The photos taken of this view, from dark to bright.", ("read",)),
+    Step("exposures", "Exposures", "ChromaRaw", "The photos taken of this view, from dark to bright.",
+         "Reads every shot of a photo", ("read",)),
     Step("check", "Check", "Quality gate, IronCore",
-         "Looks for blurred, too dark, too bright or missing shots before any work starts.", ("memory",)),
+         "Looks for blurred, too dark, too bright or missing shots before any work starts.",
+         "Finds blurred or missing shots", ("memory",)),
     Step("merge", "Merge", "LumaMerge", "Lines up the exposures and merges them, so windows and dark corners both show.",
-         ("align", "merge")),
-    Step("straighten", "Straighten", "TrueVertical", "Makes walls and door frames vertical.", ("straighten",)),
+         "Combines dark and bright shots", ("align", "merge")),
+    Step("straighten", "Straighten", "TrueVertical", "Makes walls and door frames vertical.",
+         "Makes walls upright", ("straighten",)),
     Step("colour", "Colour", "Enhance, EchoLearn", "Adds local contrast and colour, then saves the full-size photo.",
-         ("enhance",)),
+         "Adds contrast and colour", ("enhance",)),
     Step("scene", "Scene", "SceneSense", "Recognises the room or the outside, so only outdoor skies are touched.",
-         ("scene",), ai=True),
-    Step("sky", "Sky", "AeroSwap", "Replaces a real, visible sky and leaves every other photo alone.", ("sky",), ai=True),
-    Step("match", "Match", "ToneSync", "Evens out brightness and colour across the shoot.", ("tone",)),
-    Step("export", "Export", "DataShield", "Saves a web copy without the GPS location.", ("web",)),
+         "Tells rooms from outdoors", ("scene",), ai=True),
+    Step("sky", "Sky", "AeroSwap", "Replaces a real, visible sky and leaves every other photo alone.",
+         "Replaces dull skies", ("sky",), ai=True),
+    Step("match", "Match", "ToneSync", "Evens out brightness and colour across the shoot.",
+         "Evens out the whole shoot", ("tone",)),
+    Step("export", "Export", "DataShield", "Saves a web copy without the GPS location.",
+         "Saves a copy for the web", ("web",)),
 )
 BY_ID = {step.id: step for step in STEPS}
 NOT_RUN = "Not run"
@@ -215,6 +222,7 @@ class StepCell(QAbstractButton):
         super().__init__()
         self.step = step
         self.told = Told("none", NOT_RUN)
+        self.intro = False                        # no folder open: only the name and what it does
         self._image = self._scaled = None
         self._key = None
         self.setCheckable(True)
@@ -228,11 +236,18 @@ class StepCell(QAbstractButton):
     def sizeHint(self):
         return QSize(140, 150)
 
+    def set_intro(self, on):
+        self.intro = on
+        self.setFixedHeight(68 if on else 150)
+        self.setEnabled(not on)                   # nothing to look at yet
+        self.set_step(self._image, self.told)
+
     def set_step(self, image, told):
         self._image, self.told = image, told
         name = f"{self.step.name}{' (AI)' if self.step.ai else ''}"
-        self.setAccessibleName(f"{name}: {told.result}")
-        self.setToolTip(f"{name}: {told.result}")
+        words = self.step.intro if self.intro else told.result
+        self.setAccessibleName(f"{name}: {words}")
+        self.setToolTip(f"{name}: {words}")
         self.update()
 
     def _picture(self, size):
@@ -252,14 +267,17 @@ class StepCell(QAbstractButton):
     def paintEvent(self, _event):
         p = QPainter(self)
         area = QRectF(self.rect())
-        chosen, told = self.isChecked(), self.told
-        if chosen or self.underMouse():
+        chosen, told = self.isChecked() and not self.intro, self.told
+        if chosen or (self.underMouse() and not self.intro):
             p.fillRect(area, QColor(T.ACCENT_SOFT if chosen else "#0E0E0E"))
         if chosen:
             p.fillRect(QRectF(0, 0, area.width(), 2), QColor(T.ACCENT))
         p.setPen(QColor(T.BORDER))
         p.drawLine(area.topRight(), area.bottomRight())
         well = QRectF(8, 10, area.width() - 16, 78)
+        if self.intro:
+            self._draw_words(p, 8, T.TEXT, self.step.intro, T.TEXT_2)
+            return
         if self._image is not None:
             p.setOpacity(0.35 if told.dimmed else 1.0)
             p.drawPixmap(well.topLeft(), self._picture(well.size()))
@@ -269,12 +287,22 @@ class StepCell(QAbstractButton):
         if told.status == "running":
             p.fillRect(QRectF(well.left(), well.bottom() - 3, well.width(), 3), QColor(T.ACCENT))
 
+        self._draw_words(p, 94, T.TEXT_2 if told.dimmed else T.TEXT, told.result,
+                         T.DANGER if told.status == "failed" else
+                         T.WARNING if told.result.startswith("Warning") or "check the light" in told.result else T.TEXT_2)
+        if self.hasFocus():
+            p.setPen(QPen(QColor(T.ACCENT), 1))
+            p.drawRect(area.adjusted(3.5, 4.5, -4.5, -3.5))
+
+    def _draw_words(self, p, top, name_colour, text, colour):
+        """The step's name (with its AI label) and up to two lines under it."""
+        width = self.width() - 16
         name = QFont(self.font())
         name.setPixelSize(13)
         name.setWeight(QFont.DemiBold)
         p.setFont(name)
-        p.setPen(QColor(T.TEXT_2 if told.dimmed else T.TEXT))
-        line = QRectF(8, 94, area.width() - 16, 18)
+        p.setPen(QColor(name_colour))
+        line = QRectF(8, top, width, 18)
         p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter, self.step.name)
         if self.step.ai:
             p.setPen(QColor(T.AI))
@@ -283,13 +311,9 @@ class StepCell(QAbstractButton):
         small = QFont(self.font())
         small.setPixelSize(12)
         p.setFont(small)
-        p.setPen(QColor(T.DANGER if told.status == "failed" else
-                        T.WARNING if told.result.startswith("Warning") or "check the light" in told.result else T.TEXT_2))
-        for n, text in enumerate(two_lines(told.result, QFontMetrics(small), int(area.width() - 16))):
-            p.drawText(QRectF(8, 113 + 15 * n, area.width() - 16, 15), Qt.AlignLeft | Qt.AlignVCenter, text)
-        if self.hasFocus():
-            p.setPen(QPen(QColor(T.ACCENT), 1))
-            p.drawRect(area.adjusted(3.5, 4.5, -4.5, -3.5))
+        p.setPen(QColor(colour))
+        for n, part in enumerate(two_lines(text, QFontMetrics(small), int(width))):
+            p.drawText(QRectF(8, top + 19 + 15 * n, width, 15), Qt.AlignLeft | Qt.AlignVCenter, part)
 
 
 def two_lines(text, metrics, width):
@@ -320,6 +344,12 @@ class StepStrip(QWidget):
             row.addWidget(cell, 1)
             cell.clicked.connect(lambda _on=False, name=step.id: self.picked.emit(name))
         self.select(STEPS[0].id)
+        self.set_intro(True)
+
+    def set_intro(self, on):
+        """Before a folder is open: the nine names and what each does, without pictures or results."""
+        for cell in self.cells.values():
+            cell.set_intro(on)
 
     def select(self, step_id):
         self.cells[step_id].setChecked(True)

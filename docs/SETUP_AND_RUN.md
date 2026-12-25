@@ -38,6 +38,7 @@ photos in the middle, and the **Processing** switches and **Adjustments** slider
    button on each card opens that folder in File Explorer.
    The list shows each bracket with a status tag (Ready, Working, Done, Failed) and any
    warnings. Hover a row to read its full text.
+   Before a folder is open, the window shows one place to drop it and your last three shoots.
 2. The strip across the top shows the nine steps of the selected photo. Click a step to see its
    options, result and details on the right: half size (Exposures), align (Merge), straighten,
    contrast and colour (Colour), replace skies (Sky), match tone (Match), web export (Export).

@@ -94,7 +94,7 @@ def choose_tile_size(bracket, want_half, available_mb=None, *, overlap=OVERLAP):
     if need <= budget:
         return 0
     if want_half:
-        raise NotEnoughMemory(f"Not enough free memory: this bracket needs about {need * SAFETY_FACTOR / 1024:.1f} GB "
+        raise NotEnoughMemory(f"Not enough free memory: this photo needs about {need * SAFETY_FACTOR / 1024:.1f} GB "
                               f"even at half size, and {max(free, 0) / 1024:.1f} GB is free. "
                               "Close other programs and try again.")
     if frames == 1:

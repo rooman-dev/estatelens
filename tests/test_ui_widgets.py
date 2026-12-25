@@ -43,43 +43,43 @@ def parse(text, bracket):
 
 class BracketRowTests(unittest.TestCase):
     def test_header_states(self):
-        ready = parse("Bracket 2  (1/50 ISO97, 1/33 ISO667)", 1)
-        self.assertEqual((ready["kind"], ready["title"], ready["state"]), ("header", "Bracket 2", "ready"))
+        ready = parse("Photo 2  (1/50 ISO97, 1/33 ISO667)", 1)
+        self.assertEqual((ready["kind"], ready["title"], ready["state"]), ("header", "Photo 2", "ready"))
         self.assertEqual(ready["sub"], "(1/50 ISO97, 1/33 ISO667)")
-        self.assertEqual(parse("Bracket 2  (1/50 ISO97)  — working…", 1)["state"], "working")
-        done = parse("Bracket 2  (1/50 ISO97)  — ✓ out_fused.jpg · web ✓", 1)
+        self.assertEqual(parse("Photo 2  (1/50 ISO97)  — working…", 1)["state"], "working")
+        done = parse("Photo 2  (1/50 ISO97)  — ✓ out_fused.jpg · web ✓", 1)
         self.assertEqual((done["state"], done["detail"]), ("done", "out_fused.jpg · web ✓"))
-        failed = parse("Bracket 2  (1/50 ISO97)  — ✗ failed: disk full", 1)
+        failed = parse("Photo 2  (1/50 ISO97)  — ✗ failed: disk full", 1)
         self.assertEqual((failed["state"], failed["detail"]), ("failed", "failed: disk full"))
 
     def test_warning_precedes_long_filename(self):
-        row = parse("Bracket 1  (?)  — ⚠ some_long_file.jpg · web copy failed: disk full", 0)
+        row = parse("Photo 1  (?)  — ⚠ some_long_file.jpg · web copy failed: disk full", 0)
         self.assertTrue(row["detail"].startswith("⚠ web copy failed"))
 
     def test_a_sky_note_does_not_hide_a_quality_warning(self):
-        both = parse("Bracket 1  (0 EV)  — ✓ ⚠ 2 of 3 frames may not line up · a.jpg · sky kept: scene unsure", 0)
+        both = parse("Photo 1  (0 EV)  — ✓ ⚠ 2 of 3 frames may not line up · a.jpg · sky kept: scene unsure", 0)
         lines = [text for text, _colour in BracketDelegate._lines(both)]
         self.assertEqual(len(lines), 2)
         self.assertIn("scene unsure", lines[0])
         self.assertIn("may not line up", lines[1])
-        plain = parse("Bracket 1  (0 EV)  — ✓ a.jpg", 0)
+        plain = parse("Photo 1  (0 EV)  — ✓ a.jpg", 0)
         self.assertEqual(len(BracketDelegate._lines(plain)), 1)
 
     def test_reason_for_keeping_an_outdoor_sky_gets_its_own_line(self):
         note = "sky kept: mask unsure around trees (51%)"
-        row = parse(f"Bracket 4  (1/50 ISO97)  — ✓ long_fused.jpg · level · {note} · web ✓", 3)
+        row = parse(f"Photo 4  (1/50 ISO97)  — ✓ long_fused.jpg · level · {note} · web ✓", 3)
         self.assertEqual((row["note"], row["detail"]), (note, "long_fused.jpg · level · web ✓"))
-        interior = parse("Bracket 1  (1/50 ISO97)  — ✓ long_fused.jpg · sky kept: interior", 0)
+        interior = parse("Photo 1  (1/50 ISO97)  — ✓ long_fused.jpg · sky kept: interior", 0)
         self.assertEqual((interior["note"], interior["detail"]), ("", "long_fused.jpg · sky kept: interior"))
 
     def test_scene_unsure_is_shown_before_the_file_name(self):
-        row = parse("Bracket 1  (1/50)  — ✓ long_fused.jpg · level · sky kept: scene unsure · web ✓", 0)
+        row = parse("Photo 1  (1/50)  — ✓ long_fused.jpg · level · sky kept: scene unsure · web ✓", 0)
         self.assertEqual((row["note"], row["detail"]), ("sky kept: scene unsure", "long_fused.jpg · level · web ✓"))
 
     def test_compare_button_and_scene_tag_do_not_overlap_and_stay_in_the_cell(self):
         delegate = BracketDelegate()
         model = QStandardItemModel()
-        item = QStandardItem("Bracket 1  (1/50)  — ✓ long_fused.jpg")
+        item = QStandardItem("Photo 1  (1/50)  — ✓ long_fused.jpg")
         item.setData(0, Qt.UserRole)
         model.appendRow(item)
         index, option = model.index(0, 0), QStyleOptionViewItem()
@@ -158,8 +158,8 @@ class PipelineRecordTests(unittest.TestCase):
         window = MainWindow()
         try:
             window.brackets = [[{}], [{}]]
-            window.bracket_items = [window.add_item("Bracket 1  (1/50)", index=0),
-                                    window.add_item("Bracket 2  (1/50)", index=1)]
+            window.bracket_items = [window.add_item("Photo 1  (1/50)", index=0),
+                                    window.add_item("Photo 2  (1/50)", index=1)]
             window.on_pipeline_run_queued([0, 1])
             window.on_pipeline_started(0)
             cells = window.strip.cells
@@ -236,7 +236,7 @@ class StepTests(unittest.TestCase):
         frames = [{"path": Path(f"{n}.jpg"), "exposure": t, "f_number": 4, "iso": 100}
                   for n, t in enumerate((0.01, 0.1, 1))]
         window.brackets = [frames]
-        window.bracket_items = [window.add_item("Bracket 1  (1/50)", index=0)]
+        window.bracket_items = [window.add_item("Photo 1  (1/50)", index=0)]
         record = window._pipeline[0] = new_pipeline_record(0.0)
         for step, note in (("read", ""), ("align", ""), ("merge", "merged"),
                            ("straighten", "not straightened: too few lines"),
@@ -296,11 +296,11 @@ class WindowTests(unittest.TestCase):
 
     def test_progress_label_only_after_a_range_is_set(self):
         bar = ProgressBar()
-        bar.setFormat("%v / %m brackets")
+        bar.setFormat("%v / %m photos")
         self.assertEqual(bar.label_text(), "")
         bar.setMaximum(5)
         bar.setValue(2)
-        self.assertEqual(bar.label_text(), "2 / 5 brackets")
+        self.assertEqual(bar.label_text(), "2 / 5 photos")
 
 
 def contrast(a, b):
@@ -356,7 +356,7 @@ class MotionWidgetTests(unittest.TestCase):
         try:
             window._run_started = None
             window.show_run_toast(5, 0, False)
-            self.assertEqual(window.toast._text, "5 brackets processed")
+            self.assertEqual(window.toast._text, "5 photos processed")
             window.show_run_toast(1, 1, False)
             self.assertEqual((window.toast._text, window.toast._kind), ("1 processed, 1 failed", "warning"))
             window.show_run_toast(2, 0, True)
@@ -390,7 +390,7 @@ class NowProcessingTests(unittest.TestCase):
         window = MainWindow()
         try:
             window.brackets = [frames]
-            window.bracket_items = [window.add_item("Bracket 1  (1/50)", index=0)]
+            window.bracket_items = [window.add_item("Photo 1  (1/50)", index=0)]
             window.on_pipeline_run_queued([0])
             window.on_pipeline_started(0)
             self.assertTrue(window._thumb_pool.waitForDone(5000))          # loads off the GUI thread
@@ -481,7 +481,7 @@ class CompareTests(unittest.TestCase):
 
     def test_compare_button_only_on_finished_rows(self):
         model = QStandardItemModel()
-        for text in ("Bracket 1  (1/50 ISO97)  — ✓ out_fused.jpg", "Bracket 2  (1/50 ISO97)"):
+        for text in ("Photo 1  (1/50 ISO97)  — ✓ out_fused.jpg", "Photo 2  (1/50 ISO97)"):
             item = QStandardItem(text)
             item.setData(len(model.findItems("*", Qt.MatchWildcard)), Qt.UserRole)
             model.appendRow(item)

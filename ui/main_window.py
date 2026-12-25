@@ -54,8 +54,8 @@ import rawpy
 from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThread, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPainter, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-    QSizePolicy, QSlider, QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QApplication, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+    QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from core import desktop_jobs, echolearn, scheduler
@@ -78,6 +78,7 @@ from ui.zoom import Zoom
 from ui.sky_gallery import SkyGallery
 from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
 from ui.motion import Toast, Tween, fade_window_in
+from ui.start_page import RecentSignals, RecentTask, StartPage, shoot_name
 from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_preview, to_qimage
 from ui.style import T, apply_theme
 from ui.steps import NO_PREVIEW, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell
@@ -293,7 +294,7 @@ def describe_sizes(index, before_size, after_size, half_size, straightened=None)
     """
     (before_w, before_h), (after_w, after_h) = before_size, after_size
     if (before_w, before_h) == (after_w, after_h):
-        return f"Bracket {index + 1}: {before_w}×{before_h}, unchanged"
+        return f"Photo {index + 1}: {before_w}×{before_h}, unchanged"
 
     expected_w, expected_h = (before_w // 2, before_h // 2) if half_size else (before_w, before_h)
     notes = []
@@ -303,7 +304,7 @@ def describe_sizes(index, before_size, after_size, half_size, straightened=None)
         notes.append("cropped by perspective correction" if straightened else
                      "cropped" if straightened is None else "cropped to the area every frame shows")
     suffix = f" ({', '.join(notes)})" if notes else ""
-    return f"Bracket {index + 1}: {before_w}×{before_h} → {after_w}×{after_h}{suffix}"
+    return f"Photo {index + 1}: {before_w}×{before_h} → {after_w}×{after_h}{suffix}"
 
 
 class ImagePane(QLabel):
@@ -1376,13 +1377,13 @@ class MainWindow(QMainWindow):
         self.input_button.setShortcut("Ctrl+O")
         self.input_label = self.input_button
         # Shown only for folders whose files have no EXIF timestamps (see on_scan_finished).
-        self.frames_label = field_label("Frames per bracket (no timestamps found)")
+        self.frames_label = field_label("Exposures per photo (no timestamps found)")
         self.frames_label.setWordWrap(True)
         self.frames_per_bracket = QSpinBox()
         self.frames_per_bracket.setRange(2, 9)
         self.frames_per_bracket.setValue(BRACKET_SIZE)
         self.frames_per_bracket.setToolTip("These files carry no capture times, so EstateLens can't tell "
-                                           "where one bracket ends. Set how many shots each bracket has; "
+                                           "where one photo's exposures end. Set how many shots each photo has; "
                                            "the folder is regrouped.")
         self.frames_per_bracket.valueChanged.connect(self.on_frames_per_bracket_changed)
         self.frames_label.setVisible(False)
@@ -1405,13 +1406,13 @@ class MainWindow(QMainWindow):
 
         self.list = BracketList()
         self.list.setObjectName("BracketList")
-        self.list.setAccessibleName("Brackets")
+        self.list.setAccessibleName("Photos")
         self.quality_summary = help_text("")
         self.quality_summary.setVisible(False)
         self.half_size = ToggleSwitch("Half size")
         self.half_size.setChecked(False)
         self.half_size.setToolTip("Use half resolution for a quick preview. Leave off for full-size output. "
-                                  "Large brackets use tiles when memory is low.")
+                                  "Large photos use tiles when memory is low.")
         self.align = ToggleSwitch("Align frames")
         self.align.setToolTip("Line up the exposures before merging, in case the camera moved slightly "
                               "between shots. Leave on unless shooting from a fixed tripod.")
@@ -1430,12 +1431,12 @@ class MainWindow(QMainWindow):
                                    "camera details copied, GPS location removed.")
         self.tone_sync = ToggleSwitch("Match tone")
         self.tone_sync.setChecked(False)
-        self.tone_sync.setToolTip("After all brackets are processed, nudge the photos of this shoot toward "
+        self.tone_sync.setToolTip("After all photos are processed, nudge the photos of this shoot toward "
                                   "a shared brightness and colour (interiors and exteriors separately, at "
                                   "least 3 of each). The version before is kept as *_untoned.jpg.")
         self.contrast = make_slider(CONTRAST_RANGE, CLAHE_CLIP)
-        self.contrast.setToolTip("Local contrast. With a finished bracket selected, changes only that photo; "
-                                 "otherwise it is used for every bracket on the next Process.")
+        self.contrast.setToolTip("Local contrast. With a finished photo selected, changes only that photo; "
+                                 "otherwise it is used for every photo on the next Process.")
         self.saturation = make_slider(SATURATION_RANGE, SATURATION)
         self.saturation.setToolTip("Colour strength. Works like Contrast.")
         for slider, name in ((self.contrast, "Contrast"), (self.saturation, "Saturation")):
@@ -1451,27 +1452,27 @@ class MainWindow(QMainWindow):
         # Which photos the sliders change, and the way back to the batch values.
         self.slider_scope = help_text("")
         self.edit_all_button = AnimatedButton("Edit all", variant="ghost")
-        self.edit_all_button.setToolTip("Go back to the values used for every bracket on the next Process.")
+        self.edit_all_button.setToolTip("Go back to the values used for every photo on the next Process.")
         self.edit_all_button.clicked.connect(self.edit_batch_values)
         self.suggestion_label = help_text("")
         self.suggestion_button = AnimatedButton("Apply")
-        self.suggestion_button.setToolTip("Set the sliders to the suggested values for the selected bracket.")
+        self.suggestion_button.setToolTip("Set the sliders to the suggested values for the selected photo.")
         self.suggestion_button.clicked.connect(self.apply_suggestion)
         self.update_slider_labels()
         self.process_button = AnimatedButton("Process", variant="primary", trailing=None)
         self.process_button.setObjectName("PrimaryButton")
-        self.process_button.setToolTip("Merge, straighten and export every bracket with the options of each step.")
+        self.process_button.setToolTip("Merge, straighten and export every photo with the options of each step.")
         self.process_button.setEnabled(False)
         self.progress = ProgressBar()
         self.progress.setObjectName("MainProgress")
-        self.progress.setFormat("%v / %m brackets")
+        self.progress.setFormat("%v / %m photos")
         self.progress.setTextVisible(False)        # the count is shown in progress_label beside it
         self.progress.setValue(0)
         self.progress_label = QLabel()
         self.progress_label.setObjectName("ProgressLabel")
         self.progress.changed.connect(lambda: self.progress_label.setText(self.progress.label_text()))
         # Elided, so a long message (an output path) can't push the window wider than the screen.
-        self.status = ElidedLabel("Choose a folder of RAW files.", elide=Qt.ElideRight)
+        self.status = ElidedLabel("Choose a folder of RAW, TIFF or JPEG photos", elide=Qt.ElideRight)
         self.status.setObjectName("StatusLabel")
 
         self.before_pane = ImagePane("The middle exposure appears here")
@@ -1487,7 +1488,7 @@ class MainWindow(QMainWindow):
         self.before_caption.setObjectName("PaneCaption")
         self.after_caption = ElidedLabel("After")
         self.after_caption.setObjectName("PaneCaption")
-        self.preview_status = QLabel("Process a bracket, or click one that is already done.")
+        self.preview_status = QLabel("Process the photos, or click one that is already done.")
         self.preview_status.setObjectName("PreviewCaptionLabel")
         self.preview_status.setWordWrap(True)
         self.sky_button = AnimatedButton("Preview sky")
@@ -1510,11 +1511,12 @@ class MainWindow(QMainWindow):
         self.photo_button.setEnabled(False)
         self.whole_button = AnimatedButton("First and final")
         self.whole_button.setCheckable(True)
+        self.whole_button.setEnabled(False)
         self.whole_button.setToolTip("Show the middle exposure beside the finished photo, in full resolution when zoomed.")
         self.whole_button.clicked.connect(self.show_whole)
         self.compare_button = AnimatedButton("Compare")
         self.compare_button.setIcon(icon("compare", T.ACCENT_TEXT))
-        self.compare_button.setToolTip("Open the selected bracket's before and after in one frame, "
+        self.compare_button.setToolTip("Open the selected photo's before and after in one frame, "
                                        "with a divider you move with the mouse.")
         self.compare_button.setEnabled(False)
         for button in (self.sky_button, self.choose_sky_button, self.save_sky_button, self.photo_button,
@@ -1548,7 +1550,7 @@ class MainWindow(QMainWindow):
         self.scene_button.clicked.connect(lambda: self.scene_menu(self._pipeline_focus, self.scene_button))
         self.follow_button = AnimatedButton("Follow live", variant="ghost")
         self.follow_button.setIcon(icon("play", T.TEXT))
-        self.follow_button.setToolTip("Show the bracket being processed now.")
+        self.follow_button.setToolTip("Show the photo being processed now.")
         self.follow_button.setVisible(False)
         self.follow_button.clicked.connect(self.follow_live)
 
@@ -1566,14 +1568,16 @@ class MainWindow(QMainWindow):
         self.shoot_label.setObjectName("ShootLabel")
         self.count_label = QLabel()
         self.count_label.setObjectName("CountLabel")
-        names = QVBoxLayout()
-        names.setSpacing(1)
-        names.addStretch(1)
-        names.addWidget(self.shoot_label)
-        names.addWidget(self.count_label)
-        names.addStretch(1)
-        top.addWidget(title_label)
-        top.addSpacing(14)
+        self.count_label.setVisible(False)          # until a folder is open
+        names = QGridLayout()                       # both names share a row, so they line up
+        names.setHorizontalSpacing(24)
+        names.setVerticalSpacing(1)
+        names.setRowStretch(0, 1)
+        names.setRowStretch(3, 1)
+        names.setColumnStretch(1, 1)
+        names.addWidget(title_label, 1, 0)
+        names.addWidget(self.shoot_label, 1, 1)
+        names.addWidget(self.count_label, 2, 1)
         top.addLayout(names, 1)
         for card in (self.input_button, self.output_button):
             card.setFixedWidth(250)
@@ -1700,7 +1704,18 @@ class MainWindow(QMainWindow):
         rows.setSpacing(0)
         rows.addWidget(header)
         rows.addWidget(self.strip)
-        rows.addWidget(splitter, 1)
+        # Until a folder is open, one page to choose it takes the place of the three columns.
+        self.start_page = StartPage()
+        self.start_page.drop.button.clicked.connect(self.choose_input)
+        self.start_page.folderChosen.connect(lambda folder: self.set_input(Path(folder)))
+        self._recent_signals = RecentSignals()
+        self._recent_signals.found.connect(self.start_page.show_shoots)
+        self._recent_signals.picture.connect(self.start_page.show_picture)
+        self._recent_asked = False
+        self.pages = QStackedWidget()
+        self.pages.addWidget(self.start_page)
+        self.pages.addWidget(splitter)
+        rows.addWidget(self.pages, 1)
         rows.addWidget(status_bar)
         central = QWidget()
         central.setLayout(rows)
@@ -1731,20 +1746,29 @@ class MainWindow(QMainWindow):
             slider.sliderReleased.connect(lambda s=slider: self.on_slider_released(s))
         self.sync_sliders()
         self.refresh_pipeline_view()
-        self.list.setFocus()
+        self.start_page.setFocus()          # no focus ring until the keyboard is used
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._recent_asked:
+            self._recent_asked = True
+            self._thumb_pool.start(RecentTask(scheduler.DEFAULT_DB, load_thumbnail, self._recent_signals))
 
     # --- folder selection and scanning ---------------------------------------
 
     def choose_input(self):
-        folder = QFileDialog.getExistingDirectory(self, "Choose folder of RAW files")
+        folder = QFileDialog.getExistingDirectory(self, "Choose a shoot folder")
         if folder:
             self.set_input(Path(folder))
 
     def set_input(self, folder):
         self.input_dir = folder
+        if self.pages.currentIndex() == 0:
+            self.pages.setCurrentIndex(1)
+            self.list.setFocus()
         self.input_label.setText(str(folder))
         folder = Path(folder)
-        self.shoot_label.setText(folder.parent.name if folder.name.lower() == "raw" else folder.name)
+        self.shoot_label.setText(shoot_name(folder))
         self.output_dir = folder / "fused"
         self.output_label.setText(str(self.output_dir))
         self._folder_just_opened = True
@@ -1829,11 +1853,12 @@ class MainWindow(QMainWindow):
             # either one selects the same preview. Warning rows stay untagged.
             warning = f"  {JPEG_ONLY_WARNING}" if is_jpeg_only(bracket) else ""
             warning += "".join(f"  {w}" for w in bracket_warnings(bracket))
-            title = "Single photo" if len(bracket) == 1 else f"Bracket {i}"
+            title = "Single photo" if len(bracket) == 1 else f"Photo {i}"
             self.bracket_items.append(self.add_item(f"{title}  ({exposures}){warning}", index=i - 1))
             for f in bracket:
                 self.add_item(f"      {f['path'].name}", index=i - 1).setHidden(True)   # shown in the Exposures step
             self.request_thumbnail(i - 1)
+        self.strip.set_intro(not brackets)
         self.progress.setMaximum(max(len(brackets), 1))
         self.progress.ranged = bool(brackets)     # nothing found: no "0 / 1 brackets"
         self.progress.setValue(0)
@@ -1875,7 +1900,7 @@ class MainWindow(QMainWindow):
         self.update_quality_summary()
         if self._checks_left == 0:
             usable = len(self.processable())
-            self.status.setText(f"{usable} bracket(s) ready." if usable else "No bracket can be processed.")
+            self.status.setText(f"{usable} photo{'' if usable == 1 else 's'} ready." if usable else "No photo can be processed.")
             self.set_busy(self._busy)             # Process may be enabled now
             self.offer_resume()
 
@@ -1901,7 +1926,7 @@ class MainWindow(QMainWindow):
             self.quality_summary.setText(f"Checking {min(checked + 1, total)} of {total}…")
             return
         ok, warn, bad = (sum(r["verdict"] == v for r in self._quality.values()) for v in ("ok", "warn", "reject"))
-        self.quality_summary.setText(f"{total} bracket{'' if total == 1 else 's'}: {ok} OK, "
+        self.quality_summary.setText(f"{total} photo{'' if total == 1 else 's'}: {ok} OK, "
                                      f"{warn} warning{'' if warn == 1 else 's'}, {bad} rejected")
 
     def add_item(self, text, color=None, index=None):
@@ -1921,7 +1946,7 @@ class MainWindow(QMainWindow):
         if self._busy:
             self._worker.cancel()
             self.process_button.setEnabled(False)
-            self.status.setText("Cancelling after the current bracket. You can resume later.")
+            self.status.setText("Cancelling after the current photo. You can resume later.")
             return
         if self._paused:
             self.resume_paused()
@@ -1938,9 +1963,9 @@ class MainWindow(QMainWindow):
     def ask_resume(self, saved):
         dialog = QMessageBox(self)
         dialog.setWindowTitle("Unfinished run")
-        dialog.setText(f"Last run stopped after {len(saved.done)} of {len(saved.rows)} brackets.")
+        dialog.setText(f"Last run stopped after {len(saved.done)} of {len(saved.rows)} photos.")
         dialog.setInformativeText("Resume continues with the settings saved with the last run.\n"
-                                  "Start over processes every bracket with the settings and output folder "
+                                  "Start over processes every photo with the settings and output folder "
                                   "in the window now.")
         resume = dialog.addButton("Resume", QMessageBox.AcceptRole)
         restart = dialog.addButton("Start over", QMessageBox.DestructiveRole)
@@ -1978,7 +2003,7 @@ class MainWindow(QMainWindow):
 
     def resume_batch(self, saved):
         if any(self.rejected(i) for i in saved.pending):
-            self.status.setText("An unfinished bracket failed the quality check. Check the source photos.")
+            self.status.setText("An unfinished photo failed the quality check. Check the source photos.")
             return
         self.show_saved_settings(saved)
         self.toast.show_message("Resuming with the settings saved with the last run.", "success")
@@ -2097,7 +2122,7 @@ class MainWindow(QMainWindow):
 
     @Slot(int)
     def on_bracket_started(self, i):
-        self.status.setText(f"Processing bracket {i + 1} of {len(self.brackets)}…")
+        self.status.setText(f"Processing photo {i + 1} of {len(self.brackets)}…")
         if self._refusing_one:
             return                          # its row keeps the finished result and says "Updating…"
         item = self.bracket_items[i]
@@ -2171,8 +2196,8 @@ class MainWindow(QMainWindow):
         if i in self._applied_sliders and i not in self._post_queue:
             self._bracket_sliders[i] = self._applied_sliders[i]
         self.sync_sliders()
-        self.status.setText(f"Bracket {i + 1}: {note}. The photo is unchanged.")
-        self.toast.show_message(f"Bracket {i + 1}: {note}", "warning")
+        self.status.setText(f"Photo {i + 1}: {note}. The saved photo is unchanged.")
+        self.toast.show_message(f"Photo {i + 1}: {note}", "warning")
 
     @Slot(int, bool, str, object, object)
     def on_bracket_done(self, i, ok, message, before_path, after_path):
@@ -2228,9 +2253,9 @@ class MainWindow(QMainWindow):
             slider.blockSignals(False)
         self.update_slider_labels()
         if self._slider_target is None:
-            self.slider_scope.setText("Used for every bracket on the next Process.")
+            self.slider_scope.setText("Used for every photo on the next Process.")
         else:
-            self.slider_scope.setText(f"Changes bracket {self._slider_target + 1} only, when you let go.")
+            self.slider_scope.setText(f"Changes photo {self._slider_target + 1} only, when you let go.")
         self.edit_all_button.setVisible(self._slider_target is not None)
         self.update_suggestion()
 
@@ -2423,7 +2448,7 @@ class MainWindow(QMainWindow):
         cached = self._fused_cache.get(index)
         if cached is None or cached[0] != self.fuse_settings():
             reason = "no cached copy" if cached is None else "options changed since it was processed"
-            self.status.setText(f"Processing bracket {index + 1} again ({reason})…")
+            self.status.setText(f"Processing photo {index + 1} again ({reason})…")
             self._refusing_one = True
             item = self.bracket_items[index]
             self._before_adjustment = (index, item.text(), item.foreground(), self._pipeline.get(index))
@@ -2458,7 +2483,7 @@ class MainWindow(QMainWindow):
         self.process_button.setEnabled(False)
         self.update_sky_buttons()
         self.status.setText(f"Applying contrast {clahe_clip:.1f}, saturation {saturation:.2f} "
-                            f"to bracket {index + 1}…")
+                            f"to photo {index + 1}…")
         thread.start()
 
     @Slot(int, object, float, str)
@@ -2480,7 +2505,7 @@ class MainWindow(QMainWindow):
             self._preview_cache[index] = (before, after, sizes)  # same pixels size, so sizes still hold
         if index == self._preview_wanted:
             self.show_preview(index)
-        self.status.setText(f"Bracket {index + 1}: contrast and saturation applied in {seconds:.2f} s.")
+        self.status.setText(f"Photo {index + 1}: contrast and saturation applied in {seconds:.2f} s.")
 
     @Slot()
     def on_post_thread_finished(self):
@@ -2547,7 +2572,7 @@ class MainWindow(QMainWindow):
         worker = SkyPreviewWorker(index, self.sky_source(index), self.sky_gallery.path(),
                                   self.lighting.value()/100, self._verdicts.get(index, ASK))
         self.start_sky_task(worker, worker.ready, self.on_sky_ready,
-                            f"Checking for sky in bracket {index + 1}… original photo unchanged.")
+                            f"Checking for sky in photo {index + 1}… original photo unchanged.")
 
     @Slot(int, object, str)
     def on_sky_ready(self, index, preview, error):
@@ -2692,7 +2717,7 @@ class MainWindow(QMainWindow):
         worker = SkySaveWorker(index, source, sky_path, self._sky_cache[index].verdict, output_path,
                                self.lighting.value()/100)
         self.start_sky_task(worker, worker.done, self.on_sky_saved,
-                            f"Saving sky version for bracket {index + 1}…")
+                            f"Saving sky version for photo {index + 1}…")
 
     @Slot(int, object, str)
     def on_sky_saved(self, index, output_path, error):
@@ -2942,7 +2967,7 @@ class MainWindow(QMainWindow):
         if index in self._preview_cache:
             self.display_preview(index, *self._preview_cache[index])
             return
-        self.preview_status.setText(f"Loading preview for bracket {index + 1}…")
+        self.preview_status.setText(f"Loading preview for photo {index + 1}…")
         self.render_step()
         if self._preview_thread is not None:
             # A decode is already running and cannot be interrupted; queue this one.
@@ -3013,14 +3038,14 @@ class MainWindow(QMainWindow):
     def open_compare(self, index):
         """Open the before/after comparison for a processed bracket."""
         if index is None or index not in self.results:
-            self.status.setText("Process this bracket first, then compare it.")
+            self.status.setText("Process this photo first, then compare it.")
             return
         if self.selected_index() != index and 0 <= index < len(self.bracket_items):
             self.list.setCurrentItem(self.bracket_items[index])   # also starts its preview decode
         before_path, after_path = self.results[index]
         if self._compare is not None:
             self._compare.close()
-        title = "Single photo" if index < len(self.brackets) and len(self.brackets[index]) == 1 else f"Bracket {index+1}"
+        title = "Single photo" if index < len(self.brackets) and len(self.brackets[index]) == 1 else f"Photo {index+1}"
         dialog = CompareDialog(self, index, f"{title} · Before and after",
                                f"{before_path.name}  →  {after_path.name}", self._lined_up)
         dialog.finished.connect(lambda _r, d=dialog: self._forget_compare(d))
@@ -3237,7 +3262,7 @@ class MainWindow(QMainWindow):
         self.whole_button.setChecked(False)
         self.before_caption.setText("Before")
         self.after_caption.setText("After")
-        self.preview_status.setText("Process a bracket, or click one that is already done.")
+        self.preview_status.setText("Process the photos, or click one that is already done.")
         self.sync_sliders()
         self.update_sky_buttons()
 
@@ -3275,7 +3300,7 @@ class MainWindow(QMainWindow):
             self.toast.show_message(PAUSED_FOR_MEMORY, "warning")
             return
         if not fused and not cancelled:
-            reason = reason or (self._fail_reasons[0] if self._fail_reasons else "No bracket could be used.")
+            reason = reason or (self._fail_reasons[0] if self._fail_reasons else "No photo could be used.")
             self.status.setText(f"Nothing was processed: {reason}")
         else:
             summary = run_summary(fused - problems, problems, failed)
@@ -3356,8 +3381,9 @@ class MainWindow(QMainWindow):
 
     def update_count(self):
         total = len(self.brackets)
+        self.count_label.setVisible(self.input_dir is not None)
         self.count_label.setText(f"{len(self.results)} of {total} photo{'' if total == 1 else 's'} finished"
-                                 if total else "Choose a folder to start")
+                                 if total else "No photos yet")
 
     def set_busy(self, busy, processing=False):
         self._busy = busy
@@ -3395,7 +3421,7 @@ class MainWindow(QMainWindow):
         """Look only: a short corner notice saying how the run went. `fused` includes the `problems`."""
         started, self._run_started = self._run_started, None
         took = f" in {time.perf_counter() - started:.0f} s" if started is not None else ""
-        plural = "bracket" if fused == 1 else "brackets"
+        plural = "photo" if fused == 1 else "photos"
         if cancelled:
             text, kind = f"Cancelled · {fused} {plural} finished{took}. You can resume later.", "warning"
         elif not fused or reason:
@@ -3414,7 +3440,7 @@ class MainWindow(QMainWindow):
     def confirm_stop(self):
         """Ask before closing ends a run. True means stop and close."""
         answer = QMessageBox.question(
-            self, "EstateLens", "Stop processing and close?\n\nThe current bracket will be finished. "
+            self, "EstateLens", "Stop processing and close?\n\nThe current photo will be finished. "
             "Finished photos will be kept. You can resume later.",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
         return answer == QMessageBox.Yes

@@ -284,7 +284,7 @@ class WindowTests(TempFolder):
     def test_rows_summary_and_process_skip_rejected_brackets(self):
         self.photos(0, 9)
         w = self.scan()
-        self.assertEqual(w.quality_summary.text(), "3 brackets: 1 OK, 1 warning, 1 rejected")
+        self.assertEqual(w.quality_summary.text(), "3 photos: 1 OK, 1 warning, 1 rejected")
         self.assertEqual([i.data(QUALITY_ROLE)[0] for i in w.bracket_items], ["ok", "reject", "warn"])
         self.assertIn("— skipped: f03.jpg is too blurred to use", w.bracket_items[1].text())
         self.assertTrue(w.process_button.isEnabled())
