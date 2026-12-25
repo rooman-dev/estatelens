@@ -9,12 +9,12 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSize, Qt, Signal
+from PySide6.QtCore import QObject, QRectF, QRunnable, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractButton, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from ui.style import T, sized
-from ui.widgets import AnimatedButton, ProgressBar, icon_pixmap
+from ui.widgets import AnimatedButton, ProgressBar, draw_icon
 
 ASSETS = Path(__file__).parent / "assets"
 SIDE, TEXT_WIDTH = 64, 380  # px: left of the text, and the start page's column
@@ -130,7 +130,7 @@ class RecentRow(QAbstractButton):
             cover(p, well, self._pixmap, y=0.4)
         else:
             p.fillRect(well, QColor(T.PANEL))
-            p.drawPixmap(well.center() - QPointF(9, 9), icon_pixmap("image", T.TEXT_3, 18))
+            draw_icon(p, well.center().x() - 9, well.center().y() - 9, "image", T.TEXT_3, 18)
         line = QRectF(well.right() + 14, area.center().y() - 21, area.width() - well.right() - 16, 21)
         for text, colour, size, weight in ((self.text(), T.TEXT, 15.5, QFont.DemiBold),
                                            (self.count, T.TEXT_2, T.FONT_PX, QFont.Normal)):

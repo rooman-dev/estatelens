@@ -28,7 +28,7 @@ from ui.zoom import Zoom
 from ui import motion
 from ui.motion import Tween
 from ui.style import T, label_font, pt
-from ui.widgets import AnimatedButton, icon, icon_pixmap
+from ui.widgets import AnimatedButton, draw_icon
 
 
 # --- lining the before photo up with the result ---------------------------------
@@ -229,7 +229,7 @@ class CompareCanvas(QWidget):
 
         if not self.has_images():
             p.setPen(QColor(T.TEXT_2))
-            p.drawPixmap(int(area.center().x() - 16), int(area.center().y() - 40), icon_pixmap("image", T.TEXT_OFF, 32))
+            draw_icon(p, area.center().x() - 16, area.center().y() - 40, "image", T.TEXT_OFF, 32)
             p.drawText(area.adjusted(24, 10, -24, 0), Qt.AlignCenter | Qt.TextWordWrap, self._message)
             return
 
@@ -342,7 +342,7 @@ class CompareDialog(QDialog):
         self.subtitle_label = QLabel(subtitle)
         self.subtitle_label.setStyleSheet(f"color: {T.TEXT_2}; background: transparent; font-size: {pt(T.SMALL_PX)}pt;")
         self.close_button = AnimatedButton("Close", variant="tool")
-        self.close_button.setIcon(icon("close", T.TEXT))
+        self.close_button.set_leading("close")
         self.close_button.setToolTip("Close (Esc)")
         self.close_button.clicked.connect(self.close_animated)
         self.canvas = CompareCanvas()

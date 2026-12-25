@@ -16,7 +16,7 @@ from ui.motion import Tween
 from ui.step_previews import to_array
 from ui.backdrop import SKY, Backdrops
 from ui.style import T, sized
-from ui.widgets import icon_pixmap, paint_shadow, section_title
+from ui.widgets import draw_icon, paint_shadow, section_title
 
 MARGIN = 10                 # around and between the panels
 BAR_HEIGHT = 98
@@ -68,7 +68,7 @@ class ToolButton(QAbstractButton):
         height = 21 + 4 + 13
         top = (self.height() - height) / 2
         p.setOpacity(1.0 if self.isEnabled() else 0.7)
-        p.drawPixmap(QPointF((self.width() - 21) / 2, top), icon_pixmap(self.icon_name, colour, 21))
+        draw_icon(p, (self.width() - 21) / 2, top, self.icon_name, colour, 21)
         p.drawText(QRectF(0, top + 23, self.width(), 17), Qt.AlignCenter, self.text())
         if self.hasFocus():
             p.setPen(QPen(QColor(T.ACCENT), 1))

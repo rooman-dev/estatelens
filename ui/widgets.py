@@ -75,41 +75,71 @@ def _svg(name, colour):
 
 
 @lru_cache(maxsize=256)
-def icon_pixmap(name, colour=T.TEXT, size=16, ratio=2.0):
-    """One icon as a HiDPI pixmap, `size` logical pixels square."""
-    pixmap = QPixmap(round(size * ratio), round(size * ratio))
+def icon_pixmap(name, colour, pixels):
+    """One icon, `pixels` real screen pixels square. In a widget use draw_icon, which finds the number."""
+    pixmap = QPixmap(pixels, pixels)
     pixmap.fill(Qt.transparent)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.Antialiasing)
     QSvgRenderer(QByteArray(_svg(name, colour).encode())).render(painter)
     painter.end()
-    pixmap.setDevicePixelRatio(ratio)
     return pixmap
 
 
-def icon(name, colour=T.TEXT, size=16):
-    """QIcon with a dimmed version for disabled buttons."""
-    result = QIcon()
-    result.addPixmap(icon_pixmap(name, colour, size), QIcon.Normal)
-    result.addPixmap(icon_pixmap(name, T.TEXT_OFF, size), QIcon.Disabled)
-    return result
-
-
-def app_logo(size=28, ratio=2.0):
-    """The EstateLens mark: a black house on a white square."""
-    pixmap = QPixmap(round(size * ratio), round(size * ratio))
-    pixmap.fill(Qt.transparent)
+def draw_icon(p, x, y, name, colour=T.TEXT, size=16):
+    """Draw an icon `size` px square at (x, y), made for the screen `p` paints on: one pixel of the
+    icon is one pixel of the screen, at every Windows scale, so it is never resized or blurred."""
+    to_screen = p.deviceTransform()
+    scale = to_screen.m11()
+    pixels = max(1, round(size * scale))
+    corner = to_screen.map(QPointF(x, y))
+    p.save()
+    p.resetTransform()                      # what stays is the screen's own scale
+    ratio = p.deviceTransform().m11()
+    pixmap = QPixmap(icon_pixmap(name, colour, pixels))
     pixmap.setDevicePixelRatio(ratio)
+    p.drawPixmap(p.deviceTransform().inverted()[0].map(QPointF(round(corner.x()), round(corner.y()))), pixmap)
+    p.restore()
+
+
+class IconView(QWidget):
+    """One icon as a widget."""
+
+    def __init__(self, size):
+        super().__init__()
+        self.setFixedSize(size, size)
+        self._icon = None
+
+    def show_icon(self, name, colour=T.TEXT):
+        self._icon = name, colour
+        self.update()
+
+    def paintEvent(self, _event):
+        if self._icon:
+            draw_icon(QPainter(self), 0, 0, *self._icon, self.width())
+
+
+def app_logo(pixels):
+    """The EstateLens mark, `pixels` square: a black house on a white square."""
+    pixmap = QPixmap(pixels, pixels)
+    pixmap.fill(Qt.transparent)
     p = QPainter(pixmap)
     p.setRenderHint(QPainter.Antialiasing)
     p.setPen(Qt.NoPen)
     p.setBrush(QColor(T.ACCENT))
-    p.drawRoundedRect(QRectF(0, 0, size, size), size * 0.2, size * 0.2)
-    house = size * 0.64
-    p.drawPixmap(QPointF((size - house) / 2, (size - house) / 2),
-                 icon_pixmap("module_scene", T.ACCENT_INK, round(house), ratio))
+    p.drawRoundedRect(QRectF(0, 0, pixels, pixels), pixels * 0.2, pixels * 0.2)
+    house = round(pixels * 0.64 / 2) * 2 + pixels % 2       # the same space on both sides
+    draw_icon(p, (pixels - house) / 2, (pixels - house) / 2, "module_scene", T.ACCENT_INK, house)
     p.end()
     return pixmap
+
+
+def window_icon():
+    """The logo in every size Windows asks for from 100% to 200%, so that it never has to resize one."""
+    result = QIcon()
+    for pixels in (16, 20, 24, 28, 32, 40, 48, 64, 72, 96, 128, 256):
+        result.addPixmap(app_logo(pixels))
+    return result
 
 
 def paint_shadow(p, rect, radius, blur=14, drop=6, strength=0.5):
@@ -511,7 +541,7 @@ class AnimatedButton(QPushButton):
     def __init__(self, text="", parent=None, variant="tool", trailing=None):
         super().__init__(text, parent)
         self.variant = variant
-        self._trailing = trailing
+        self._leading, self._trailing = None, trailing
         self._hover = Tween(self)
         self._press = Tween(self)
         self.setAttribute(Qt.WA_Hover, True)
@@ -519,6 +549,12 @@ class AnimatedButton(QPushButton):
         self.setFocusPolicy(Qt.TabFocus)          # focus ring for keyboard users only
         self.pressed.connect(lambda: self._press.to(1.0, motion.PRESS))
         self.released.connect(lambda: self._press.to(0.0, motion.HOVER_IN))
+
+    def set_leading(self, name):
+        """An icon before the text, or None."""
+        self._leading = name
+        self.updateGeometry()
+        self.update()
 
     def set_trailing(self, name):
         """An icon after the text (an arrow on the main button), or None."""
@@ -530,7 +566,7 @@ class AnimatedButton(QPushButton):
         return sized(self.font(), T.FONT_PX, QFont.DemiBold if self.variant == "primary" else QFont.Medium)
 
     def _extras(self):
-        return (24 if not self.icon().isNull() else 0) + (24 if self._trailing else 0)
+        return (24 if self._leading else 0) + (24 if self._trailing else 0)
 
     def sizeHint(self):
         fm = QFontMetrics(self._font())
@@ -593,22 +629,18 @@ class AnimatedButton(QPushButton):
         font = self._font()
         p.setFont(font)
         fm = QFontMetrics(font)
-        lead = not self.icon().isNull()
         room = body.width() - 2 * self.PAD[self.variant] - self._extras()
         label = fm.elidedText(self.text(), Qt.ElideRight, int(max(10, room)))
         content = fm.horizontalAdvance(label) + self._extras()
         x = body.center().x() - content / 2
-        if lead:
-            mode = QIcon.Normal if enabled else QIcon.Disabled
-            p.drawPixmap(QPointF(x, body.center().y() - 8),
-                         self.icon().pixmap(QSize(16, 16), self.devicePixelRatioF(), mode))
+        if self._leading:
+            draw_icon(p, x, body.center().y() - 8, self._leading, text.name())
             x += 24
         p.setPen(text)
         text_w = fm.horizontalAdvance(label)
         p.drawText(QRectF(x, body.top(), text_w + 2, body.height()), Qt.AlignLeft | Qt.AlignVCenter, label)
         if self._trailing:
-            p.drawPixmap(QPointF(x + text_w + 8 + 3 * h, body.center().y() - 8),
-                         icon_pixmap(self._trailing, text.name(), 16))
+            draw_icon(p, x + text_w + 8 + 3 * h, body.center().y() - 8, self._trailing, text.name())
 
 
 # --- bracket list -------------------------------------------------------------
@@ -734,7 +766,7 @@ class BracketList(QListWidget):
         p.setRenderHint(QPainter.Antialiasing)
         area = self.viewport().rect()
         cx, cy = area.center().x(), area.center().y() - 40
-        p.drawPixmap(cx - 18, cy - 18, icon_pixmap("layers", T.TEXT_3, 36))
+        draw_icon(p, cx - 18, cy - 18, "layers", T.TEXT_3, 36)
         title = QFont(self.font())
         title.setPointSizeF(pt(14.5))
         title.setWeight(QFont.DemiBold)
@@ -923,7 +955,7 @@ class BracketDelegate(QStyledItemDelegate):
             p.setPen(Qt.NoPen)
             p.setBrush(ground)
             p.drawRoundedRect(button, 5, 5)
-            p.drawPixmap(button.center() - QPointF(9, 9), icon_pixmap("compare", T.ACCENT_INK if h > 0.5 else T.ACCENT, 18))
+            draw_icon(p, button.center().x() - 9, button.center().y() - 9, "compare", T.ACCENT_INK if h > 0.5 else T.ACCENT, 18)
         p.restore()
 
     _STATES = {
@@ -985,7 +1017,7 @@ class BracketDelegate(QStyledItemDelegate):
     def _paint_notice(self, p, rect, row, base):
         """A line about the folder, not about one photo: in full, on as many lines as it needs."""
         colour = T.WARNING if row["kind"] == "warning" else T.DANGER
-        p.drawPixmap(QPointF(rect.left() + 8, rect.top() + 7), icon_pixmap("alert", colour, 14))
+        draw_icon(p, rect.left() + 8, rect.top() + 7, "alert", colour, 14)
         p.setFont(sized(base, T.SMALL_PX))
         p.setPen(QColor(colour))
         p.drawText(self._notice_rect(rect), Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap, row["text"])
@@ -1199,8 +1231,7 @@ class FolderCard(QAbstractButton):
                 p.setPen(Qt.NoPen)
                 p.setBrush(QColor(T.PRESSED))
                 p.drawRoundedRect(box, T.RADIUS, T.RADIUS)
-            p.drawPixmap(int(box.center().x() - 8), int(box.center().y() - 8),
-                         icon_pixmap("external", T.TEXT if self._hover_open else T.TEXT_2, 16))
+            draw_icon(p, box.center().x() - 8, box.center().y() - 8, "external", T.TEXT if self._hover_open else T.TEXT_2)
             right = box.left() - 6
 
         meta, ok = self._meta

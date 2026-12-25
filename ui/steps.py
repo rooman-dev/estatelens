@@ -9,14 +9,14 @@ StepStrip and StepPanel only draw and hold controls.
 import time
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QButtonGroup, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from ui.style import T, sized
-from ui.widgets import AiTag, ElidedLabel, draw_ai_tag, icon_pixmap
+from ui.widgets import AiTag, ElidedLabel, IconView, draw_ai_tag, draw_icon
 from ui.work_page import Histogram, Panel, Section
 
 
@@ -315,7 +315,7 @@ class StepCell(QAbstractButton):
         chosen, over = self.isChecked(), self.underMouse()
         colour = T.ACCENT if chosen or self.isDown() else T.ICON_HOVER if over else T.ICON
         middle = self.width() / 2
-        p.drawPixmap(QPointF(middle - 14.5, 9), icon_pixmap(f"module_{self.step.id}", colour, 29))
+        draw_icon(p, middle - 14.5, 9, f"module_{self.step.id}", colour, 29)
         p.setFont(sized(self.font(), T.FONT_PX, QFont.DemiBold))
         p.setPen(QColor(T.ACCENT if chosen else "#D5D9E3" if over else "#B3B8C5"))
         p.drawText(QRectF(0, 40, self.width(), 22), Qt.AlignCenter, self.step.name)
@@ -409,8 +409,7 @@ class StepPanel(Panel):
         shelf.addWidget(self.histogram)
         column.addLayout(shelf)
 
-        self.icon, self.title, self.ai, self.module = QLabel(), QLabel(), AiTag(), QLabel()
-        self.icon.setFixedSize(34, 34)
+        self.icon, self.title, self.ai, self.module = IconView(34), QLabel(), AiTag(), QLabel()
         self.title.setObjectName("StepTitle")
         self.module.setObjectName("ModuleLabel")
         names = QHBoxLayout()
@@ -490,7 +489,7 @@ class StepPanel(Panel):
 
     def show_step(self, step_id, told):
         step = BY_ID[step_id]
-        self.icon.setPixmap(icon_pixmap(f"module_{step_id}", T.ACCENT, 34))
+        self.icon.show_icon(f"module_{step_id}", T.ACCENT)
         self.title.setText(step.name)
         self.ai.setVisible(step.ai)
         self.sentence.setText(step.sentence)

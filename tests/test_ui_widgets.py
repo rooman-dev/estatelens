@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -16,19 +17,20 @@ from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton, QStyleOption
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
-from PySide6.QtGui import QColor, QImage  # noqa: E402
+from PySide6.QtGui import QColor, QImage, QPainter, QPixmap  # noqa: E402
 
-from PySide6.QtCore import QEvent  # noqa: E402
+from PySide6.QtCore import QEvent, QSize  # noqa: E402
 from PySide6.QtGui import QWheelEvent, QFontDatabase, QKeyEvent, QMouseEvent  # noqa: E402
 
 from ui.compare import CompareCanvas, line_up, qimage_to_rgb, rgb_to_qimage  # noqa: E402
 from ui.main_window import MainWindow, fit_preview, load_thumbnail  # noqa: E402
 from ui.steps import STEPS, Photo, tell  # noqa: E402
 from ui.style import T, apply_theme  # noqa: E402
+from ui.viewer import ImagePane  # noqa: E402
 from ui.widgets import (  # noqa: E402
     PIPELINE_STEPS, STEPS_ROLE, THUMB_ROLE, AnimatedButton, BracketDelegate, FolderCard, ProgressBar, count_photos,
-    Slider, AutoSwitch, describe_output, icon_pixmap, new_pipeline_record, pipeline_summary, row_warnings,
-    update_pipeline_record,
+    Slider, AutoSwitch, app_logo, describe_output, draw_icon, icon_pixmap, new_pipeline_record, pipeline_summary, row_warnings,
+    update_pipeline_record, window_icon,
 )
 
 app = QApplication.instance() or QApplication([])
@@ -687,6 +689,42 @@ class LineUpTests(unittest.TestCase):
         self.assertNotEqual(edge.name(), middle.name())
 
 
+class IconTests(unittest.TestCase):
+    def test_an_icon_is_drawn_pixel_for_pixel_at_every_windows_scale(self):
+        for scale in (1, 1.25, 1.5, 1.75, 2, 3):
+            for x in (10, 10.5, 7.3):                           # an icon centred in a cell often starts at half a pixel
+                screen = QPixmap(round(60 * scale), round(60 * scale))
+                screen.setDevicePixelRatio(scale)
+                screen.fill(QColor("black"))
+                p = QPainter(screen)
+                p.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+                p.translate(2, 3)
+                draw_icon(p, x, 5, "module_merge", T.ACCENT, 29)
+                p.end()
+                size = round(29 * scale)
+                icon = QImage(size, size, QImage.Format_RGB32)
+                icon.fill(QColor("black"))
+                p = QPainter(icon)
+                p.drawPixmap(0, 0, icon_pixmap("module_merge", T.ACCENT, size))
+                p.end()
+                left, top = round((x + 2) * scale), round(8 * scale)
+                shown = screen.toImage().convertToFormat(QImage.Format_RGB32).copy(left, top, size, size)
+                shown.setDevicePixelRatio(1)
+                self.assertEqual(shown, icon, (scale, x))
+
+    def test_the_logo_has_every_size_windows_asks_for(self):
+        icon = window_icon()
+        for pixels in (16, 20, 24, 32, 40, 48, 64):             # small and large icon at 100, 125, 150 and 200%
+            shown = icon.pixmap(QSize(pixels, pixels), 1.0).toImage()
+            self.assertEqual(shown, app_logo(pixels).toImage().convertToFormat(shown.format()), pixels)
+
+    def test_a_photo_is_scaled_again_on_a_screen_with_another_scale(self):
+        pane = ImagePane("x")
+        with patch.object(pane, "_redraw") as redraw:
+            app.sendEvent(pane, QEvent(QEvent.DevicePixelRatioChange))
+        redraw.assert_called_once()
+
+
 class FontTests(unittest.TestCase):
     def test_outfit_and_the_icons_ship_with_their_licences_and_load(self):
         assets = Path(__file__).resolve().parents[1] / "ui" / "assets"
@@ -694,7 +732,7 @@ class FontTests(unittest.TestCase):
         self.assertIn("SIL Open Font License", (assets / "fonts" / "OFL-Outfit.txt").read_text(encoding="utf-8"))
         self.assertIn("MIT License", (assets / "icons" / "MIT-Phosphor.txt").read_text(encoding="utf-8"))
         for file in (assets / "icons").glob("*.svg"):
-            picture = icon_pixmap(file.stem, T.ACCENT, 24).toImage()
+            picture = icon_pixmap(file.stem, T.ACCENT, 48).toImage()
             self.assertTrue(any(picture.pixelColor(x, y).alpha() for x in range(0, 48, 3) for y in range(0, 48, 3)), file)
         apply_theme(app)
         self.assertIn(T.FONT_FAMILIES[0], QFontDatabase.families())     # the exact name, or Windows shows Tahoma

@@ -3,14 +3,14 @@
 Only draws. MainWindow decides which pictures a step shows; Viewer decides where they go.
 """
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
 
 from ui import motion
 from ui.motion import Tween
 from ui.style import T, sized
-from ui.widgets import icon_pixmap
+from ui.widgets import draw_icon
 
 GAP = 14                    # between two photos, and around them
 
@@ -228,7 +228,7 @@ class ImagePane(QLabel):
             return
         if self._image is None:   # empty state: a picture icon above the placeholder text
             centre = self.rect().center()
-            painter.drawPixmap(centre.x() - 16, centre.y() - 56, icon_pixmap("image", T.TRACK, 32))
+            draw_icon(painter, centre.x() - 16, centre.y() - 56, "image", T.TRACK, 32)
             return
         frame, zoomed = self.frame(), bool(self.zoom and self.zoom.factor != 1)
         under = self.under._image if self.under is not None else None
@@ -286,6 +286,11 @@ class ImagePane(QLabel):
             arrow.lineTo(tip, handle.center().y())
             arrow.lineTo(tip - side * 5, handle.center().y() + 5)
             p.drawPath(arrow)
+
+    def event(self, event):
+        if event.type() == QEvent.DevicePixelRatioChange:       # moved to a screen with another scale
+            self._redraw()
+        return super().event(event)
 
     def _redraw(self):
         if self._image is None:

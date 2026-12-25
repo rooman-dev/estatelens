@@ -55,7 +55,7 @@ import cv2
 import numpy as np
 import rawpy
 from PySide6.QtCore import QObject, QRunnable, Qt, QThread, QThreadPool, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QImage, QImageReader, QPixmap
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMenu,
     QMessageBox, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
@@ -94,8 +94,8 @@ from ui.work_page import BAR_HEIGHT, MARGIN, STAT_HEIGHT, PhotoCard, ToolButton,
 from ui.steps import NO_PREVIEW, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell
 from ui.widgets import (
     KEPT, MODULES, SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, THUMB_ROLE, UPDATING, WORK_WORDS, AnimatedButton, BracketList,
-    ElidedLabel, FolderCard, PickBox, ProgressBar, Slider, ToggleSwitch, app_logo, count_photos, modules_done, new_pipeline_record,
-    pipeline_summary, row_warnings, update_pipeline_record, describe_output, divider, field_label, help_text,
+    ElidedLabel, FolderCard, PickBox, ProgressBar, Slider, ToggleSwitch, count_photos, modules_done, new_pipeline_record,
+    pipeline_summary, row_warnings, update_pipeline_record, window_icon, describe_output, divider, field_label, help_text,
 )
 
 WARNING_COLOR = QColor(T.WARNING)
@@ -1361,7 +1361,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("EstateLens")
-        self.setWindowIcon(QIcon(app_logo(64)))
+        self.setWindowIcon(window_icon())
         screen = QApplication.primaryScreen().availableGeometry()
         self.resize(min(1440, screen.width()), min(870, screen.height() - 32))      # 32: the title bar
         self.setMinimumSize(1140, 640)
