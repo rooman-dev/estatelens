@@ -12,14 +12,14 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Photo list | Left. File names are in the Exposures module and in the tooltip |
 | Quality result and warnings | Two or three words in the list, the full text in the yellow box on the right |
 | Current step of a photo | In the list while it is processed ("Merging, 3 of 9"), with a small progress line |
-| Progress of a scan, **Cancel** (new) | Scanning page: files read, then the photos found. It closes by itself |
+| Progress of a scan, **Cancel** (new) | Scanning page: files read, and the frames of the first five photos, each photo as soon as all its frames are read. It closes by itself |
 | Frames per photo, folders found inside | Above the list, only when needed |
 | Scene, **Correct the scene…** | **Change the result** in the Scene module; also right click on a photo |
 | Compare | Tools on the left; on a photo's picture in the list; right click on a photo; **View** menu |
 | First and final | **Original**, in the tools |
 | Zoom | Mouse wheel and double click as before, and **Zoom +**, **Zoom −**, **Fit**, **Move** in the tools |
 | Both, Slide, Result (new) | Tools: two photos, one with a divider, or only the result. Upright photos stand side by side, landscape photos one above the other |
-| Steps, results, times | Module bar and **Result** on the right |
+| Steps, results, times | Module bar and **Result** on the right. Under each module: the time it took for the photo on screen, counting while it runs, nothing if it was not measured |
 | Follow live | Switch above the list while processing |
 | Half size | Merge: **Half size, for a quick look** |
 | Align frames | Merge: **Line up frames** |

@@ -209,13 +209,14 @@ def damage(path):
         return "can't be read"
 
 
-def find_frames(folder, progress=None):
+def find_frames(folder, progress=None, found=None):
     """The photos in `folder`. A damaged one has "damage" set and no EXIF; group_brackets() leaves it out.
 
     `progress(read, total)` is called before the first photo file and after each one. It only
     watches: the result is the same without it. An exception it raises ends the search.
+    `found`, an empty list, is filled as the files are read, so that `progress` can look at it.
     """
-    frames = []
+    frames = [] if found is None else found
     paths = sorted(path for path in folder.iterdir() if path.is_file() and not is_own_output(path))
     raws = [path for path in paths if path.suffix.lower() in RAW_EXTS]
     raw_stems = {pair_stem(path) for path in raws}

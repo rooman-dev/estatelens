@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QLabel, QSizePolicy, QWidget
 from ui import motion
 from ui.motion import Tween
 from ui.style import T, sized
-from ui.widgets import icon_pixmap, paint_shadow
+from ui.widgets import icon_pixmap
 
 GAP = 14                    # between two photos, and around them
 
@@ -215,7 +215,6 @@ class ImagePane(QLabel):
         painter.setRenderHint(QPainter.SmoothPixmapTransform)
         if self.frames:
             for (image, label), cell in zip(self.frames, self.frame_cells()):
-                paint_shadow(painter, cell, 0)
                 if image is not None:
                     target = QRectF(image.rect())
                     target.setSize(target.size().scaled(cell.size(), Qt.KeepAspectRatio))
@@ -233,9 +232,7 @@ class ImagePane(QLabel):
             return
         frame, zoomed = self.frame(), bool(self.zoom and self.zoom.factor != 1)
         under = self.under._image if self.under is not None else None
-        if not zoomed:
-            paint_shadow(painter, frame, 0)
-        else:
+        if zoomed:
             painter.setClipRect(self.area())
         t = self._fade.value
         if zoomed:

@@ -6,9 +6,10 @@ no report is "Not run", and a step of an earlier session without a picture is "N
 StepStrip and StepPanel only draw and hold controls.
 """
 
+import time
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QButtonGroup, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
@@ -62,6 +63,7 @@ class Photo:
     frames: list = field(default_factory=list)      # [(exposure label, file name)], dark to bright
     quality: object = None                          # (verdict, [reasons in plain words]), or None while checking
     ev_spread: object = None
+    check_secs: object = None                       # how long the quality check took
     steps: object = None                            # step reports of this session, or None
     earlier: bool = False                           # finished in an earlier session
     warnings: list = field(default_factory=list)    # what the merge warned about
@@ -106,9 +108,26 @@ def changed(step_id, report):
     return step_id in ("merge", "colour", "export")
 
 
-def _seconds(steps, step):
-    times = [steps[r]["secs"] for r in step.reports if steps[r]["secs"] is not None]
-    return [("Time", f"{sum(times):.1f} s")] if times else []
+def step_time(step, photo, running=False):
+    """(seconds measured so far or None, when the part that runs now started or None).
+    `running`: something is really working on this photo; without it no clock ticks."""
+    if photo is None:
+        return None, None
+    reports = [photo.steps[r] for r in step.reports] if photo.steps else []
+    times = [r["secs"] for r in reports if r["secs"] is not None]
+    if step.id == "check" and photo.check_secs is not None:
+        times.append(photo.check_secs)
+    since = next((r["t0"] for r in reports if r["status"] == "running"), None) if running else None
+    return sum(times) if times else None, since
+
+
+def time_words(seconds):
+    return "under 0.1 s" if seconds < 0.05 else f"{seconds:.1f} s"
+
+
+def _seconds(photo, step):
+    seconds, _since = step_time(step, photo)
+    return [] if seconds is None else [("Time", time_words(seconds))]
 
 
 def _scene(text):
@@ -164,7 +183,7 @@ def tell(step_id, photo):
         if photo.sizes:
             facts.append(("Size", photo.sizes[0]))
         if status == "done":
-            facts += _seconds(photo.steps, step)
+            facts += _seconds(photo, step)
         if status in ("running", "failed"):
             return Told(status, first_upper(note) or "Reading", facts)
         return Told("done", "Single photo" if count == 1 else f"{count} exposures", facts)
@@ -177,6 +196,7 @@ def tell(step_id, photo):
             facts.append(("Exposure range", f"{photo.ev_spread:g} stops"))
         if status in ("done", "failed", "running") and note:
             facts.append(("Memory", first_upper(note)))
+        facts += _seconds(photo, step)
         if status == "failed":
             return Told("failed", first_upper(note), facts)
         words = {"ok": "Passed", "warn": "Warning", "reject": "Rejected"}[verdict]
@@ -233,7 +253,7 @@ def tell(step_id, photo):
             facts = [("Sky", "Replaced")]
         if step_id == "sky" and changed("sky", reports[0]) and not note.startswith("sky replaced"):
             facts, words = [("Sky", "Replaced"), ("Look at", note)], "Sky replaced, check the light"
-    facts += _seconds(photo.steps, step)
+    facts += _seconds(photo, step)
     works = step_id == "scene" or changed(step_id, reports[-1])
     return Told("done" if works else "idle", words, facts)
 
@@ -241,7 +261,8 @@ def tell(step_id, photo):
 # --- the strip ------------------------------------------------------------------
 
 class StepCell(QAbstractButton):
-    """One module in the bar: its icon, name and AI tag, and a line under it while its photo is processed."""
+    """One module in the bar: its icon, name and AI tag, the time it took for the photo on screen, and a
+    line under it while that photo is processed."""
 
     hovered = Signal(bool)
 
@@ -250,24 +271,35 @@ class StepCell(QAbstractButton):
         self.step = step
         self.told = Told("none", NOT_RUN)
         self.live = False                         # the photo on screen is being processed
+        self.seconds = self.since = None          # see step_time()
+        self.share = 0.0                          # of its parts, how many are done
         self.setCheckable(True)
         self.setFocusPolicy(Qt.TabFocus)          # focus ring for keyboard users only
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setFixedHeight(76)
+        self.setFixedHeight(84)
         self.setAttribute(Qt.WA_Hover, True)
         self.set_told(self.told)
 
     def sizeHint(self):
-        return QSize(96, 76)
+        return QSize(96, 84)
 
     def minimumSizeHint(self):
-        return QSize(60, 76)
+        return QSize(60, 84)
 
-    def set_told(self, told, live=False):
-        self.told, self.live = told, live
+    def set_told(self, told, live=False, taken=(None, None), share=0.0):
+        self.told, self.live, self.share = told, live, share
+        self.seconds, self.since = taken
         self.setAccessibleName(f"{self.step.name}{' (AI)' if self.step.ai else ''}: {told.result}")
         self.update()
+
+    def time_text(self):
+        """The real time: counting while the module runs, nothing if it was not measured."""
+        if self.seconds is None and self.since is None:
+            return ""
+        if self.since is None:
+            return time_words(self.seconds)
+        return f"{(self.seconds or 0) + time.perf_counter() - self.since:.1f} s"
 
     def enterEvent(self, event):
         self.hovered.emit(True)
@@ -283,18 +315,25 @@ class StepCell(QAbstractButton):
         chosen, over = self.isChecked(), self.underMouse()
         colour = T.ACCENT if chosen or self.isDown() else T.ICON_HOVER if over else T.ICON
         middle = self.width() / 2
-        p.drawPixmap(QPointF(middle - 14.5, 11), icon_pixmap(f"module_{self.step.id}", colour, 29))
+        p.drawPixmap(QPointF(middle - 14.5, 9), icon_pixmap(f"module_{self.step.id}", colour, 29))
         p.setFont(sized(self.font(), T.FONT_PX, QFont.DemiBold))
         p.setPen(QColor(T.ACCENT if chosen else "#D5D9E3" if over else "#B3B8C5"))
-        p.drawText(QRectF(0, 45, self.width(), 22), Qt.AlignCenter, self.step.name)
+        p.drawText(QRectF(0, 40, self.width(), 22), Qt.AlignCenter, self.step.name)
+        p.setFont(sized(self.font(), 12.5))
+        p.setPen(QColor(T.SUCCESS if self.since is not None else "#D5D9E3" if chosen else "#8F95A4"))
+        p.drawText(QRectF(0, 61, self.width(), 18), Qt.AlignCenter, self.time_text())
         if self.step.ai:
-            draw_ai_tag(p, QRectF(middle + 21, 5, 19, 17), self.font(), 1.0 if chosen else 0.9 if over else 0.8)
+            draw_ai_tag(p, QRectF(middle + 21, 3, 19, 17), self.font(), 1.0 if chosen else 0.9 if over else 0.8)
         if self.live:
-            line = QRectF(14, 71, self.width() - 28, 3)
+            line = QRectF(14, 80, self.width() - 28, 3)
             p.setPen(Qt.NoPen)
             p.setBrush(QColor(T.SUCCESS if self.told.status in ("done", "idle") else T.DANGER
                               if self.told.status == "failed" else T.TRACK))
             if self.told.status != "none":
+                p.drawRoundedRect(line, 1.5, 1.5)
+            if self.told.status == "running" and self.share:
+                p.setBrush(QColor(T.SUCCESS))
+                line.setWidth(line.width() * self.share)
                 p.drawRoundedRect(line, 1.5, 1.5)
         if self.hasFocus():
             p.setPen(QPen(QColor(T.ACCENT), 1))
@@ -311,7 +350,7 @@ class StepStrip(Panel):
     def __init__(self, button):
         super().__init__()
         row = QHBoxLayout(self)
-        row.setContentsMargins(6, 6, 10, 6)
+        row.setContentsMargins(6, 7, 10, 7)
         row.setSpacing(4)
         group = QButtonGroup(self)
         self.cells = {}
@@ -323,7 +362,26 @@ class StepStrip(Panel):
             cell.hovered.connect(lambda on, cell=cell: self.hovered.emit(cell if on and not cell.isChecked() else None))
         row.addSpacing(4)
         row.addWidget(button)
+        self._clock = QTimer(self)
+        self._clock.setInterval(100)
+        self._clock.timeout.connect(self._tick)
         self.select(STEPS[0].id)
+
+    def show_photo(self, photo, live=False, running=False):
+        """Every module's state and time for one photo. `running`: it is being worked on now."""
+        for step in STEPS:
+            reports = [photo.steps[r]["status"] for r in step.reports] if photo and photo.steps else []
+            share = sum(status in ("done", "skipped") for status in reports) / max(1, len(reports))
+            self.cells[step.id].set_told(tell(step.id, photo), live, step_time(step, photo, running), share)
+        if any(cell.since is not None for cell in self.cells.values()):
+            self._clock.start()
+        else:
+            self._clock.stop()
+
+    def _tick(self):
+        for cell in self.cells.values():
+            if cell.since is not None:
+                cell.update()
 
     def select(self, step_id):
         self.cells[step_id].setChecked(True)

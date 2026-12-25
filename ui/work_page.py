@@ -14,12 +14,12 @@ from PySide6.QtWidgets import (
 from ui import motion
 from ui.motion import Tween
 from ui.step_previews import to_array
-from ui.backdrop import Backdrops
+from ui.backdrop import SKY, Backdrops
 from ui.style import T, sized
 from ui.widgets import icon_pixmap, paint_shadow, section_title
 
 MARGIN = 10                 # around and between the panels
-BAR_HEIGHT = 88
+BAR_HEIGHT = 98
 STAT_HEIGHT = 46
 NARROW, NARROWER, LOW = 1400, 1300, 770      # window sizes below which panels get smaller; text never does
 
@@ -327,10 +327,10 @@ class WorkPage(QWidget):
         self._backdrops, self._behind = Backdrops(), None
         photos.resized.connect(self.place)
 
-    def set_backdrop(self, key=None, picture=None):
+    def set_backdrop(self, key=None, picture=None, look=SKY):
         """The picture behind the photos, or the plain ground. `picture` is a function that returns it."""
         old = self._behind and self._behind[0]
-        self._behind = None if key is None else (key, picture)
+        self._behind = None if key is None else (key, picture, look)
         if key != old:
             self.update()
 
@@ -364,7 +364,7 @@ class WorkPage(QWidget):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor(T.CANVAS))
         if self._behind is not None:
-            behind = self._backdrops.get(self._behind[0], self.size() * self.devicePixelRatioF(), self._behind[1])
+            behind = self._backdrops.get(self._behind[0], self.size() * self.devicePixelRatioF(), *self._behind[1:])
             if behind is not None:
                 p.setRenderHint(QPainter.SmoothPixmapTransform)
                 p.drawPixmap(self.rect(), behind)

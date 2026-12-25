@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,8 +18,8 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from core import scheduler
 from core.prototype import find_frames
-from ui.main_window import MainWindow
-from ui.start_page import recent_shoots, shoot_name
+from ui.main_window import MainWindow, ScanWorker
+from ui.start_page import SIDE, TEXT_WIDTH, RecentRow, StartPage, recent_shoots, shoot_name
 from ui.style import T, apply_theme
 
 app = QApplication.instance() or QApplication([])
@@ -47,6 +48,10 @@ class RecentShootsTests(unittest.TestCase):
         shoots = recent_shoots(self.db)
         self.assertEqual([(s.folder.name, s.photos) for s in shoots], [("Four", 4), ("Three", 3), ("Two", 2)])
         self.assertEqual(shoots[0].picture.name, "p0_1.jpg")          # the middle exposure
+        with closing(scheduler.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE jobs SET status = 'pending' WHERE bracket_files LIKE '%Four%p0_%'")
+        self.assertEqual([RecentRow(s).count for s in recent_shoots(self.db)],
+                         ["4 photos, 3 finished", "3 photos, finished", "2 photos, finished"])
 
     def test_no_database_is_no_shoots_and_makes_no_file(self):
         self.assertEqual(recent_shoots(self.db), [])
@@ -92,7 +97,7 @@ class StartScreenTests(unittest.TestCase):
         w = self.window()
         row, = w.start_page.cards
         self.assertTrue(row.isVisible())
-        self.assertEqual((row.text(), row.count), ("House", "2 photos"))
+        self.assertEqual((row.text(), row.count), ("House", "2 photos, finished"))
         self.assertIsNotNone(row._pixmap)
         with patch.object(w, "scan"):
             row.click()
@@ -133,6 +138,52 @@ class StartScreenTests(unittest.TestCase):
         self.assertFalse(w.scan_page.isVisible())
         show(1, 1)
         self.assertEqual(w.scan_page.files.text(), "1 of 1 file read")
+
+    def test_the_start_pictures_never_reach_the_text(self):
+        page = StartPage()
+        self.assertFalse(any(picture.isNull() for picture in page._pictures))
+        for size in ((1440, 830), (1366, 630), (1140, 600), (1140, 1100), (3000, 1400)):
+            page.resize(*size)
+            places = page.places()
+            self.assertGreaterEqual(min(place.left() for place in places), SIDE + TEXT_WIDTH + 39)
+            self.assertTrue(all(0 <= place.top() and place.bottom() <= size[1] and place.right() < size[0] for place in places))
+
+    def test_frames_show_only_once_their_photo_is_complete(self):
+        """Three photos a minute apart: after each file, the scan knows only the photos that can't grow any more."""
+        start = datetime(2026, 1, 1)
+        frames = [{"path": self.dir / f"{n}_{k}.jpg", "timestamp": start + timedelta(minutes=n, seconds=k), "exposure": 0.01,
+                   "f_number": 2, "iso": 100, "bias": None, "lens": None, "damage": None} for n in range(3) for k in range(3)]
+        known, worker = [], None
+
+        def read_files(_folder, progress, found):
+            for n, frame in enumerate(frames):
+                progress(n, 9)
+                known.append(len(groups))
+                found.append(frame)
+            progress(9, 9)
+            return found
+        groups, worker = [], ScanWorker(self.dir)
+        worker.grouped.connect(lambda i, bracket: groups.append((i, bracket)))
+        with patch("ui.main_window.find_frames", read_files), patch("ui.main_window.desktop_jobs.lookup", return_value=[]):
+            worker.run()
+        self.assertEqual(known, [0, 0, 0, 0, 1, 1, 1, 2, 2])            # the last photo only when everything is read
+        self.assertEqual(groups, [(0, frames[:3]), (1, frames[3:6])])
+
+    def test_scan_places_stay_empty_until_their_frames_are_read(self):
+        w = self.window()
+        page = w.scan_page
+        page.start("x")
+        self.assertEqual(page.found.photos, [None] * 5)
+        w.pages.setCurrentWidget(page)
+        image = QImage(9, 16, QImage.Format_RGB888)
+        image.fill(QColor(255, 0, 0))
+        page.resize(1440, 830)
+        page.show_found([[image] * 3, None])
+        app.processEvents()
+        shown = page.found.grab().toImage()
+        column = (page.found.width() - 26 * 4) / 5
+        self.assertEqual(shown.pixelColor(10, 30).name(), "#ff0000")
+        self.assertEqual(shown.pixelColor(round(column + 26 + 10), 30).name(), T.PANEL.lower())
 
     def test_cancel_ends_the_scan_and_goes_back_to_the_start_page(self):
         folder, w = self.shoot(), self.window()

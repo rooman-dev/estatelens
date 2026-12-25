@@ -3,7 +3,7 @@ ui/style.py — EstateLens visual theme: design tokens, Qt palette and styleshee
 
 Contains ONLY colours, fonts and a Qt stylesheet (QSS). Zero processing logic lives here.
 
-Look (docs/ui/design/estatelens_final.html): near-black ground, dark grey panels with slightly
+Look (docs/ui/design/estatelens_final.html, then docs/ui/built/v2_*.png): near-black ground, dark grey panels with slightly
 rounded corners, white for whatever is selected. Green, yellow and red are only for the state of a
 photo; the gradient is only for the AI tag. Text colours meet WCAG AA contrast (4.5:1);
 tests/test_ui_widgets.py checks.
@@ -135,8 +135,9 @@ QMenu::separator {{ height: 1px; background: #383A40; margin: 6px 0; }}
 
 /* ---------- Text ---------- */
 QLabel#SectionTitle {{ font-size: {pt(15)}pt; font-weight: 600; }}
-#StartTitle {{ font-size: {pt(40)}pt; font-weight: 600; }}
-#StartLine {{ color: {T.TEXT_2}; font-size: {pt(15)}pt; }}
+#StartTitle {{ font-size: {pt(50)}pt; font-weight: 600; }}
+#ScanTitle {{ font-size: {pt(44)}pt; font-weight: 600; }}
+#StartLine {{ color: {T.TEXT_2}; font-size: {pt(16)}pt; }}
 #StepTitle {{ font-size: {pt(21)}pt; font-weight: 600; }}
 #FactName, #ModuleLabel, #StatText, #CountLabel, #PhotoCount {{ color: {T.TEXT_2}; }}
 #PhotoCount {{ font-size: {pt(14)}pt; }}

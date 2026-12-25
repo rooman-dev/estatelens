@@ -69,7 +69,7 @@ from core.preflight import bracket_bytes, check_output
 from core.truevertical import Turn, hand_note
 from core.prototype import (
     BRACKET_SIZE, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, TIFF_EXTS, brightness, describe_exposure,
-    bracket_warnings, enhance, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
+    bracket_warnings, enhance, enhance_and_save, exposure_order, find_frames, has_timestamps, fuse_to_image, group_brackets, is_jpeg_only,
     is_own_output, pair_stem, unsupported_warning,
 )
 from processing import aeroswap, datashield, tonesync, scenesense, sky_presets
@@ -85,6 +85,7 @@ from ui.sky_gallery import SkyGallery
 from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
 from ui.manual_controls import Choice, Control, Removal, StepTools
 from ui.motion import Toast, fade_window_in
+from ui.backdrop import PHOTO, SKY
 from ui.start_page import TILES, RecentSignals, RecentTask, ScanPage, StartPage, shoot_name
 from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_preview, to_array, to_qimage
 from ui.style import T, apply_theme, dark_title_bar
@@ -232,6 +233,7 @@ def load_thumbnail(path, long_edge=THUMB_LONG_EDGE):
 
 class PreviewSignals(QObject):
     frames = Signal(int, int, object, object)
+    early = Signal(int, int, object, object, object)        # while scanning: also the bracket itself
     full = Signal(object, object, str)
 
 
@@ -573,6 +575,7 @@ class ScanWorker(QObject):
     """Finds files and groups them into brackets."""
 
     read = Signal(int, int)                 # photo files read so far, all photo files
+    grouped = Signal(int, object)           # one of the first photos has all its frames: its number, its bracket
     recovery = Signal(object)
     subfolders = Signal(object)             # [(folder, photo count)] when only its subfolders have photos
     finished = Signal(object, object, str)  # brackets, warnings, error message ("" if none)
@@ -582,18 +585,26 @@ class ScanWorker(QObject):
         self.folder = folder
         self.frames_per_bracket = frames_per_bracket   # used only for files without EXIF timestamps
         self.cancelled = False              # set by the window; the scan stops after the current file
+        self._frames, self._grouped = [], 0
 
     def on_file_read(self, read, total):
         if self.cancelled:
             raise ScanCancelled
         self.read.emit(read, total)
+        good = [frame for frame in self._frames if not frame["damage"]]
+        if self._grouped < TILES and good and has_timestamps(good):
+            # The last photo may still get another frame; the ones before it have theirs.
+            brackets, _warnings = group_brackets(good, self.frames_per_bracket)
+            for i in range(self._grouped, min(TILES, len(brackets) - 1)):
+                self.grouped.emit(i, brackets[i])
+                self._grouped = i + 1
 
     @Slot()
     def run(self):
         try:
             unsupported = unsupported_warning(self.folder)
             skipped = [unsupported] if unsupported else []
-            frames = find_frames(self.folder, self.on_file_read)
+            frames = find_frames(self.folder, self.on_file_read, self._frames)
             if not frames:
                 inside = photo_subfolders(self.folder)
                 if inside:
@@ -632,11 +643,12 @@ class QualityTask(QRunnable):
         self.paths = [f["path"] for f in bracket]
 
     def run(self):
+        start = time.perf_counter()
         try:
             result = check_bracket(self.paths)
         except Exception as e:               # a fault in the check must not stop a good bracket
             result = {"verdict": "warn", "reasons": [f"The quality check failed: {plain_error(e)}"], "metrics": {}}
-        self.signals.checked.emit(self.generation, self.index, result)
+        self.signals.checked.emit(self.generation, self.index, {**result, "secs": time.perf_counter() - start})
 
 
 class SliderCache:
@@ -1401,6 +1413,8 @@ class MainWindow(QMainWindow):
         self._signals = PreviewSignals()
         self._signals.frames.connect(self.on_frames_ready)
         self._signals.full.connect(self.on_detail_ready)
+        self._signals.early.connect(self.on_early_frames)
+        self._early = {}              # while scanning: photo number -> (its bracket, pictures, size)
         self._shown = None
         self._thumb_signals = ThumbnailSignals()   # no parent: a task finishing after close still has it
         self._thumb_signals.ready.connect(self.on_thumbnail_ready)
@@ -1579,6 +1593,7 @@ class MainWindow(QMainWindow):
         self.suggestion_button.clicked.connect(self.apply_suggestion)
         self.process_button = AnimatedButton("Process all", variant="primary", trailing=None)
         self.process_button.setObjectName("PrimaryButton")
+        self.process_button.setFixedHeight(82)
         self.process_button.setToolTip("Merge, straighten and export every photo with the options of each step.")
         self.process_button.setEnabled(False)
         self.progress = ProgressBar()
@@ -1969,7 +1984,7 @@ class MainWindow(QMainWindow):
 
     def update_backdrop(self):
         """Sky stands on the chosen sky, Scene on the photo it is about, every other page on the plain ground."""
-        key = picture = None
+        key, picture, look = None, None, SKY
         if self._step == "sky":
             tile = self.sky_gallery.currentItem()
             if tile is not None:
@@ -1977,8 +1992,8 @@ class MainWindow(QMainWindow):
         elif self._step == "scene":
             image = self.before_pane.picture() or self._thumbs.get(self._preview_wanted)
             if image is not None:
-                key, picture = image.cacheKey(), lambda: image
-        self.work.set_backdrop(key, picture)
+                key, picture, look = image.cacheKey(), lambda: image, PHOTO
+        self.work.set_backdrop(key, picture, look)
 
     def refresh_readouts(self):
         """The histogram, zoom and size of what is on screen now."""
@@ -2021,8 +2036,10 @@ class MainWindow(QMainWindow):
 
     def set_input(self, folder):
         self.input_dir = folder
+        self._early = {}
         self.scan_page.start(shoot_name(folder))
         self.pages.setCurrentWidget(self.scan_page)
+        self.scan_page.setFocus()           # not on Cancel
         self.input_label.setText(str(folder))
         folder = Path(folder)
         self.setWindowTitle(f"{shoot_name(folder)} - EstateLens")
@@ -2043,13 +2060,33 @@ class MainWindow(QMainWindow):
         else:
             self.close_shoot()
 
+    @Slot(int, object)
+    def on_grouped(self, index, bracket):
+        """The scan has all frames of one of the first photos: read their small pictures while it goes on."""
+        generation, signals = self._thumb_generation, self._signals
+        middle = bracket[len(bracket) // 2]["path"]
+        self._frame_pool.start(lambda: signals.early.emit(generation, index, bracket, load_frames(bracket), raw_size(middle)))
+
+    @Slot(int, int, object, object, object)
+    def on_early_frames(self, generation, index, bracket, images, size):
+        if generation == self._thumb_generation and self.pages.currentWidget() is self.scan_page:
+            self._early[index] = bracket, images, size
+            self.show_frames_found(TILES, {i: early[:2] for i, early in self._early.items()})
+
+    def show_frames_found(self, places, read):
+        """`read`: photo number -> (its bracket, the pictures of its frames). They stand from dark to bright."""
+        self.scan_page.show_found([[image for image, _label in frame_labels(*read[i], None)] if i in read else None
+                                   for i in range(places)])
+
     def show_scan(self):
-        """The photos found so far. The page closes by itself once the first ones have their pictures."""
+        """The photos found, with their frames as they are read. The page closes by itself once the first ones are there."""
         if self.pages.currentWidget() is not self.scan_page:
             return
         first = range(min(TILES, len(self.brackets)))
-        self.scan_page.show_found([QPixmap.fromImage(self._thumbs[i]) if i in self._thumbs else None for i in first])
-        if all(i in self._thumbs or i in self._thumb_failed for i in first) or not self._checks_left:
+        for i in first:
+            self.request_frames(i)
+        self.show_frames_found(len(first), {i: (self.brackets[i], self._frame_cache[i]) for i in first if i in self._frame_cache})
+        if all(i in self._frame_cache for i in first) or not self._checks_left:
             self.pages.setCurrentWidget(self.work)
             self.list.setFocus()
 
@@ -2146,6 +2183,10 @@ class MainWindow(QMainWindow):
         self.progress.setValue(0)
         self.status.setText("Checking the photos…" if brackets else
                             self.subfolder_label.text() if self.subfolder_buttons else "Nothing to process.")
+        for i, (early, images, size) in self._early.items():
+            if i < len(brackets) and early == brackets[i]:
+                self._frame_cache[i], self._raw_sizes[i] = images, size
+        self._early = {}
         self.start_quality_checks()
         self.scan_page.show_count(len(brackets))
         self.show_scan()
@@ -3371,6 +3412,7 @@ class MainWindow(QMainWindow):
         self._raw_sizes[index] = size
         while len(self._frame_cache) > 20:
             self._frame_cache.popitem(last=False)
+        self.show_scan()
         if index == self._preview_wanted:
             self.render_step()
 
@@ -3435,6 +3477,7 @@ class MainWindow(QMainWindow):
         if quality is not None:
             photo.quality = quality["verdict"], plain_reasons(quality)
             photo.ev_spread = quality["metrics"].get("ev_spread")
+            photo.check_secs = quality.get("secs")
         photo.steps = record["steps"] if record else None
         photo.earlier = index in self.results and record is None
         photo.warnings = self._run_warnings.get(index, [])
@@ -3691,8 +3734,8 @@ class MainWindow(QMainWindow):
         if photo is not None:
             self.request_thumbnail(index)
         live = self._run_active and index is not None and index == self._live_index
-        for step in STEPS:
-            self.strip.cells[step.id].set_told(tell(step.id, photo), live)
+        again = next((worker for worker in (self._post_worker, self._sky_worker) if worker is not None), None)
+        self.strip.show_photo(photo, live, live or index is not None and getattr(again, "index", None) == index)
         self.panel.show_step(self._step, self.strip.cells[self._step].told)
         self.panel.set_note(self.warnings_about(index))
         self.follow_button.setVisible(self._run_active and not self._refusing_one)
@@ -3962,6 +4005,7 @@ class MainWindow(QMainWindow):
 
         if isinstance(worker, ScanWorker):
             worker.read.connect(self.scan_page.show_read)
+            worker.grouped.connect(self.on_grouped)
             worker.recovery.connect(self.remember_run)
             worker.subfolders.connect(self.offer_subfolders)
             worker.finished.connect(self.on_pipeline_reset)

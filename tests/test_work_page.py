@@ -18,7 +18,7 @@ from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 from core import manual, scheduler  # noqa: E402
 from processing import sky_presets  # noqa: E402
 from ui.main_window import FuseSettings, FuseWorker, MainWindow  # noqa: E402
-from ui.backdrop import Backdrops  # noqa: E402
+from ui.backdrop import PHOTO, Backdrops  # noqa: E402
 from ui.sky_gallery import thumbnail  # noqa: E402
 from ui.step_previews import to_array, to_qimage  # noqa: E402
 from ui.steps import STEPS, Photo, Told  # noqa: E402
@@ -359,6 +359,42 @@ class WorkPageTests(unittest.TestCase):
             made = to_array(Backdrops().get(name, QSize(1437, 869), lambda image=image: image).toImage())
             self.assertGreaterEqual((grey + 0.05) / (light(made).max() + 0.05), 4.5, name)
             self.assertGreater(made.max(), 25, name)                # dark, but not simply black
+        lamp = np.full((160, 90, 3), 90, np.uint8)                  # Scene: a grey room with a white lamp
+        lamp[20:50, 30:60] = 255
+        for name, image in {**skies, "all white": picture(90, 60, 255), "lamp": to_qimage(lamp)}.items():
+            made = to_array(Backdrops().get(name, QSize(1437, 869), lambda image=image: image, PHOTO).toImage())
+            self.assertGreaterEqual((grey + 0.05) / (light(made).max() + 0.05), 4.5, name)
+        self.assertGreater(np.median(made), 25)                     # the lamp does not make the rest black
+
+    def test_every_module_shows_its_real_time_or_nothing(self):
+        w, clock = self.w, self.w.strip._clock
+        w.brackets = [[{"path": Path(f"{i}.jpg"), "exposure": 1, "f_number": 4, "iso": 100}] for i in range(2)]
+        w.bracket_items = [w.add_item(f"Photo {i + 1}  (1/50)", index=i) for i in range(2)]
+        w._quality[0] = {"verdict": "ok", "reasons": [], "metrics": {}, "secs": 0.4}
+        texts = lambda: {name: cell.time_text() for name, cell in w.strip.cells.items() if cell.time_text()}
+        w.list.setCurrentItem(w.bracket_items[0])
+        self.assertEqual(texts(), {"check": "0.4 s"})               # nothing else was measured yet
+        w._run_indices = [0]
+        w.on_pipeline_run_queued([0])
+        with patch("ui.main_window.time.perf_counter", return_value=100.0):
+            w.on_pipeline_started(0)
+            w.on_step_changed(0, "align", "running", "")
+        with patch("ui.main_window.time.perf_counter", return_value=102.0):
+            w.on_step_changed(0, "align", "done", "frames line up")
+            w.on_step_changed(0, "merge", "running", "")
+        with patch("ui.steps.time.perf_counter", return_value=103.5):
+            self.assertEqual(texts(), {"check": "0.4 s", "merge": "3.5 s"})
+        self.assertTrue(clock.isActive())
+        self.assertEqual(w.strip.cells["merge"].share, 0.5)         # lined up, not merged yet
+        w.list.setCurrentItem(w.bracket_items[1])                   # another photo has no clock
+        self.assertEqual((texts(), clock.isActive()), ({}, False))
+        w.list.setCurrentItem(w.bracket_items[0])
+        with patch("ui.main_window.time.perf_counter", return_value=104.0):
+            w.on_step_changed(0, "merge", "done", "3 exposures merged")
+            w.on_step_changed(0, "tone", "skipped", "off")
+        w.on_pipeline_run_finished()
+        self.assertEqual(texts(), {"check": "0.4 s", "merge": "4.0 s"})     # Match was off: no time
+        self.assertFalse(clock.isActive())
 
     def test_exposures_and_check_show_the_size_of_the_camera_files(self):
         w = self.w
