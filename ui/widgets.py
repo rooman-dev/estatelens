@@ -325,7 +325,7 @@ class ToggleSwitch(QCheckBox):
         stretch = 5 * self._press.value
         kx = x + 3 + (self.TRACK_W - d - 6) * self._pos - stretch * self._pos
         p.setPen(Qt.NoPen)
-        p.setBrush(blend(T.TEXT_2, T.ACCENT_INK, self._pos))      # dark knob on gold
+        p.setBrush(blend(T.TEXT_2, T.ACCENT_INK, self._pos))      # dark knob on white
         p.drawRoundedRect(QRectF(kx, y + 3, d + stretch, d), d / 2, d / 2)
 
 
@@ -422,6 +422,10 @@ class AnimatedButton(QPushButton):
         p.setPen(QPen(border, 1) if border is not None else Qt.NoPen)
         p.setBrush(fill)
         p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), T.RADIUS, T.RADIUS)
+        if self.isChecked():
+            p.setPen(QPen(QColor(T.ACCENT), 1))
+            p.setBrush(QColor(T.ACCENT_SOFT))
+            p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), T.RADIUS, T.RADIUS)
         if self.hasFocus():
             p.setPen(QPen(text, 1))
             p.setBrush(Qt.NoBrush)
@@ -675,10 +679,11 @@ class BracketDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option, index):
         room = self.parent().room() if isinstance(self.parent(), BracketList) else option.rect.width() or 300
-        if self._parse(index)["kind"] != "header":
+        row = self._parse(index)
+        if row["kind"] != "header":
             return QSize(room, 34)
         width = room // max(1, room // self.CELL)
-        return QSize(width, round((width - 14) * self.PICTURE) + 74)
+        return QSize(width, round((width - 14) * self.PICTURE) + 56 + 18 * len(self._lines(row)))
 
     def helpEvent(self, event, view, option, index):
         if event is not None and index.isValid():
@@ -735,11 +740,13 @@ class BracketDelegate(QStyledItemDelegate):
         p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter,
                    QFontMetrics(title).elidedText(row["title"], Qt.ElideRight, int(width - state_w - 6)))
 
-        text, colour = self._line(row)
         p.setFont(small)
-        p.setPen(QColor(colour))
-        p.drawText(line.translated(0, 18), Qt.AlignLeft | Qt.AlignVCenter,
-                   QFontMetrics(small).elidedText(text, Qt.ElideRight, int(width)))
+        for number, (text, colour) in enumerate(self._lines(row), 1):
+            p.setPen(QColor(colour))
+            text = text.lstrip("⚠ ")
+            text = text[:1].upper() + text[1:]
+            p.drawText(line.translated(0, 18 * number), Qt.AlignLeft | Qt.AlignVCenter,
+                       QFontMetrics(small).elidedText(text, Qt.ElideRight, int(width)))
         if row["scene"]:
             tag = self._scene_rect(cell)
             p.setPen(QColor(T.TEXT_2))
@@ -767,20 +774,22 @@ class BracketDelegate(QStyledItemDelegate):
     }
 
     @staticmethod
-    def _line(row):
-        """The one line under the name, and its colour: what the user should know first."""
+    def _lines(row):
+        """The lines under the name, with their colours: one, or two when a photo has both a
+        quality warning and a sky or slider note, so that neither hides the other."""
         if row["current"]:
-            return row["current"], T.TEXT
+            return [(row["current"], T.TEXT)]
         if row["state"] in ("failed", "skipped"):
-            return row["detail"], T.DANGER
-        if row["state"] == "problem":
-            return row["detail"], T.WARNING
+            return [(row["detail"], T.DANGER)]
+        lines = []
         if row["note"]:
-            return row["note"], T.TEXT if row["note"] == UPDATING else T.WARNING
-        for text in (row["detail"], row["sub"]):
-            if text.startswith("⚠"):
-                return text, T.WARNING
-        return row["sub"].strip("()"), T.TEXT_2
+            lines.append((row["note"], T.TEXT if row["note"] == UPDATING else T.WARNING))
+        if row["state"] == "problem":
+            return [(row["detail"], T.WARNING)] + lines
+        warning = next((text for text in (row["detail"], row["sub"]) if text.startswith("⚠")), None)
+        if warning:
+            lines.append((warning, T.WARNING))
+        return lines or [(row["sub"].strip("()"), T.TEXT_2)]
 
     def _paint_notice(self, p, rect, row, base):
         colour = T.WARNING if row["kind"] == "warning" else T.DANGER

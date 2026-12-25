@@ -259,7 +259,7 @@ class CompareCanvas(QWidget):
         tag_font = label_font(12, self.font())
         fm = QFontMetrics(tag_font)
         p.setFont(tag_font)
-        for text, left in (("BEFORE", True), ("AFTER", False)):
+        for text, left in (("Before", True), ("After", False)):
             w = fm.horizontalAdvance(text) + 22
             tag = QRectF(frame.left() + 14 if left else frame.right() - 14 - w, frame.top() + 14, w, 26)
             room = (x - tag.right()) if left else (tag.left() - x)
@@ -271,22 +271,17 @@ class CompareCanvas(QWidget):
             back.setAlphaF(0.78)
             p.setPen(Qt.NoPen)
             p.setBrush(back)
-            p.drawRoundedRect(tag, 13, 13)
+            p.drawRoundedRect(tag, T.RADIUS, T.RADIUS)
             p.setPen(QColor(T.TEXT if left else T.ACCENT_TEXT))
             p.drawText(tag, Qt.AlignCenter, text)
         p.setOpacity(1.0)
 
         # The divider and its handle.
-        shadow = QColor(0, 0, 0, 90)
-        p.setPen(QPen(shadow, 4))
-        p.drawLine(QPointF(x, frame.top()), QPointF(x, frame.bottom()))
         p.setPen(QPen(QColor(T.TEXT), 2))
         p.drawLine(QPointF(x, frame.top()), QPointF(x, frame.bottom()))
         r = 19 + 2 * self._hover.value
         c = QPointF(x, frame.center().y())
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(0, 0, 0, 80))
-        p.drawEllipse(QPointF(c.x(), c.y() + 2), r + 1, r + 1)
         p.setBrush(QColor(T.ACCENT))
         p.drawEllipse(c, r, r)
         p.setPen(QPen(QColor(T.ACCENT_INK), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
@@ -304,7 +299,7 @@ class CompareCanvas(QWidget):
 
 
 class _Card(QWidget):
-    """The popup's panel: a rounded, raised surface with a soft shadow."""
+    """The popup's panel: black, with a line around it."""
 
     def paintEvent(self, _event):
         p = QPainter(self)
@@ -312,7 +307,7 @@ class _Card(QWidget):
         r = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         p.setPen(QPen(QColor(T.BORDER_STRONG), 1))
         p.setBrush(QColor(T.PANEL))
-        p.drawRoundedRect(r, 20, 20)
+        p.drawRoundedRect(r, T.RADIUS, T.RADIUS)
 
 
 class CompareDialog(QDialog):
@@ -343,7 +338,7 @@ class CompareDialog(QDialog):
         # Set in the stylesheet: the app-wide QSS font-size would override a QFont set in code.
         families = ", ".join(f'"{f}"' for f in T.FONT_DISPLAY)
         self.title_label.setStyleSheet(f"color: {T.TEXT}; background: transparent; font-family: {families}; "
-                                       f"font-size: 20px; font-weight: 800; letter-spacing: -0.4px;")
+                                       f"font-size: 18px; font-weight: 600;")
         self.subtitle_label = QLabel(subtitle)
         self.subtitle_label.setStyleSheet(f"color: {T.TEXT_2}; background: transparent; font-size: 12px;")
         self.close_button = AnimatedButton("Close", variant="tool")

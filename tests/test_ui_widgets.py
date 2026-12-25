@@ -56,6 +56,15 @@ class BracketRowTests(unittest.TestCase):
         row = parse("Bracket 1  (?)  — ⚠ some_long_file.jpg · web copy failed: disk full", 0)
         self.assertTrue(row["detail"].startswith("⚠ web copy failed"))
 
+    def test_a_sky_note_does_not_hide_a_quality_warning(self):
+        both = parse("Bracket 1  (0 EV)  — ✓ ⚠ 2 of 3 frames may not line up · a.jpg · sky kept: scene unsure", 0)
+        lines = [text for text, _colour in BracketDelegate._lines(both)]
+        self.assertEqual(len(lines), 2)
+        self.assertIn("scene unsure", lines[0])
+        self.assertIn("may not line up", lines[1])
+        plain = parse("Bracket 1  (0 EV)  — ✓ a.jpg", 0)
+        self.assertEqual(len(BracketDelegate._lines(plain)), 1)
+
     def test_reason_for_keeping_an_outdoor_sky_gets_its_own_line(self):
         note = "sky kept: mask unsure around trees (51%)"
         row = parse(f"Bracket 4  (1/50 ISO97)  — ✓ long_fused.jpg · level · {note} · web ✓", 3)
