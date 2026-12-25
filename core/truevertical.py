@@ -14,6 +14,7 @@ original aspect ratio that contains no empty warp border.
 """
 
 import math
+from dataclasses import dataclass, replace
 from itertools import combinations
 
 import cv2
@@ -353,11 +354,31 @@ def estimate_correction(image, focal_px=None):
     return diag
 
 
+def _rotation_warp(rotation, w, h, cx, cy, focal_px):
+    """(homography, (width, height)) that turns the camera by `rotation` and crops the empty edges."""
+    k = np.diag([focal_px, focal_px, 1.0])
+    h_full = _translation(cx, cy) @ k @ rotation @ np.linalg.inv(k) @ _translation(-cx, -cy)
+
+    corners = np.array([[0, 0, 1], [w - 1, 0, 1], [w - 1, h - 1, 1], [0, h - 1, 1]], float).T
+    warped = h_full @ corners
+    if np.any(warped[2] <= 0):
+        raise ValueError("warp sends image corners behind the camera")
+    quad = (warped[:2] / warped[2]).T
+
+    rect = _largest_rect(quad, w / h)
+    if rect is None:
+        raise ValueError("no valid crop")
+    rcx, rcy, half_w = rect
+    out_w = int(2 * half_w) - 2 * CROP_MARGIN_PX
+    out_h = int(out_w * h / w)
+    return _translation(-(rcx - out_w / 2), -(rcy - out_h / 2)) @ h_full, (out_w, out_h)
+
+
 def _estimate_once(image, focal_px):
     h, w = image.shape[:2]
     diag = {"applied": False, "reason": None, "focal_px": focal_px, "candidate_lines": 0, "before": None,
             "inlier_lines": 0, "correction_deg": None, "homography": None, "output_size": None,
-            "crop_area_frac": None, "fit_residual_deg": None, "stability_deg": None}
+            "crop_area_frac": None, "fit_residual_deg": None, "stability_deg": None, "rotation": None}
 
     segs = detect_vertical_segments(image)
     diag["candidate_lines"] = len(segs)
@@ -377,7 +398,7 @@ def _estimate_once(image, focal_px):
 
     vp_centered = np.array([vp[0] * norm, vp[1] * norm, vp[2]])
     rotation, correction_deg = _rotation_to_vertical(vp_centered, focal_px)
-    diag["correction_deg"] = correction_deg
+    diag["correction_deg"], diag["rotation"] = correction_deg, rotation
     if correction_deg > MAX_CORRECTION_DEG:
         diag["reason"] = f"correction too large ({correction_deg:.1f} deg); likely wrong lines"
         return diag
@@ -390,30 +411,17 @@ def _estimate_once(image, focal_px):
         diag["reason"] = "already vertical"
         return diag
 
-    k = np.diag([focal_px, focal_px, 1.0])
-    h_full = _translation(cx, cy) @ k @ rotation @ np.linalg.inv(k) @ _translation(-cx, -cy)
-
-    corners = np.array([[0, 0, 1], [w - 1, 0, 1], [w - 1, h - 1, 1], [0, h - 1, 1]], float).T
-    warped = h_full @ corners
-    if np.any(warped[2] <= 0):
-        diag["reason"] = "warp sends image corners behind the camera"
+    try:
+        homography, (out_w, out_h) = _rotation_warp(rotation, w, h, cx, cy, focal_px)
+    except ValueError as e:
+        diag["reason"] = str(e)
         return diag
-    quad = (warped[:2] / warped[2]).T
-
-    rect = _largest_rect(quad, w / h)
-    if rect is None:
-        diag["reason"] = "no valid crop"
-        return diag
-    rcx, rcy, half_w = rect
-    out_w = int(2 * half_w) - 2 * CROP_MARGIN_PX
-    out_h = int(out_w * h / w)
     crop_frac = out_w * out_h / (w * h)
     diag["crop_area_frac"] = crop_frac
     if crop_frac < MIN_CROP_FRAC:
         diag["reason"] = f"crop would keep only {crop_frac:.0%} of the image"
         return diag
 
-    homography = _translation(-(rcx - out_w / 2), -(rcy - out_h / 2)) @ h_full
     inlier_segs = segs[inliers]
     ends = np.vstack([np.column_stack([inlier_segs[:, 0:2], np.ones(len(inlier_segs))]),
                       np.column_stack([inlier_segs[:, 2:4], np.ones(len(inlier_segs))])]).T
@@ -476,6 +484,72 @@ def _correct_like(image, focal_px, small):
     diag.update(homography=homography, output_size=(out_w, int(out_w * h / w)))
     return cv2.warpPerspective(image, homography, diag["output_size"], flags=cv2.INTER_CUBIC,
                                borderMode=cv2.BORDER_REPLICATE), diag
+
+
+# ------------------------------------------------------------ an angle set by hand
+
+@dataclass(frozen=True)
+class Turn:
+    """What the automatic step did to one photo, and the direction an angle set by hand turns it in.
+
+    `angle` is positive when it opens the photo at the top, which is what a camera tilted up needs.
+    """
+    angle: float = 0.0                  # 0 if the photo was left alone
+    axis: tuple = (1.0, 0.0, 0.0)       # a plain up/down tilt unless the photo's own lines say more
+    focal: float = DEFAULT_FOCAL_FRAC   # as a share of the long side, so it fits any size of the photo
+    homography: object = None
+    output_size: object = None
+    note: str = "no perspective"        # what the automatic step reported
+
+    @classmethod
+    def of(cls, diag, shape):
+        focal = float(diag.get("focal_px") or DEFAULT_FOCAL_FRAC * max(shape[:2])) / max(shape[:2])
+        if not diag["applied"] or diag.get("rotation") is None:
+            return cls(focal=focal)
+        vector = cv2.Rodrigues(diag["rotation"])[0].ravel()
+        angle = float(np.linalg.norm(vector)) * (1 if vector[0] >= 0 else -1)
+        return cls(math.degrees(angle), tuple(float(v) for v in vector / angle), focal,
+                   diag["homography"], diag["output_size"])
+
+    def automatic(self, image):
+        """The automatic result again, from the same picture."""
+        if self.homography is None:
+            return image
+        return cv2.warpPerspective(image, self.homography, self.output_size, flags=cv2.INTER_CUBIC,
+                                   borderMode=cv2.BORDER_REPLICATE)
+
+    def by_hand(self, image, angle):
+        """`image` turned by `angle` degrees. Works for any size, also when the automatic step declined."""
+        if abs(angle) < MIN_CORRECTION_DEG / 2:
+            return image
+        h, w = image.shape[:2]
+        rotation = cv2.Rodrigues(np.array(self.axis) * math.radians(angle))[0]
+        homography, size = _rotation_warp(rotation, w, h, (w - 1) / 2, (h - 1) / 2, self.focal * max(h, w))
+        return cv2.warpPerspective(image, homography, size, flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+
+
+def hand_note(angle):
+    """The step's report for an angle set by hand, in the form of the automatic one."""
+    if abs(angle) < MIN_CORRECTION_DEG / 2:
+        return "no perspective (set to 0 by hand)"
+    return f"perspective {angle:.1f} deg by hand"
+
+
+def straighten(image, focal_px=None, lines_from=None, angle=None, info=None, correct=None):
+    """The pipeline step: correct the photo, or turn it by `angle` if that was set by hand.
+
+    Returns (image, note). `info["turn"]`, if a dict is given, gets the Turn either way.
+    """
+    small = () if lines_from is None else (lines_from,)
+    out, diag = (correct or correct_perspective_with_diagnostics)(image, focal_px, *small)
+    note = (f"perspective {diag['correction_deg']:.1f} deg"
+            if diag["applied"] else f"no perspective ({diag['reason']})")
+    turn = replace(Turn.of(diag, image.shape), note=note)
+    if info is not None:
+        info["turn"] = turn
+    if angle is not None:
+        return turn.by_hand(image, angle), hand_note(angle)
+    return out, note
 
 
 def correct_perspective(image, focal_px=None):

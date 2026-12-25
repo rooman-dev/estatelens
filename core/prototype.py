@@ -21,7 +21,7 @@ import numpy as np
 import rawpy
 
 from core.image_io import imread_any, write_image
-from core.truevertical import correct_perspective_with_diagnostics, line_picture
+from core.truevertical import line_picture, straighten
 from processing import lumamerge
 
 RAW_EXTS = {".cr2", ".nef", ".arw", ".dng", ".orf", ".srw"}
@@ -510,15 +510,18 @@ def enhance(img, clahe_clip=CLAHE_CLIP, saturation=SATURATION):
     return img
 
 
-def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=None, progress=None, preview=None):
+def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=None, progress=None, preview=None,
+                  *, angle=None, info=None):
     """Decode, align, fuse and straighten one bracket, before any post-processing.
 
     Returns (RGB uint8 image, note about the perspective step or None). The image is
     what enhance_and_save() takes, so callers can keep it and re-apply contrast and
     saturation without fusing again. `progress` is as in prepare_frames(). `preview`, if given, is called
     as preview(step, image) after the merge and after a straightening; it must not change the image.
+    `angle` straightens by that many degrees instead of automatically; `info`, a dict, gets the "turn".
     """
-    info = {}
+    info = {} if info is None else info
+    do_perspective = do_perspective or angle is not None
     images = prepare_frames(bracket, half_size, do_align, warnings, progress, info)
     _report(progress, "merge", "running", f"{len(images)} exposures")
     lines_from = line_picture(images) if do_perspective else None
@@ -533,11 +536,9 @@ def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=No
         # truevertical only uses the image for grayscale edge detection and a
         # channel-agnostic warp, so it is happy with RGB. It declines images it
         # cannot correct and returns them unchanged; say so instead of going quiet.
-        out, diag = correct_perspective_with_diagnostics(out, info.get("focal_px"), lines_from)
-        note = (f"perspective {diag['correction_deg']:.1f} deg"
-                if diag["applied"] else f"no perspective ({diag['reason']})")
+        out, note = straighten(out, info.get("focal_px"), lines_from, angle, info)
         _report(progress, "straighten", "done", note)
-        if preview and diag["applied"]:
+        if preview and note.startswith("perspective"):
             preview("straighten", out)
     else:
         _report(progress, "straighten", "skipped", "off")

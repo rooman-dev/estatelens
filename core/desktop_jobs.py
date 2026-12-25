@@ -132,10 +132,10 @@ def queue(conn, brackets, indices, out_dir, options, saved=None, manual=None):
 
 
 def record_result(conn, job_id, group, scene, actual_half, memory_note, warnings, error,
-                  confidence=None, corrected=False):
+                  confidence=None, corrected=False, auto_angle=None):
     """Retain the scene group for shoot-wide tone matching after an interruption."""
     row = conn.execute("SELECT settings FROM jobs WHERE job_id = ?", (job_id,)).fetchone()
     snapshot = dict(json.loads(row["settings"]), group=group, scene=scene, actual_half=actual_half,
-                    confidence=confidence, corrected=corrected)
+                    confidence=confidence, corrected=corrected, auto_angle=auto_angle)
     scheduler.set_status(conn, job_id, "failed" if error else "complete", error=error,
                          settings=json.dumps(snapshot), memory_note=memory_note, warnings=warnings or None)

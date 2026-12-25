@@ -10,7 +10,10 @@ from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from core import manual
+import cv2
+import numpy as np
+
+from core import manual, truevertical
 from core.image_io import WriteError
 from core.staged import StagedOutput
 from tests.test_honest_failures import FULL, RunTests as _RunTests
@@ -40,6 +43,38 @@ class ValueTests(unittest.TestCase):
         shoot["colour"]["saturation"] = 1.4
         self.assertEqual(manual.shoot_values(manual.shoot_options(shoot)), shoot)
         self.assertEqual(manual.shoot_values({}), manual.defaults())
+
+
+class TurnTests(unittest.TestCase):
+    """An angle set by hand turns the photo the way the automatic step would."""
+
+    def corridor(self):
+        image = np.full((900, 600, 3), 90, np.uint8)
+        for x in range(60, 600, 60):                        # walls that lean in towards the top
+            cv2.line(image, (x, 899), (int(300 + (x - 300) * 0.8), 0), (230, 230, 230), 5)
+        return image
+
+    def test_the_automatic_angle_by_hand_gives_the_automatic_picture(self):
+        image, info = self.corridor(), {}
+        auto, note = truevertical.straighten(image, 700, info=info)
+        turn = info["turn"]
+        self.assertTrue(note.startswith("perspective"), note)
+        self.assertGreater(turn.angle, 1)                   # leaning in at the top is a positive tilt
+        np.testing.assert_array_equal(turn.automatic(image), auto)
+        by_hand = turn.by_hand(image, turn.angle)
+        self.assertEqual(by_hand.shape, auto.shape)
+        self.assertLess(np.abs(by_hand.astype(int) - auto).mean(), 0.5)
+        self.assertLess(truevertical.measure_verticality(turn.by_hand(image, turn.angle))[0],
+                        truevertical.measure_verticality(turn.by_hand(image, turn.angle / 2))[0])
+
+    def test_zero_is_the_untouched_photo_and_flat_photos_can_be_turned(self):
+        image, info = np.full((300, 400, 3), 120, np.uint8), {}
+        out, note = truevertical.straighten(image, None, angle=0.0, info=info)
+        self.assertIs(out, image)
+        out, note = truevertical.straighten(image, None, angle=-10.0)
+        self.assertLess(out.shape[1], 400)
+        self.assertEqual(note, "perspective -10.0 deg by hand")
+        self.assertEqual(info["turn"].angle, 0)
 
 
 class StagedOutputTests(unittest.TestCase):
@@ -178,6 +213,52 @@ class ManualRunTests(_RunTests):
                    side_effect=lambda image, out, *a: used.append(a) or enhance_and_save(image, out, *a))
         self.reopen_same("resume")
         self.assertEqual(used, [(2.1, 1.1), (3.0, 1.1)])
+
+
+    def test_an_angle_runs_straighten_and_later_steps_even_where_auto_declined(self):
+        self.scan(1)
+        self.window.straighten.setChecked(True)
+        self.process()
+        w, out = self.window, self.window.results[0][1]
+        automatic = out.read_bytes()
+        w.pick_step("straighten")
+        w.list.setCurrentItem(w.bracket_items[0])
+        self.assertEqual(w.angle.value(), 0)                # these blurry blocks have no lines: left alone
+        ran = []
+        with mock.patch("ui.main_window.fuse_to_image", side_effect=AssertionError("merged again")):
+            real = w.on_correction_step
+            with mock.patch.object(w, "on_correction_step", side_effect=lambda i, step, status, note: (
+                    ran.append(step) if status == "running" else None, real(i, step, status, note))):
+                self.change(0, w.angle, 45)
+            self.assertEqual(ran, ["straighten", "scene", "enhance", "sky", "web"])
+            self.assertNotEqual(out.read_bytes(), automatic)
+            self.assertIn("straightened 4.5° by hand", w.bracket_items[0].text())
+            self.assertEqual(self.saved(0), {"straighten": {"angle": 4.5}})
+            self.change(0, w.angle, 0)
+        self.assertEqual(out.read_bytes(), automatic)       # 0 is the photo as it was merged
+        self.assertIn("set to 0 by hand", w.bracket_items[0].text())
+        w = self.reopen_same()
+        self.assertEqual(w.values(0)["straighten"]["angle"], 0)
+
+    def test_dragging_shows_a_quick_preview_and_writes_nothing(self):
+        self.scan(1)
+        self.process()
+        w, out = self.window, self.window.results[0][1]
+        w.list.setCurrentItem(w.bracket_items[0])
+        w.pick_step("straighten")
+        before, shown = out.read_bytes(), w.after_pane.frame()
+        w.angle.setSliderDown(True)
+        w.angle.setValue(60)
+        self.assertEqual(w._quick, (0, "straighten"))
+        self.assertFalse(w._post_timer.isActive())
+        self.assertEqual(out.read_bytes(), before)
+        w.angle.setSliderDown(False)
+        self.assertTrue(w._post_timer.isActive())
+        w._post_timer.stop()
+        w.reprocess_selected()
+        self.settle()
+        self.assertIsNone(w._quick)
+        self.assertNotEqual(out.read_bytes(), before)
 
 
 for _name in dir(_RunTests):                            # the shared fixture's own tests run in their own file

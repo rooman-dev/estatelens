@@ -33,6 +33,13 @@ def to_qimage(rgb):
     return QImage(rgb.data, w, h, 3 * w, QImage.Format_RGB888).copy()
 
 
+def to_array(image):
+    """The other way round: an RGB array of a QImage."""
+    image = image.convertToFormat(QImage.Format_RGB888)
+    rows = np.frombuffer(image.constBits(), np.uint8).reshape(image.height(), image.bytesPerLine())
+    return rows[:, :3 * image.width()].reshape(image.height(), image.width(), 3).copy()
+
+
 class StepPreviews:
     def __init__(self):
         self._folder = tempfile.TemporaryDirectory(prefix="estatelens_steps_", ignore_cleanup_errors=True)

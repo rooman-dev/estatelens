@@ -4,11 +4,11 @@ import numpy as np
 import rawpy
 
 from core.prototype import RAW_EXTS, brighten_if_dark_room, focal_px, load_image, read_focal_35mm
-from core.truevertical import correct_perspective_with_diagnostics
+from core.truevertical import correct_perspective_with_diagnostics, straighten as straighten_step
 
 
-def prepare_single(path, half_size, straighten=True, progress=None, preview=None):
-    """`progress` and `preview` are as in prototype.fuse_to_image(); a single photo has no merge,
+def prepare_single(path, half_size, straighten=True, progress=None, preview=None, *, angle=None, info=None):
+    """`progress`, `preview`, `angle` and `info` are as in prototype.fuse_to_image(); a single photo has no merge,
     so its first preview is the photo as it was read."""
     def report(step, status, note=""):
         if progress:
@@ -28,14 +28,13 @@ def prepare_single(path, half_size, straighten=True, progress=None, preview=None
     for step in ("align", "merge"):
         report(step, "skipped", "Single photo")
     note = None
-    if straighten:
+    if straighten or angle is not None:
         report("straighten", "running")
         focal = focal_px(read_focal_35mm(path), width, height)
-        image, diag = correct_perspective_with_diagnostics(image, focal)
-        note = (f"perspective {diag['correction_deg']:.1f} deg"
-                if diag["applied"] else f"no perspective ({diag['reason']})")
+        image, note = straighten_step(image, focal, angle=angle, info=info,
+                                      correct=correct_perspective_with_diagnostics)
         report("straighten", "done", note)
-        if preview and diag["applied"]:
+        if preview and note.startswith("perspective"):
             preview("straighten", image)
     else:
         report("straighten", "skipped", "off")

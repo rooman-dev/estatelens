@@ -64,9 +64,10 @@ from core.image_io import existing_extra, WriteError, imread_any, writing
 from core.memory_guard import TILED_NOTE, NotEnoughMemory, choose_tile_size
 from core.staged import StagedOutput
 from core.preflight import bracket_bytes, check_output
+from core.truevertical import Turn, hand_note
 from core.prototype import (
     BRACKET_SIZE, CLAHE_CLIP, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
-    bracket_warnings, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
+    bracket_warnings, brighten_if_dark_room, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
     is_own_output, pair_stem, unsupported_warning,
 )
 from processing import aeroswap, datashield, tonesync, scenesense, sky_presets
@@ -79,9 +80,10 @@ from ui.compare import CompareDialog, line_up
 from ui.zoom import Zoom
 from ui.sky_gallery import SkyGallery
 from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
+from ui.manual_controls import Control
 from ui.motion import Toast, Tween, fade_window_in
 from ui.start_page import RecentSignals, RecentTask, StartPage, shoot_name
-from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_preview, to_qimage
+from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_preview, to_array, to_qimage
 from ui.style import T, apply_theme
 from ui.steps import NO_PREVIEW, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell
 from ui.widgets import (
@@ -753,6 +755,32 @@ class SliderCache:
         return np.load(self.file, allow_pickle=False)
 
 
+@dataclass
+class Kept:
+    """What a finished photo can be made again from, without merging it again."""
+    fused: object           # SliderCache: straightened, before contrast and colour
+    merged: object = None   # SliderCache: before straightening
+    turn: object = None     # truevertical.Turn
+
+
+def recognise(image, out_path):
+    """SceneSense's answers for the straightened photo, or None for a photo it can't classify.
+
+    One answer, from the image before contrast and colour, for the label, the sky step and tone
+    matching: those come later and cannot change it.
+    """
+    try:
+        bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)        # SceneSense expects BGR
+        label, confidence = classify_scene(bgr, source=str(out_path.resolve()), db_path=scheduler.DEFAULT_DB)
+        correction = scenesense.saved_correction(out_path, scheduler.DEFAULT_DB)
+        label = correction or label
+        answer = (label == "exterior", 1.) if correction else is_exterior(bgr, db_path=None)
+        return {"scene": label, "confidence": confidence, "corrected": bool(correction),
+                "group": tonesync.scene_group(*answer), "verdict": aeroswap.verdict_of(*answer)}
+    except Exception:
+        return None                     # EchoLearn just skips this photo
+
+
 class FuseWorker(QObject):
     """Processes brackets one at a time, reporting progress through signals.
 
@@ -764,7 +792,7 @@ class FuseWorker(QObject):
     """
 
     bracket_started = Signal(int)
-    # index, temporary file with RGB before post-processing, FuseSettings it was made with
+    # index, Kept (or None if there was no room for it), FuseSettings it was made with
     fused_ready = Signal(int, object, object)
     # index, success, output name or error, middle-exposure path, output path
     bracket_done = Signal(int, bool, str, object, object)
@@ -772,6 +800,7 @@ class FuseWorker(QObject):
     scene_ready = Signal(int, str, float, bool)   # index, label, confidence, user corrected
     verdict_ready = Signal(int, object)  # index, outdoors: True, False or None (unsure); decides the sky step
     returned = Signal(int)               # index; not processed after all, still to do
+    recognised = Signal(int, object)     # as PostWorker's, for one photo that was made again
     paused = Signal()                    # memory stayed too low: the rest of the run is waiting for Resume
     run_checked = Signal()               # the output folder is fine: processing starts now
     problem_found = Signal(int)          # index; an optional step failed, the photo itself is saved
@@ -951,24 +980,32 @@ class FuseWorker(QObject):
                 def progress(step, status, note="", index=i):
                     self.report(index, step, status, note)
 
+                merged, info, angle = [], {}, values["straighten"]["angle"]
+
                 def preview(step, picture, index=i):
+                    if step in ("merge", "read"):       # what an angle set by hand starts from
+                        try:
+                            merged.append(SliderCache(picture))
+                        except OSError:
+                            pass
                     self.keep(index, step, picture)
 
                 if len(bracket) == 1:
                     image, perspective_note = prepare_single(middle_path, half_size, self.settings.straighten,
-                                                             progress, preview)
+                                                             progress, preview, angle=angle, info=info)
                 elif tile_size:
                     image, perspective_note, _, _ = scheduler.fuse_tiled_to_image(
                         bracket, half_size, self.settings.align, tile_size,
                         do_perspective=self.settings.straighten, warnings=warnings, progress=progress,
-                        preview=preview)
+                        preview=preview, angle=angle, info=info)
                 else:
                     image, perspective_note = fuse_to_image(
                         bracket, half_size, self.settings.align, self.settings.straighten, warnings,
-                        progress=progress, preview=preview)
+                        progress=progress, preview=preview, angle=angle, info=info)
+                turn = info.get("turn") or Turn()
                 self.fused_size_mode.emit(i, half_size)
                 try:
-                    cache = SliderCache(image)
+                    cache = Kept(SliderCache(image), merged[-1] if merged else None, turn)
                 except OSError:
                     cache = None  # a slider edit can still re-run the job
                 if self.track:
@@ -979,6 +1016,7 @@ class FuseWorker(QObject):
                 enhanced = enhance_and_save(image, write_path, values["colour"]["clahe_clip"],
                                             values["colour"]["saturation"])
                 self.report(i, "enhance", "done", out_path.name)
+                self.keep(i, "base", image)
                 self.keep(i, "enhance", enhanced)
             except Exception as e:
                 if stage:
@@ -998,20 +1036,13 @@ class FuseWorker(QObject):
                 label, confidence, correction, verdict = None, 0., None, None
                 group = tonesync.UNSURE_GROUP   # ToneSync group; unclassified brackets are left alone
                 self.report(i, "scene", "running")
-                try:
-                    # SceneSense expects BGR; fuse_to_image returns RGB.
-                    bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
-                    label, confidence = classify_scene(bgr, source=str(out_path.resolve()), db_path=scheduler.DEFAULT_DB)
-                    correction = scenesense.saved_correction(out_path, scheduler.DEFAULT_DB)
-                    label = correction or label
-                    self.scene_ready.emit(i, label, confidence, bool(correction))
-                    # One answer, from the merged image, for the label, the sky step and tone matching:
-                    # contrast and colour come later and cannot change it.
-                    answer = (label == "exterior", 1.) if correction else is_exterior(bgr, db_path=None)
-                    group, verdict = tonesync.scene_group(*answer), aeroswap.verdict_of(*answer)
+                found = recognise(image, out_path)
+                if found:
+                    label, confidence, correction = found["scene"], found["confidence"], found["corrected"]
+                    group, verdict = found["group"], found["verdict"]
+                    self.scene_ready.emit(i, label, confidence, correction)
                     self.report(i, "scene", "done", str(label).replace("_", " "))
-                except Exception:
-                    # Unclassified: EchoLearn just skips this bracket.
+                else:
                     self.report(i, "scene", "skipped", "couldn't classify")
                 self.verdict_ready.emit(i, verdict)
                 errors = []
@@ -1033,12 +1064,14 @@ class FuseWorker(QObject):
                     finally:
                         stage.__exit__()
                     self.fused_ready.emit(i, cache, self.settings)
+                    if found:
+                        self.recognised.emit(i, found)
                     self.replace_previews(i)
                 if self.tone_sync:
                     self.report(i, "tone", "waiting", "runs after the whole shoot")
                 else:
                     self.report(i, "tone", "skipped", "off")
-                note = f" · {straighten_note(perspective_note)}" + note if self.settings.straighten else note
+                note = f" · {straighten_note(perspective_note)}" + note if perspective_note else note
                 if memory_note:
                     warnings.insert(0, memory_note)
                 prefix = "".join(f"⚠ {plain_warning(w).lstrip('⚠ ')} · " for w in warnings)
@@ -1046,7 +1079,7 @@ class FuseWorker(QObject):
                     # All requested JPEGs have been published before we mark this complete.
                     desktop_jobs.record_result(conn, self.ids[i], group, label, half_size, memory_note,
                                                prefix, plain_error(errors[0]) if errors else None,
-                                               confidence, bool(correction))
+                                               confidence, bool(correction), turn.angle)
                 self.processed += 1
                 tone_items.append({"name": out_path.stem, "out_path": out_path, "source_path": middle_path,
                                    "group": group, "index": i})
@@ -1114,20 +1147,23 @@ class FuseWorker(QObject):
 
 
 class PostWorker(QObject):
-    """Makes one finished photo again from `start` on: "colour" from its cached merged image, "export"
-    from the saved file. The old files and previews are replaced only once every step has worked."""
+    """Makes one finished photo again from `start` on: "straighten" from its cached merged image,
+    "colour" from the cached straightened one. The old files and previews are replaced only once
+    every step has worked."""
 
     done = Signal(int, object, float, str)  # index, after QImage (None: unchanged), seconds taken, error ("" if none)
-    redone = Signal(int, str)               # index, notes for its row; before done
+    redone = Signal(int, str, str)          # index, notes for its row, straighten note or ""; before done
+    kept_ready = Signal(int, object)        # index, Kept with the newly straightened image
+    recognised = Signal(int, object)        # index, what recognise() found in it
     step_changed = Signal(int, str, str, str)
     preview_ready = Signal(int, str)
     finished = Signal()
 
-    def __init__(self, index, start, image, values, out_path, source_path=None,
+    def __init__(self, index, start, kept, values, out_path, source_path=None,
                  replace_sky=True, web_export=True, sky_path=sky_presets.DEFAULT,
                  strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK, previews=None):
         super().__init__()
-        self.index, self.start, self.image, self.values = index, start, image, values
+        self.index, self.start, self.kept, self.values = index, start, kept, values
         self.previews, self._held = previews, []
         self.sky_path, self.strength, self.exterior = sky_path, strength, exterior
         self.out_path = Path(out_path)
@@ -1162,19 +1198,50 @@ class PostWorker(QObject):
             raise errors[0]
         return note, final
 
-    def from_colour(self, stage):
+    def straighten(self):
+        """(straightened image, note) with the photo's own angle, or as the automatic step had it."""
+        angle, turn = self.values["straighten"]["angle"], self.kept.turn
+        self.report("straighten", "running")
+        merged = self.kept.merged.read()
+        if angle is None:
+            image, note = turn.automatic(merged), turn.note
+        else:
+            image, note = turn.by_hand(merged, angle), hand_note(angle)
+        self.report("straighten", "done", note)
+        if note.startswith("perspective"):
+            self.keep("straighten", image)
+        return brighten_if_dark_room(image), straighten_note(note)
+
+    def make(self, stage):
+        straight = found = kept = None
+        if self.start == "straighten":
+            image, straight = self.straighten()
+            kept = Kept(SliderCache(image), self.kept.merged, self.kept.turn)
+            self.report("scene", "running")
+            found = recognise(image, self.out_path)
+            if found:
+                self.exterior = found["verdict"]
+            self.report("scene", *(("done", str(found["scene"]).replace("_", " ")) if found
+                                   else ("skipped", "couldn't classify")))
+            self.keep("base", image)
+        else:
+            image = self.kept.fused.read()
         toned = existing_extra(tonesync.untoned_path(self.out_path)).is_file()
         colour = self.values["colour"]
         self.report("enhance", "running", "contrast, colour, writing the JPEG")
-        out = enhance_and_save(self.image.read(), stage.path, colour["clahe_clip"], colour["saturation"])
+        out = enhance_and_save(image, stage.path, colour["clahe_clip"], colour["saturation"])
         self.report("enhance", "done", self.out_path.name)
         self.keep("enhance", out)
         note, final = self.finish(out, stage)
         stage.commit()
-        self.show_previews("enhance", "sky", "tone", "web")
+        self.show_previews(*(("straighten", "base") if kept else ()), "enhance", "sky", "tone", "web")
         if toned:
-            self.report("tone", "skipped", "undone by the new contrast or colour")
-        self.redone.emit(self.index, note)
+            self.report("tone", "skipped", "undone by the change")
+        if kept:
+            self.kept_ready.emit(self.index, kept)
+        if found:
+            self.recognised.emit(self.index, found)
+        self.redone.emit(self.index, note, straight or "")
         # Build the preview from the array we already have instead of re-reading the JPEG.
         return to_qimage(downscale(final))
 
@@ -1183,7 +1250,7 @@ class PostWorker(QObject):
         start = time.perf_counter()
         try:
             with StagedOutput(self.out_path) as stage:
-                after = self.from_colour(stage)
+                after = self.make(stage)
             self.done.emit(self.index, after, time.perf_counter() - start, "")
         except Exception as e:
             self.done.emit(self.index, None, 0.0, LOW_MEMORY if is_low_memory(e) else plain_error(e))
@@ -1192,6 +1259,7 @@ class PostWorker(QObject):
 
 
 STRAIGHTEN_REASONS = (            # TrueVertical's reasons, in a few plain words for the list row
+    ("by hand", "not straightened: set to 0 by hand"),
     ("already vertical", "already straight"),
     ("too large", "not straightened: lines unreliable"),
     ("less vertical", "not straightened: would make it worse"),
@@ -1208,7 +1276,7 @@ def straighten_note(note):
     if not note:
         return "not straightened"
     if note.startswith("perspective"):
-        return f"straightened {note.split()[1]}°"
+        return f"straightened {note.split()[1]}°" + (" by hand" if note.endswith("by hand") else "")
     for key, text in STRAIGHTEN_REASONS:
         if key in note:
             return text
@@ -1281,18 +1349,6 @@ def finish_output(enhanced, out_path, source_path, replace_sky, web_export, prog
         clean(datashield.remove_web)
         report("web", "skipped", "off")
     return "".join(f" · {n}" for n in notes), final
-
-
-def make_slider(value_range, value):
-    """Horizontal QSlider over `value_range` (min, max, step), in SLIDER_SCALE units."""
-    minimum, maximum, step = (round(v * SLIDER_SCALE) for v in value_range)
-    slider = QSlider(Qt.Horizontal)
-    slider.setRange(minimum, maximum)
-    slider.setSingleStep(step)
-    slider.setPageStep(step * 5)
-    slider.setValue(round(value * SLIDER_SCALE))
-    slider.setFixedWidth(140)
-    return slider
 
 
 def ended(thread):
@@ -1409,9 +1465,12 @@ class MainWindow(QMainWindow):
         self._post_queue = []        # brackets whose sliders moved and that still need post-processing
         self._shoot = manual.defaults()   # the values for every photo that has none of its own
         self._manual = {}            # photo index -> {step: values set by hand}
+        self._turn = {}              # photo index -> angle the automatic step chose (0: left alone)
         self._auto = {}              # finished photo index -> the shoot's values when it was made
         self._slider_target = None   # bracket the sliders show, or None for the batch values
         self._suggestion = None      # EchoLearn's (contrast, saturation) slider values for that bracket
+        self._quick = None           # (photo index, step) of the quick preview on screen
+        self._recognised = None      # what SceneSense found in the photo that was just straightened again
         self._ignore_clicks_until = 0.0
         self._refusing_one = False   # the current FuseWorker re-makes one bracket after a slider move
         self._post_timer = QTimer(self)
@@ -1486,21 +1545,19 @@ class MainWindow(QMainWindow):
         self.tone_sync.setToolTip("After all photos are processed, nudge the photos of this shoot toward "
                                   "a shared brightness and colour (interiors and exteriors separately, at "
                                   "least 3 of each). The version before is kept as *_untoned.jpg.")
-        self.contrast = make_slider(CONTRAST_RANGE, CLAHE_CLIP)
-        self.contrast.setToolTip("Local contrast. With a finished photo selected, changes only that photo; "
-                                 "otherwise it is used for every photo on the next Process.")
-        self.saturation = make_slider(SATURATION_RANGE, SATURATION)
-        self.saturation.setToolTip("Colour strength. Works like Contrast.")
-        for slider, name in ((self.contrast, "Contrast"), (self.saturation, "Saturation")):
-            slider.setMinimumWidth(120)            # make_slider fixes 140 px; the inspector is wider
-            slider.setMaximumWidth(16777215)
-            slider.setAccessibleName(name)
-        self.contrast_value = QLabel()
-        self.saturation_value = QLabel()
-        for label in (self.contrast_value, self.saturation_value):
-            label.setObjectName("ValueLabel")
-            label.setMinimumWidth(32)
-            label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        # With a photo selected these change only that photo; otherwise every photo on the next Process.
+        self.controls = [
+            Control("straighten", "angle", "Wall tilt", -10, 10, 0.1, lambda v: f"{v:.1f}°", 10,
+                    "Turns this photo by the angle you choose. 0 leaves it as it was taken.",
+                    "Makes leaning walls upright."),
+            Control("colour", "clahe_clip", "Contrast", *CONTRAST_RANGE, lambda v: f"{v:.1f}", SLIDER_SCALE,
+                    "Local contrast."),
+            Control("colour", "saturation", "Colour strength", *SATURATION_RANGE, lambda v: f"{v:.2f}", SLIDER_SCALE,
+                    "How strong the colours are."),
+        ]
+        by_name = {control.name: control for control in self.controls}
+        self.angle, self.contrast, self.saturation = (
+            by_name[name].slider for name in ("angle", "clahe_clip", "saturation"))
         # Which photos the sliders change, and the way back to the batch values.
         self.slider_scope = help_text("")
         self.edit_all_button = AnimatedButton("Edit all", variant="ghost")
@@ -1510,7 +1567,6 @@ class MainWindow(QMainWindow):
         self.suggestion_button = AnimatedButton("Apply")
         self.suggestion_button.setToolTip("Set the sliders to the suggested values for the selected photo.")
         self.suggestion_button.clicked.connect(self.apply_suggestion)
-        self.update_slider_labels()
         self.process_button = AnimatedButton("Process", variant="primary", trailing=None)
         self.process_button.setObjectName("PrimaryButton")
         self.process_button.setToolTip("Merge, straighten and export every photo with the options of each step.")
@@ -1696,14 +1752,8 @@ class MainWindow(QMainWindow):
             page[name].addWidget(help_text(note))
         page["scene"].addWidget(self.scene_button)
         colour = page["colour"]
-        for text, slider, value in (("Contrast", self.contrast, self.contrast_value),
-                                    ("Colour strength", self.saturation, self.saturation_value)):
-            row = QHBoxLayout()
-            row.addWidget(field_label(text))
-            row.addStretch(1)
-            row.addWidget(value)
-            colour.addLayout(row)
-            colour.addWidget(slider)
+        for control in self.controls:
+            control.add_to(page[control.step])
         for label, button in ((self.slider_scope, self.edit_all_button),
                               (self.suggestion_label, self.suggestion_button)):
             row = QHBoxLayout()
@@ -1791,11 +1841,10 @@ class MainWindow(QMainWindow):
         self.list.itemDelegate().sceneClicked.connect(self.scene_menu)
         self.list.currentItemChanged.connect(self.on_list_selection)
         self.list.currentItemChanged.connect(self.on_pipeline_selection)
-        for slider, value_range in ((self.contrast, CONTRAST_RANGE), (self.saturation, SATURATION_RANGE)):
-            slider.valueChanged.connect(
-                lambda value, s=slider, step=round(value_range[2] * SLIDER_SCALE): self.on_slider_changed(s, value, step))
-            slider.sliderReleased.connect(self._post_timer.start)
-            slider.sliderReleased.connect(lambda s=slider: self.on_slider_released(s))
+        for control in self.controls:
+            control.slider.valueChanged.connect(lambda value, c=control: self.on_slider_changed(c, value))
+            control.slider.sliderReleased.connect(self._post_timer.start)
+            control.slider.sliderReleased.connect(lambda c=control: self.on_slider_released(c.slider))
         self.sync_sliders()
         self.refresh_pipeline_view()
         self.start_page.setFocus()          # no focus ring until the keyboard is used
@@ -2154,6 +2203,8 @@ class MainWindow(QMainWindow):
                 out = Path(row["output_path"])
                 self.results[i] = (Path(paths[len(paths)//2]), out)
                 self._auto[i] = manual.shoot_values(settings)
+                if settings.get("auto_angle") is not None:
+                    self._turn[i] = settings["auto_angle"]
                 self._applied[i] = self.values(i), manual.copy(self._manual.get(i))
                 self._saved_rows[i] = row["warnings"] or ""
                 item = self.bracket_items[i]
@@ -2176,11 +2227,30 @@ class MainWindow(QMainWindow):
     def on_run_stopped(self, reason):
         self._stop_reason = reason
 
-    @Slot(int, str)
-    def on_output_redone(self, i, notes):
+    @Slot(int, object)
+    def on_kept_ready(self, i, kept):
+        self._fused_cache[i] = (self.fuse_settings(), kept)
+
+    @Slot(int, object)
+    def on_recognised(self, i, found):
+        """The newly straightened photo was looked at again; keep the answer with its job."""
+        self._recognised = found
+        self.on_scene_ready(i, found["scene"], found["confidence"], found["corrected"])
+        self.on_verdict_ready(i, found["verdict"])
+
+    def take_recognised(self):
+        """What a new look at the scene adds to the saved job, once."""
+        found, self._recognised = self._recognised or {}, None
+        return {k: found[k] for k in ("scene", "confidence", "corrected", "group") if k in found}
+
+    @Slot(int, str, str)
+    def on_output_redone(self, i, notes, straight=""):
         """A change by hand made this photo's later steps again: put what they did on its row."""
         item = self.bracket_items[i]
-        kept = [part for part in item.text().split(" · ") if part.startswith(STRAIGHTEN_WORDS)]
+        kept = [straight] if straight else [
+            part for part in item.text().split(" · ") if part.startswith(STRAIGHTEN_WORDS)]
+        if straight:
+            self._straightened[i] = straight.startswith("straightened")
         warnings = "".join(f"⚠ {w} · " for w in self._run_warnings.get(i, [])) or self._saved_rows.get(i, "")
         item.setText(f"{item.text().split('  —')[0]}  — ✓ {warnings}{self.results[i][1].name}"
                      + "".join(f" · {part}" for part in kept[:1]) + notes)
@@ -2246,6 +2316,8 @@ class MainWindow(QMainWindow):
     @Slot(int, object, object)
     def on_fused_ready(self, i, image, settings):
         # Cached under the REQUESTED settings, so slider changes reuse it instead of re-fusing.
+        if image is not None:
+            self._turn[i] = image.turn.angle
         if image is None:
             self._fused_cache.pop(i, None)
             return
@@ -2285,6 +2357,7 @@ class MainWindow(QMainWindow):
         self.set_pipeline_row(i)
         self.refresh_pipeline_view()
         self.on_adjustment_failed(i, reason)
+        self.end_quick_preview()
 
     def on_adjustment_failed(self, i, reason):
         """Say so on the row, and put the sliders back to what the photo was made with."""
@@ -2321,9 +2394,10 @@ class MainWindow(QMainWindow):
             self._run_warnings[i] = [part.strip("⚠ ") for part in head.split(" · ") if part.strip("⚠ ")]
             if not self._refusing_one:
                 self._auto[i] = manual.copy(self._shoot)
+            self._quick = None
             self._applied[i] = self.values(i), manual.copy(self._manual.get(i))    # what it was just made with
             if self._refusing_one:
-                self.save_values(i)
+                self.save_values(i, auto_angle=self._turn.get(i), **self.take_recognised())
             record = self._pipeline.get(i)
             if record is not None:
                 self._straightened[i] = record["steps"]["straighten"]["note"].startswith("straightened")
@@ -2339,20 +2413,17 @@ class MainWindow(QMainWindow):
 
     # --- contrast / saturation -----------------------------------------------------
 
-    def update_slider_labels(self):
-        self.contrast_value.setText(f"{self.contrast.value() / SLIDER_SCALE:.1f}")
-        self.saturation_value.setText(f"{self.saturation.value() / SLIDER_SCALE:.2f}")
-
     def sync_sliders(self):
         """Show the selected photo's values, or the shoot's if none is selected."""
         index = self.selected_index()
         self._slider_target = index if index is not None and index < len(self.bracket_items) else None
-        values = [round(v * SLIDER_SCALE) for v in self.post_settings(self._slider_target)]
-        for slider, value in zip((self.contrast, self.saturation), values):
-            slider.blockSignals(True)     # showing a value is not the user changing it
-            slider.setValue(value)
-            slider.blockSignals(False)
-        self.update_slider_labels()
+        values = self.values(self._slider_target)
+        for control in self.controls:
+            value = values[control.step][control.name]
+            if value is None:                   # automatic: the angle that step chose
+                value = self._turn.get(self._slider_target, 0.0)
+            control.display(value)
+        self.lock_controls()
         if self._slider_target is None:
             self.slider_scope.setText("Used for every photo on the next Process.")
         else:
@@ -2364,23 +2435,54 @@ class MainWindow(QMainWindow):
     def edit_batch_values(self):
         self.list.setCurrentItem(None)    # on_list_selection then shows the batch values
 
-    def on_slider_changed(self, slider, value, step):
+    def lock_controls(self):
+        """The sliders are off while a run or a sky task works; an angle always belongs to one photo."""
+        free = not self._busy and self._sky_thread is None
+        for control in self.controls:
+            control.slider.setEnabled(free and (control.step != "straighten" or self._slider_target is not None))
+
+    def on_slider_changed(self, control, value):
         # A mouse drag lands on any integer; snap to the step. setValue re-enters this
         # method with the snapped value, which then does the real work.
-        snapped = round(value / step) * step
+        slider, snapped = control.slider, round(value / control.snap) * control.snap
         if snapped != value:
             slider.setValue(snapped)
             return
-        self.update_slider_labels()  # cheap, so live while dragging
+        control.label.setText(control.show(control.value))
         # Recorded now, under the bracket being edited: the selection may change before the timer fires.
-        self.set_by_hand(self._slider_target, "colour", "clahe_clip" if slider is self.contrast else "saturation",
-                         value / SLIDER_SCALE)
+        self.set_by_hand(self._slider_target, control.step, control.name, control.value)
+        self.quick_preview(control.step)
         self.update_suggestion_button()
         # While dragging, wait for sliderReleased. Keyboard, wheel and track clicks
         # never press the handle, so they only arrive here; the timer merges bursts.
         if not slider.isSliderDown():
             self._post_timer.start()
         self.update_sky_buttons()
+
+    def quick_preview(self, step):
+        """Show the change at once on the small step pictures, until the full file is made."""
+        index = self._slider_target
+        if index not in self.results or self._step != step or self.whole_button.isChecked():
+            return
+        source = self.quick_source(index, step)
+        if source is None:
+            return                              # an earlier session's photo: no step pictures
+        try:
+            after = to_qimage(self.quick_result(index, step, to_array(source)))
+        except Exception:
+            return                              # the full update will say what is wrong
+        self._quick = index, step
+        self.after_pane.set_image(after)
+        self.zoom.reset(((source.width(), source.height()), (after.width(), after.height())))
+        self.preview_status.setText(f"{BY_ID[step].name}: quick preview")
+
+    def quick_source(self, index, step):
+        return self.step_previews.get(index, "merge") or self.step_previews.get(index, "read")
+
+    def quick_result(self, index, step, image):
+        cached = self._fused_cache.get(index)
+        turn = cached[1].turn if cached else Turn()
+        return turn.by_hand(image, self.values(index)["straighten"]["angle"])
 
     # --- EchoLearn ------------------------------------------------------------------
 
@@ -2545,6 +2647,7 @@ class MainWindow(QMainWindow):
         what that step starts from is still cached; otherwise the whole photo."""
         start = manual.first_change(self._applied[index][0], self.values(index)) if index in self._applied else "colour"
         if start is None:                       # the slider went back to where it was
+            self.end_quick_preview()
             self._applied[index] = self._applied[index][0], manual.copy(self._manual.get(index))
             self.save_values(index)
             self.run_post_queue()
@@ -2554,8 +2657,8 @@ class MainWindow(QMainWindow):
         self._before_adjustment = (index, item.text(), item.foreground(), record)
         item.setText(f"{item.text().split(f' · {NOT_APPLIED}')[0]} · {UPDATING}")
         cached = self._fused_cache.get(index)
-        if cached is None or cached[0] != self.fuse_settings():
-            reason = "no cached copy" if cached is None else "options changed since it was processed"
+        if cached is None or cached[0] != self.fuse_settings() or (start == "straighten" and cached[1].merged is None):
+            reason = "no cached copy" if cached is None or cached[0] == self.fuse_settings() else "options changed since it was processed"
             self.status.setText(f"Processing photo {index + 1} again ({reason})…")
             self._refusing_one = True
             self.progress.setMaximum(1)
@@ -2582,6 +2685,8 @@ class MainWindow(QMainWindow):
         thread = QThread(self)
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
+        worker.kept_ready.connect(self.on_kept_ready)
+        worker.recognised.connect(self.on_recognised)
         worker.redone.connect(self.on_output_redone)
         worker.done.connect(self.on_post_done)
         worker.finished.connect(thread.quit)
@@ -2602,12 +2707,15 @@ class MainWindow(QMainWindow):
         if error:
             self.keep_adjusted_row(error)
             return
-        made = self._post_worker.values
+        made, found = self._post_worker.values, self.take_recognised()
         if self.values(index) == made:
             self._applied[index] = made, manual.copy(self._manual.get(index))
-            self.save_values(index)
+            self.save_values(index, **found)
         else:                                       # moved again meanwhile: still in the queue
             self._applied[index] = made, manual.difference(self._auto[index], made)
+        self.end_quick_preview()
+        if self._post_worker.start == "straighten":     # cropped differently: read it again
+            self._preview_cache.pop(index, None)
         if index in self._preview_cache:
             before, _old_after, sizes = self._preview_cache[index]
             self._preview_cache[index] = (before, after, sizes)  # same pixels size, so sizes still hold
@@ -2934,6 +3042,11 @@ class MainWindow(QMainWindow):
 
     # --- one step of one photo ------------------------------------------------------
 
+    def end_quick_preview(self):
+        if self._quick is not None:
+            self._quick = None
+            self.render_step()
+
     def picture_after(self, index, step_id):
         """The saved preview of photo `index` after a step. None if the step ran but left no preview.
         A step that changed nothing shows the picture it was given."""
@@ -2983,7 +3096,7 @@ class MainWindow(QMainWindow):
 
     def pick_step(self, step_id, by_user=True):
         """Show this step in the middle and on the right."""
-        self._step = step_id
+        self._step, self._quick = step_id, None
         self._step_picked = self._step_picked or by_user
         self.whole_button.setChecked(False)
         self.strip.select(step_id)
@@ -3010,6 +3123,8 @@ class MainWindow(QMainWindow):
             return
         if self._sky_display_index == index:
             return                                           # a manual sky preview is showing
+        if self._quick == (index, self._step):
+            return                                           # a slider's quick preview, until its file is made
         told = tell(self._step, self.photo_facts(index))
         step = BY_ID[self._step]
         self.zoom.reset()
@@ -3353,7 +3468,7 @@ class MainWindow(QMainWindow):
         self._preview_wanted = self._preview_pending = None
         self._post_timer.stop()
         self._post_queue = []
-        self._auto = {}
+        self._auto, self._turn, self._quick = {}, {}, None
         self._results_half_size = {}
         self._corrections = {}
         self._scene_types = {}
@@ -3457,6 +3572,7 @@ class MainWindow(QMainWindow):
             worker.paused.connect(self.on_run_paused)
             worker.returned.connect(self.on_bracket_returned)
             worker.verdict_ready.connect(self.on_verdict_ready)
+            worker.recognised.connect(self.on_recognised)
             worker.finished.connect(self.on_fuse_finished)
             # Pipeline view only: these slots read the reports and change no state the run uses.
             worker.bracket_started.connect(self.on_pipeline_started)
@@ -3510,8 +3626,7 @@ class MainWindow(QMainWindow):
         self.lighting.setEnabled(not locked)
         self.web_export.setEnabled(not locked)
         self.tone_sync.setEnabled(not locked)
-        self.contrast.setEnabled(not locked)
-        self.saturation.setEnabled(not locked)
+        self.lock_controls()
         self.edit_all_button.setEnabled(not locked)
         self.update_suggestion_button()
         self.process_button.setText("Cancel" if processing else "Resume" if self._paused else "Process")
