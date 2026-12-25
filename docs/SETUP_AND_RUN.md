@@ -27,46 +27,39 @@ Create a `data\` folder yourself: it is gitignored, so it isn't in a fresh clone
 python main.py
 ```
 
-The window has three columns: **Source and Brackets** on the left, the **Before/After**
-photos in the middle, and the **Processing** switches and **Adjustments** sliders on the right.
+The window has a menu bar on top, the tools and the photo list on the left, the photos in the
+middle, the nine modules at the bottom and the settings of the selected module on the right.
 
-1. Click the **Input folder** card (or press Ctrl+O) and pick the folder with the RAW files,
-   or drag the folder (or any photo in it) from File Explorer onto the card. The card then
-   shows the folder's name, its full location and how many RAW, TIFF and JPEG files it holds.
-   The **Output folder** card below it is filled in for you (a `fused` folder inside the
-   input folder); click it or drop another folder on it to change it. The small arrow
-   button on each card opens that folder in File Explorer.
-   The list shows each bracket with a status tag (Ready, Working, Done, Failed) and any
-   warnings. Hover a row to read its full text.
-   Before a folder is open, the window shows one place to drop it and your last three shoots.
-2. The strip across the top shows the nine steps of the selected photo. Click a step to see its
-   options, result and details on the right: half size (Exposures), align (Merge), straighten,
-   contrast and colour (Colour), replace skies (Sky), match tone (Match), web export (Export).
-3. Press **Process** (top right). It turns into **Cancel** while it runs. The strip fills in live:
-   each step gets a small picture and what it did, or why it left the photo alone. The centre
-   shows the photo before and after the selected step. Click any photo to see its steps;
-   **Follow live** jumps back to the one being processed. A complete list of what is where is
-   in `docs/ui/CONTROLS.md`.
+1. Press **Choose folder** (or Ctrl+O) and pick the folder with the RAW files, or drop the folder, or any
+   photo in it, anywhere on the window. The start page also lists your last three shoots. Finished
+   photos go in a `fused` folder inside it. **Settings > Folders…** shows both folders and changes
+   them; **File** opens them in File Explorer and has **Close shoot**.
+   The list says how each photo is doing: Ready, Waiting, the current step, Finished, **Needs a look**
+   or Failed. Select a photo to read its warnings in full in the yellow box on the right.
+2. The bar at the bottom shows the nine modules. Rest the mouse on one to read what it does; click it
+   to see the photo before and after it, its settings and its result.
+3. Press **Process all**. It turns into **Stop** while it runs. The view walks along with the photo
+   being processed until you click another photo or turn off **Follow live** above the list. A green
+   line under a module means it has finished for the photo on screen. A complete list of what is
+   where is in `docs/ui/CONTROLS.md`.
    To change something by hand, select a photo and open Straighten, Colour or Export. Dragging
    shows a quick preview; the file is made again when you let go. **Auto** and **Reset** go back
-   to what the app chose, **Copy to all** gives the values to the whole shoot. Your values are saved,
-   and a finished shoot opens again with its photos marked Done.
-4. Click **Compare** on a finished bracket's thumbnail (or the **Compare** button under the photos)
-   to open the comparison popup: before and after in the same frame, split by a line that
-   follows the mouse: the single middle exposure to the left of the line, the processed
-   photo to the right. No click is needed; the ← → keys (Shift for bigger steps), Home and
-   End move it too. Esc, **Close** or a click outside the popup closes it. The result is
-   rotated and cropped by straightening and lined up to a different frame by the merge, so
-   the popup first lines the before photo up with it ("Lining up the two photos…", under a
-   second; instant when reopened) and edges then continue straight across the line. The
-   note under the photo says how many matching points it used. If the two can't be matched
-   reliably (a blank wall, say), each photo is shown whole at its own size, never zoomed,
-   and the note says so. This only changes what the popup shows, not the saved photo.
-   **First and final** shows the same two photos side by side. The **Preview sky**, **Use my own
-   sky…**, **Save sky version…** and **Back to photo** buttons are in the Sky step.
+   to what the app chose, **Copy to all photos** gives the values to the whole shoot. Your values are
+   saved, and a finished shoot opens again with its photos marked Finished.
+4. The tools on the left: **Zoom +**, **Zoom −**, **Fit** and **Move** (the mouse wheel and
+   dragging work too); **Both** for two photos, **Slide** for one photo with a divider, **Result** for only
+   the photo after the module; **Original** for the middle exposure beside the finished photo, in full
+   resolution when zoomed.
+   **Compare**, there or on a finished photo's picture in the list, opens both in one frame, split
+   by a line that follows the mouse. The ← → keys (Shift for bigger steps), Home and End move it too;
+   Esc closes it. The result is rotated and cropped by straightening, so the popup first lines the
+   before photo up with it. If the two can't be matched reliably (a blank wall, say), each photo is
+   shown whole, and the note says so. This only changes what the popup shows, not the saved photo.
+   **Preview sky**, **Use my own…**, **Save version…** and **Back to photo** are in the Sky module.
 
-The look (colours, fonts) is in `ui/style.py`; the buttons, switches, photo grid and
-icons are drawn in `ui/widgets.py`, the step strip and details in `ui/steps.py`; the animation timings are in
+The look (colours, fonts) is in `ui/style.py`; the buttons, switches, photo list and
+icons are drawn in `ui/widgets.py`, the module bar and right panel in `ui/steps.py`, the photos in
+`ui/viewer.py`, the places of all parts in `ui/work_page.py`; the animation timings are in
 `ui/motion.py`. They follow `docs/ui/design/estatelens_final.html`: near-black ground, dark grey panels
 with slightly rounded corners, white for what is selected, and a gradient only on the AI tag.
 

@@ -14,7 +14,7 @@ import cv2
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMenu
+from PySide6.QtWidgets import QApplication
 
 from core import scheduler
 from core.image_io import existing_extra, imwrite_any
@@ -155,13 +155,11 @@ class SceneAndBackupTests(unittest.TestCase):
             self.assertEqual(backup.parent, output.parent / "extras")
             original = backup.read_bytes()
             self.assertNotEqual(original, output.read_bytes())
-            rect = w.list.visualItemRect(row)
-            pos = rect.center()
-            pos.setY(rect.bottom()-16)
-            QTest.mouseClick(w.list.viewport(), Qt.LeftButton, Qt.NoModifier, pos)
-            menu = w.findChild(QMenu)
+            w.photo_menu(w.list.visualItemRect(row).center())            # a right click on the photo
+            menu = QApplication.activePopupWidget()
             self.assertIsNotNone(menu)
-            next(a for a in menu.actions() if a.text() == "Kitchen").trigger()
+            rooms = next(a for a in menu.actions() if a.text() == "Correct the scene").menu()
+            next(a for a in rooms.actions() if a.text() == "Kitchen").trigger()
             menu.close()
             self.wait(w)
             self.assertEqual(w._scene_types[0], "kitchen")

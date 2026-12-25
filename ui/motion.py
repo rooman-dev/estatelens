@@ -141,9 +141,10 @@ class Toast(QWidget):
     for long: it is gone after `hold_ms`, and clicking it dismisses it at once.
     """
 
-    def __init__(self, parent, tokens, bottom=20):
+    def __init__(self, parent, tokens, bottom=20, right=lambda: 24):
         super().__init__(parent)
         self.T = tokens
+        self._right = right                   # function: gap to its right edge
         self._bottom = bottom                 # gap to the parent's bottom edge (keep a status bar clear)
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
@@ -171,7 +172,7 @@ class Toast(QWidget):
         font.setWeight(QFont.DemiBold)
         self.setFont(font)
         width = self.fontMetrics().horizontalAdvance(text) + 64
-        self.resize(min(width, max(200, self.parent().width() - 48)), 44)
+        self.resize(min(width, max(200, self.parent().width() - self._right() - 24)), 44)
         self.show()
         self.raise_()
         self._animate(1.0, 260)
@@ -198,7 +199,7 @@ class Toast(QWidget):
     def _place(self, t):
         self._t = float(t)
         parent = self.parent()
-        x = parent.width() - self.width() - 24
+        x = parent.width() - self.width() - self._right()
         y = parent.height() - self.height() - self._bottom + round((1 - self._t) * 16)
         self.move(QPoint(x, y))
         self._opacity.setOpacity(self._t)

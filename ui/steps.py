@@ -8,14 +8,15 @@ StepStrip and StepPanel only draw and hold controls.
 
 from dataclasses import dataclass, field
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QButtonGroup, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from ui.style import T, pt
-from ui.widgets import AiTag, draw_ai_tag
+from ui.style import T, sized
+from ui.widgets import AiTag, draw_ai_tag, icon_pixmap
+from ui.work_page import Histogram, Panel, Section
 
 
 @dataclass(frozen=True)
@@ -24,31 +25,28 @@ class Step:
     name: str
     module: str
     sentence: str
-    intro: str                  # what it does, before a folder is open
     reports: tuple = ()         # the pipeline steps (see widgets.PIPELINE_STEPS) this one stands for
     ai: bool = False
 
 
 STEPS = (
-    Step("exposures", "Exposures", "ChromaRaw", "The photos taken of this view, from dark to bright.",
-         "Reads every shot of a photo", ("read",)),
-    Step("check", "Check", "Quality gate, IronCore",
-         "Looks for blurred, too dark, too bright or missing shots before any work starts.",
-         "Finds blurred or missing shots", ("memory",)),
-    Step("merge", "Merge", "LumaMerge", "Lines up the exposures and merges them, so windows and dark corners both show.",
-         "Combines dark and bright shots", ("align", "merge")),
-    Step("straighten", "Straighten", "TrueVertical", "Makes walls and door frames vertical.",
-         "Makes walls upright", ("straighten",)),
-    Step("colour", "Colour", "Enhance, EchoLearn", "Adds local contrast and colour, then saves the full-size photo.",
-         "Adds contrast and colour", ("enhance",)),
-    Step("scene", "Scene", "SceneSense", "Recognises the room or the outside, so only outdoor skies are touched.",
-         "Tells rooms from outdoors", ("scene",), ai=True),
-    Step("sky", "Sky", "AeroSwap", "Replaces a real, visible sky and leaves every other photo alone.",
-         "Replaces dull skies", ("sky",), ai=True),
-    Step("match", "Match", "ToneSync", "Evens out brightness and colour across the shoot.",
-         "Evens out the whole shoot", ("tone",)),
-    Step("export", "Export", "DataShield", "Saves a copy for the web, with the size and quality you choose.",
-         "Saves a copy for the web", ("web",)),
+    Step("exposures", "Exposures", "ChromaRaw",
+         "Reads the RAW files and groups the frames that belong to one photo.", ("read",)),
+    Step("check", "Check", "Quality gate",
+         "Finds blur, damaged files and missing frames before any work starts.", ("memory",)),
+    Step("merge", "Merge", "LumaMerge",
+         "Joins the exposures so bright lights and dark corners both show.", ("align", "merge")),
+    Step("straighten", "Straighten", "TrueVertical", "Makes walls and door frames stand upright.", ("straighten",)),
+    Step("colour", "Colour", "EchoLearn",
+         "Sets light and colour, and learns what you choose for each kind of room.", ("enhance",)),
+    Step("scene", "Scene", "SceneSense",
+         "A neural network on your computer works out what the photo shows.", ("scene",), ai=True),
+    Step("sky", "Sky", "AeroSwap",
+         "A neural network finds the sky, replaces it, and matches the light on the building.", ("sky",), ai=True),
+    Step("match", "Match", "ToneSync",
+         "Brings all photos of a shoot to the same brightness and colour.", ("tone",)),
+    Step("export", "Export", "DataShield",
+         "Saves the finished photos and can remove the location.", ("web",)),
 )
 BY_ID = {step.id: step for step in STEPS}
 NOT_RUN = "Not run"
@@ -222,124 +220,78 @@ def tell(step_id, photo):
 # --- the strip ------------------------------------------------------------------
 
 class StepCell(QAbstractButton):
-    """One step: its picture, name, AI label and result."""
+    """One module in the bar: its icon, name and AI tag, and a line under it while its photo is processed."""
+
+    hovered = Signal(bool)
 
     def __init__(self, step):
         super().__init__()
         self.step = step
         self.told = Told("none", NOT_RUN)
-        self.intro = False                        # no folder open: only the name and what it does
-        self._image = self._scaled = None
-        self._key = None
+        self.live = False                         # the photo on screen is being processed
         self.setCheckable(True)
         self.setFocusPolicy(Qt.TabFocus)          # focus ring for keyboard users only
         self.setCursor(Qt.PointingHandCursor)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
-        self.setFixedHeight(150)
+        self.setFixedHeight(76)
         self.setAttribute(Qt.WA_Hover, True)
-        self.set_step(None, self.told)
+        self.set_told(self.told)
 
     def sizeHint(self):
-        return QSize(140, 150)
+        return QSize(96, 76)
 
-    def set_intro(self, on):
-        self.intro = on
-        self.setFixedHeight(68 if on else 150)
-        self.setEnabled(not on)                   # nothing to look at yet
-        self.set_step(self._image, self.told)
+    def minimumSizeHint(self):
+        return QSize(60, 76)
 
-    def set_step(self, image, told):
-        self._image, self.told = image, told
-        name = f"{self.step.name}{' (AI)' if self.step.ai else ''}"
-        words = self.step.intro if self.intro else told.result
-        self.setAccessibleName(f"{name}: {words}")
-        self.setToolTip(f"{name}: {words}")
+    def set_told(self, told, live=False):
+        self.told, self.live = told, live
+        self.setAccessibleName(f"{self.step.name}{' (AI)' if self.step.ai else ''}: {told.result}")
         self.update()
 
-    def _picture(self, size):
-        """The preview, filling the cell; scaled again only when it or the size changes."""
-        ratio = self.devicePixelRatioF()
-        key = (self._image.cacheKey(), size, ratio)
-        if key != self._key:
-            want = (size * ratio).toSize()
-            big = self._image.scaled(want, Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation)
-            crop = big.copy((big.width() - want.width()) // 2, (big.height() - want.height()) // 2,
-                            want.width(), want.height())
-            self._scaled = QPixmap.fromImage(crop)
-            self._scaled.setDevicePixelRatio(ratio)
-            self._key = key
-        return self._scaled
+    def enterEvent(self, event):
+        self.hovered.emit(True)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self.hovered.emit(False)
+        super().leaveEvent(event)
 
     def paintEvent(self, _event):
         p = QPainter(self)
-        area = QRectF(self.rect())
-        chosen, told = self.isChecked() and not self.intro, self.told
-        if chosen or (self.underMouse() and not self.intro):
-            p.fillRect(area, QColor(T.ACCENT_SOFT if chosen else T.ROW_HOVER))
-        if chosen:
-            p.fillRect(QRectF(0, 0, area.width(), 2), QColor(T.ACCENT))
-        p.setPen(QColor(T.BORDER))
-        p.drawLine(area.topRight(), area.bottomRight())
-        well = QRectF(8, 10, area.width() - 16, 78)
-        if self.intro:
-            self._draw_words(p, 8, T.TEXT, self.step.intro, T.TEXT_2)
-            return
-        if self._image is not None:
-            p.setOpacity(0.35 if told.dimmed else 1.0)
-            p.drawPixmap(well.topLeft(), self._picture(well.size()))
-            p.setOpacity(1.0)
-        else:
-            p.drawRect(well.adjusted(0.5, 0.5, -0.5, -0.5))
-        if told.status == "running":
-            p.fillRect(QRectF(well.left(), well.bottom() - 3, well.width(), 3), QColor(T.ACCENT))
-
-        self._draw_words(p, 94, T.TEXT_2 if told.dimmed else T.TEXT, told.result,
-                         T.DANGER if told.status == "failed" else
-                         T.WARNING if told.result.startswith("Warning") or "check the light" in told.result else T.TEXT_2)
+        p.setRenderHint(QPainter.Antialiasing)
+        chosen, over = self.isChecked(), self.underMouse()
+        colour = T.ACCENT if chosen or self.isDown() else T.ICON_HOVER if over else T.ICON
+        middle = self.width() / 2
+        p.drawPixmap(QPointF(middle - 14.5, 11), icon_pixmap(f"module_{self.step.id}", colour, 29))
+        p.setFont(sized(self.font(), T.FONT_PX, QFont.DemiBold))
+        p.setPen(QColor(T.ACCENT if chosen else "#D5D9E3" if over else "#B3B8C5"))
+        p.drawText(QRectF(0, 45, self.width(), 22), Qt.AlignCenter, self.step.name)
+        if self.step.ai:
+            draw_ai_tag(p, QRectF(middle + 21, 5, 19, 17), self.font(), 1.0 if chosen else 0.9 if over else 0.8)
+        if self.live:
+            line = QRectF(14, 71, self.width() - 28, 3)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(T.SUCCESS if self.told.status in ("done", "idle") else T.DANGER
+                              if self.told.status == "failed" else T.TRACK))
+            if self.told.status != "none":
+                p.drawRoundedRect(line, 1.5, 1.5)
         if self.hasFocus():
             p.setPen(QPen(QColor(T.ACCENT), 1))
-            p.drawRect(area.adjusted(3.5, 4.5, -4.5, -3.5))
-
-    def _draw_words(self, p, top, name_colour, text, colour):
-        """The step's name (with its AI label) and up to two lines under it."""
-        width = self.width() - 16
-        name = QFont(self.font())
-        name.setPointSizeF(pt(14.5))
-        name.setWeight(QFont.DemiBold)
-        p.setFont(name)
-        p.setPen(QColor(name_colour))
-        line = QRectF(8, top, width, 18)
-        p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter, self.step.name)
-        if self.step.ai:
-            draw_ai_tag(p, QRectF(line.left() + QFontMetrics(name).horizontalAdvance(self.step.name) + 6, line.top() + 1, 20, 16), name)
-        small = QFont(self.font())
-        small.setPointSizeF(pt(13.5))
-        p.setFont(small)
-        p.setPen(QColor(colour))
-        for n, part in enumerate(two_lines(text, QFontMetrics(small), int(width))):
-            p.drawText(QRectF(8, top + 19 + 15 * n, width, 15), Qt.AlignLeft | Qt.AlignVCenter, part)
+            p.setBrush(Qt.NoBrush)
+            p.drawRoundedRect(QRectF(self.rect()).adjusted(1.5, 1.5, -1.5, -1.5), T.RADIUS, T.RADIUS)
 
 
-def two_lines(text, metrics, width):
-    """`text` on at most two lines, the second shortened with '…' if needed."""
-    words, first = text.split(), ""
-    while words and metrics.horizontalAdvance(f"{first} {words[0]}".strip()) <= width:
-        first = f"{first} {words.pop(0)}".strip()
-    if not first:
-        return [metrics.elidedText(text, Qt.ElideRight, width)]
-    return [first] + ([metrics.elidedText(" ".join(words), Qt.ElideRight, width)] if words else [])
+class StepStrip(Panel):
+    """The module bar. The main button stands at its right end."""
 
-
-class StepStrip(QWidget):
     picked = Signal(str)        # step id the user clicked
+    hovered = Signal(object)    # the cell under the mouse, or None
 
-    def __init__(self):
+    def __init__(self, button):
         super().__init__()
-        self.setObjectName("StepStrip")
-        self.setAttribute(Qt.WA_StyledBackground, True)
         row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(0)
+        row.setContentsMargins(6, 6, 10, 6)
+        row.setSpacing(4)
         group = QButtonGroup(self)
         self.cells = {}
         for step in STEPS:
@@ -347,75 +299,123 @@ class StepStrip(QWidget):
             group.addButton(cell)
             row.addWidget(cell, 1)
             cell.clicked.connect(lambda _on=False, name=step.id: self.picked.emit(name))
+            cell.hovered.connect(lambda on, cell=cell: self.hovered.emit(cell if on and not cell.isChecked() else None))
+        row.addSpacing(4)
+        row.addWidget(button)
         self.select(STEPS[0].id)
-        self.set_intro(True)
-
-    def set_intro(self, on):
-        """Before a folder is open: the nine names and what each does, without pictures or results."""
-        for cell in self.cells.values():
-            cell.set_intro(on)
 
     def select(self, step_id):
         self.cells[step_id].setChecked(True)
 
 
-# --- the details of the selected step -------------------------------------------
+# --- the settings and results of the selected step ------------------------------
 
-class StepPanel(QScrollArea):
-    """Name, one sentence, the facts, that step's controls and the module name."""
+class StepPanel(Panel):
+    """Histogram, the module's name and sentence, warnings about the photo, its settings and result."""
 
-    def __init__(self):
+    def __init__(self, message):
+        """`message`: a label for what the window has to say about the picture on screen."""
         super().__init__()
-        self.setObjectName("Inspector")
-        self.setWidgetResizable(True)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setFocusPolicy(Qt.NoFocus)
         body = QWidget()
-        body.setObjectName("InspectorBody")
         column = QVBoxLayout(body)
-        column.setContentsMargins(16, 14, 16, 16)
-        column.setSpacing(8)
-        title = QHBoxLayout()
-        title.setSpacing(8)
-        self.title, self.ai = QLabel(), AiTag()
+        column.setContentsMargins(10, 14, 10, 0)
+        column.setSpacing(10)
+        self.histogram = Histogram()
+        shelf = QHBoxLayout()
+        shelf.setContentsMargins(4, 0, 4, 0)
+        shelf.addWidget(self.histogram)
+        column.addLayout(shelf)
+
+        self.icon, self.title, self.ai, self.module = QLabel(), QLabel(), AiTag(), QLabel()
+        self.icon.setFixedSize(34, 34)
         self.title.setObjectName("StepTitle")
-        title.addWidget(self.title)
-        title.addWidget(self.ai)
-        title.addStretch(1)
-        column.addLayout(title)
+        self.module.setObjectName("ModuleLabel")
+        names = QHBoxLayout()
+        names.setSpacing(8)
+        names.addWidget(self.title)
+        names.addWidget(self.ai)
+        names.addStretch(1)
+        words = QVBoxLayout()
+        words.setSpacing(0)
+        words.addLayout(names)
+        words.addWidget(self.module)
+        head = QHBoxLayout()
+        head.setContentsMargins(6, 5, 6, 2)
+        head.setSpacing(12)
+        head.addWidget(self.icon)
+        head.addLayout(words, 1)
+        column.addLayout(head)
         self.sentence = QLabel()
-        self.sentence.setObjectName("HelpText")
+        self.sentence.setObjectName("StepSentence")
         self.sentence.setWordWrap(True)
+        self.sentence.setContentsMargins(6, 0, 6, 2)
         column.addWidget(self.sentence)
-        self.facts_box = QWidget()
-        self._grid = QGridLayout(self.facts_box)
-        self._grid.setContentsMargins(0, 6, 0, 6)
-        self._grid.setHorizontalSpacing(12)
-        self._grid.setVerticalSpacing(5)
-        self._grid.setColumnStretch(1, 1)
-        column.addWidget(self.facts_box)
-        self.pages = {}
+        self.note = QLabel()                        # every warning about the photo, in full
+        self.note.setObjectName("Note")
+        self.note.setWordWrap(True)
+        self.note.hide()
+        column.addWidget(self.note)
+
+        self.settings, self.result = Section("Settings"), Section("Result")
+        self.pages, self.feet = {}, {}
+        foot = QHBoxLayout()
+        foot.setContentsMargins(10, 10, 10, 10)
         for step in STEPS:                          # one group of controls per step; only one is visible
             page = self.pages[step.id] = QWidget()
             layout = QVBoxLayout(page)
-            layout.setContentsMargins(0, 4, 0, 4)
+            layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(6)
-            column.addWidget(page)
-        self.module = QLabel()
-        self.module.setObjectName("ModuleLabel")
-        column.addWidget(self.module)
+            self.settings.box.addWidget(page)
+            feet = self.feet[step.id] = QWidget()
+            QHBoxLayout(feet).setContentsMargins(0, 0, 0, 0)
+            feet.layout().setSpacing(8)
+            foot.addWidget(feet)
+        column.addWidget(self.settings)
+        facts = QWidget()
+        self._grid = QGridLayout(facts)
+        self._grid.setContentsMargins(0, 0, 0, 0)
+        self._grid.setHorizontalSpacing(14)
+        self._grid.setVerticalSpacing(9)
+        self._grid.setColumnStretch(1, 1)
+        self.result.box.addWidget(facts)
+        self.result.box.addWidget(message)
+        column.addWidget(self.result)
         column.addStretch(1)
-        self.setWidget(body)
+        self.scroll.setWidget(body)
+        # The scroll bar takes its room from the margin, so nothing moves when it comes.
+        self.scroll.verticalScrollBar().rangeChanged.connect(
+            lambda _low, high: column.setContentsMargins(10, 14, 2 if high else 10, 0))
+        whole = QVBoxLayout(self)
+        whole.setContentsMargins(0, 0, 0, 0)
+        whole.setSpacing(0)
+        whole.addWidget(self.scroll, 1)
+        whole.addLayout(foot)
         self._facts = None
         self.show_step(STEPS[0].id, Told("none", NOT_RUN))
 
+    def set_low(self, low):
+        self.histogram.setFixedHeight(52 if low else 84)
+
+    def set_note(self, warnings):
+        text = "\n".join(first_upper(warning).rstrip(".") + "." for warning in warnings)
+        self.note.setText(text)
+        self.note.setVisible(bool(text))
+
     def show_step(self, step_id, told):
         step = BY_ID[step_id]
+        self.icon.setPixmap(icon_pixmap(f"module_{step_id}", T.ACCENT, 34))
         self.title.setText(step.name)
         self.ai.setVisible(step.ai)
         self.sentence.setText(step.sentence)
-        self.module.setText(f"Module: {step.module}")
+        self.module.setText(step.module)
         for name, page in self.pages.items():
             page.setVisible(name == step_id)
+            self.feet[name].setVisible(name == step_id and self.feet[name].layout().count() > 0)
+        self.settings.setVisible(self.pages[step_id].layout().count() > 0)
         facts = told.facts or [("Result", told.result)]
         if facts == self._facts:
             return
@@ -431,5 +431,6 @@ class StepPanel(QScrollArea):
             text.setObjectName("FactValue")
             text.setWordWrap(True)
             text.setMinimumWidth(60)
+            text.setAlignment(Qt.AlignRight | Qt.AlignTop)
             self._grid.addWidget(label, row, 0, Qt.AlignTop)
             self._grid.addWidget(text, row, 1)

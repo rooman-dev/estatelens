@@ -17,7 +17,6 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 from core import scheduler
 from ui.main_window import MainWindow
 from ui.start_page import recent_shoots, shoot_name
-from ui.steps import NOT_RUN, STEPS
 from ui.style import T, apply_theme
 
 app = QApplication.instance() or QApplication([])
@@ -71,16 +70,12 @@ class StartScreenTests(unittest.TestCase):
         app.processEvents()
         return w
 
-    def test_only_the_drop_area_and_step_names_show_before_a_folder(self):
+    def test_only_the_drop_area_shows_before_a_folder(self):
         w = self.window()
         self.assertTrue(w.start_page.isVisible())
-        for part in (w.list, w.before_pane, w.after_pane, w.panel, w.start_page.recent):
+        for part in (w.list, w.before_pane, w.after_pane, w.panel, w.strip, w.start_page.recent):
             self.assertFalse(part.isVisible())
-        for step in STEPS:
-            cell = w.strip.cells[step.id]
-            self.assertTrue(cell.intro)
-            self.assertIn(step.intro, cell.accessibleName())
-            self.assertNotIn(NOT_RUN, cell.toolTip())
+        self.assertFalse(w.module_menu.isEnabled())
         self.assertFalse(w.whole_button.isEnabled())
         self.assertEqual(w.status.text(), "Choose a folder of RAW, TIFF or JPEG photos")
 

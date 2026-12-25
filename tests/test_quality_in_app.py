@@ -275,7 +275,8 @@ class WindowTests(TempFolder):
         w.list.setCurrentItem(w.bracket_items[0])
         self.assertTrue(w._frame_pool.waitForDone(5000))
         app.processEvents()
-        self.assertIn("too blurred", w.preview_status.text())
+        self.assertIn("too blurred", w.panel.note.text())
+        self.assertFalse(w.panel.note.isHidden())
         self.assertEqual(len(w.before_pane.frames + w.after_pane.frames), 3)
         for i in range(1, 22):
             w.on_frames_ready(w._thumb_generation, i, [])

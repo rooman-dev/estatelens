@@ -134,7 +134,7 @@ QMenu::item:disabled {{ color: {T.TEXT_OFF}; background: transparent; }}
 QMenu::separator {{ height: 1px; background: #383A40; margin: 6px 0; }}
 
 /* ---------- Text ---------- */
-#AppTitleLabel, #ShootLabel, QLabel#SectionTitle {{ font-size: {pt(15)}pt; font-weight: 600; }}
+QLabel#SectionTitle {{ font-size: {pt(15)}pt; font-weight: 600; }}
 #StartTitle {{ font-size: {pt(24)}pt; font-weight: 600; }}
 #StartLine {{ color: {T.TEXT_2}; font-size: {pt(15)}pt; }}
 #StepTitle {{ font-size: {pt(21)}pt; font-weight: 600; }}

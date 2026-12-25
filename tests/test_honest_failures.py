@@ -227,7 +227,7 @@ class RunTests(TempFolder):
             self.assertEqual(self.process(), ["done"] * 3)          # the same button, now Resume
         prompt.assert_not_called()
         self.assertEqual(Path(self.jobs()[0]["output_path"]).stat().st_mtime_ns, first)
-        self.assertEqual(self.window.process_button.text(), "Process")
+        self.assertEqual(self.window.process_button.text(), "Process again")
 
     def test_cancel_works_while_waiting_for_memory(self):
         self.scan(2)

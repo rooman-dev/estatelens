@@ -27,7 +27,8 @@ from ui.steps import STEPS, Photo, tell  # noqa: E402
 from ui.style import T, apply_theme  # noqa: E402
 from ui.widgets import (  # noqa: E402
     PIPELINE_STEPS, STEPS_ROLE, THUMB_ROLE, AnimatedButton, BracketDelegate, FolderCard, ProgressBar, count_photos,
-    Slider, AutoSwitch, describe_output, icon_pixmap, new_pipeline_record, pipeline_summary, update_pipeline_record,
+    Slider, AutoSwitch, describe_output, icon_pixmap, new_pipeline_record, pipeline_summary, row_warnings,
+    update_pipeline_record,
 )
 
 app = QApplication.instance() or QApplication([])
@@ -77,7 +78,7 @@ class BracketRowTests(unittest.TestCase):
         row = parse("Photo 1  (1/50)  — ✓ long_fused.jpg · level · sky kept: scene unsure · web ✓", 0)
         self.assertEqual((row["note"], row["detail"]), ("sky kept: scene unsure", "long_fused.jpg · level · web ✓"))
 
-    def test_compare_button_and_scene_tag_do_not_overlap_and_stay_in_the_cell(self):
+    def test_compare_button_stays_on_the_picture(self):
         delegate = BracketDelegate()
         model = QStandardItemModel()
         item = QStandardItem("Photo 1  (1/50)  — ✓ long_fused.jpg")
@@ -87,10 +88,23 @@ class BracketRowTests(unittest.TestCase):
         for room in (150, 300, 500):
             option.rect.setWidth(room)
             cell = delegate._cell(QRectF(QPointF(0, 0), delegate.sizeHint(option, index)))
-            button, tag = delegate._compare_rect(cell, delegate._parse(index)), delegate._scene_rect(cell)
+            button = delegate._compare_rect(cell, delegate._parse(index))
             self.assertTrue(delegate._picture_rect(cell).contains(button))
-            self.assertTrue(cell.contains(tag))
-            self.assertGreater(tag.top(), delegate._picture_rect(cell).bottom() + 38)     # below the two text lines
+            self.assertTrue(cell.contains(delegate._picture_rect(cell)))
+
+    def test_the_list_says_in_a_few_words_what_the_panel_says_in_full(self):
+        text = ("Photo 1  (1/3873 ISO21, 1/391 ISO21)  — ✓ ⚠ 2 of 3 frames may not line up: check for double edges · "
+                "a_fused.jpg · sky kept: scene unsure · web ✓")
+        self.assertEqual(BracketDelegate._state(parse(text, 0)), ("Needs a look", T.WARNING))
+        self.assertEqual(row_warnings(text), ["2 of 3 frames may not line up: check for double edges",
+                                              "sky kept: scene unsure"])
+        for fine in ("Photo 1  (0 EV)  — ✓ a.jpg · web ✓",
+                     "Photo 1  (0 EV)  — ✓ ⚠ full size (tiled, low memory) · a.jpg"):
+            self.assertEqual(BracketDelegate._state(parse(fine, 0)), ("Finished", T.SUCCESS))
+            self.assertEqual(row_warnings(fine), [])
+        failed = "Photo 2  (0 EV)  — ✗ failed: could not read b.dng (damaged)"
+        self.assertEqual(BracketDelegate._state(parse(failed, 1))[0], "Failed")
+        self.assertEqual(row_warnings(failed), ["failed: could not read b.dng (damaged)"])
 
     def test_other_rows(self):
         self.assertEqual(parse("      IMG_0001.CR3", 0), {"kind": "file", "text": "IMG_0001.CR3"})
@@ -408,7 +422,7 @@ class NowProcessingTests(unittest.TestCase):
         self.assertLessEqual(max(image.width(), image.height()), 720)
         self.assertGreater(image.height(), image.width())
 
-    def test_grid_and_strip_show_the_middle_exposure(self):
+    def test_list_shows_the_middle_exposure(self):
         frames = []
         for n in range(3):
             path = self.dir / f"f{n}.jpg"
@@ -424,19 +438,19 @@ class NowProcessingTests(unittest.TestCase):
             app.processEvents()
             picture = window.bracket_items[0].data(THUMB_ROLE)
             self.assertAlmostEqual(picture.toImage().pixelColor(5, 5).red(), 80, delta=2)      # the middle frame
-            self.assertIsNotNone(window.strip.cells["exposures"]._image)
+            self.assertTrue(window.strip.cells["exposures"].live)
             window.on_pipeline_reset()                                     # a new folder: nothing is left over
-            self.assertIsNone(window.strip.cells["exposures"]._image)
+            self.assertFalse(window.strip.cells["exposures"].live)
         finally:
             window.close()
 
-    def test_process_button_turns_into_cancel(self):
+    def test_process_button_turns_into_stop(self):
         window = MainWindow()
         try:
             window.set_busy(True, processing=True)
-            self.assertEqual(window.process_button.text(), "Cancel")
+            self.assertEqual(window.process_button.text(), "Stop")
             window.set_busy(False)
-            self.assertEqual(window.process_button.text(), "Process")
+            self.assertEqual(window.process_button.text(), "Process all")
         finally:
             window.close()
 

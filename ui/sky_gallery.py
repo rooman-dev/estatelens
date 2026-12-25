@@ -40,6 +40,13 @@ class SkyGallery(QListWidget):
             self.addItem(item)
         self.select_path(sky_presets.DEFAULT)
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.isWrapping():                       # two beside each other, whatever the panel's width
+            cell = min(130, (self.viewport().width() - 2) // 2)
+            self.setGridSize(QSize(cell, 92))
+            self.setIconSize(QSize(cell - 12, 66))
+
     def select_path(self, path):
         for i in range(self.count()):
             if self.item(i).data(Qt.UserRole) == path:

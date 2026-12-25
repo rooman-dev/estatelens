@@ -54,11 +54,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 import rawpy
-from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThread, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPainter, QPixmap
+from PySide6.QtCore import QObject, QRunnable, Qt, QThread, QThreadPool, QTimer, QUrl, Signal, Slot
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-    QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QDialog, QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMenu,
+    QMessageBox, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from core import desktop_jobs, echolearn, manual, scheduler
@@ -68,7 +68,7 @@ from core.staged import StagedOutput
 from core.preflight import bracket_bytes, check_output
 from core.truevertical import Turn, hand_note
 from core.prototype import (
-    BRACKET_SIZE, CLAHE_CLIP, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, SATURATION, TIFF_EXTS, brightness, describe_exposure,
+    BRACKET_SIZE, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, TIFF_EXTS, brightness, describe_exposure,
     bracket_warnings, brighten_if_dark_room, enhance, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
     is_own_output, pair_stem, unsupported_warning,
 )
@@ -78,21 +78,22 @@ from processing.single_image import prepare_single
 from processing.quality_gate import check_bracket, flag_missing_exposure, plain_reasons
 from processing.scenesense import classify_scene, is_exterior
 from processing.sky_replace import read_rgb
-from ui import motion
 from ui.compare import CompareDialog, line_up
 from ui.zoom import Zoom
 from ui.sky_gallery import SkyGallery
 from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
 from ui.manual_controls import Choice, Control, Removal, StepTools
-from ui.motion import Toast, Tween, fade_window_in
+from ui.motion import Toast, fade_window_in
 from ui.start_page import RecentSignals, RecentTask, StartPage, shoot_name
 from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_preview, to_array, to_qimage
-from ui.style import T, apply_theme
+from ui.style import T, apply_theme, dark_title_bar
+from ui.viewer import ImagePane, Viewer
+from ui.work_page import BAR_HEIGHT, MARGIN, STAT_HEIGHT, PhotoCard, ToolButton, ToolColumn, WorkPage
 from ui.steps import NO_PREVIEW, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell
 from ui.widgets import (
     SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, THUMB_ROLE, UPDATING, AnimatedButton, BracketList, ElidedLabel, FolderCard,
-    ProgressBar, Slider, ToggleSwitch, app_logo, count_photos, new_pipeline_record, pipeline_summary, update_pipeline_record,
-    describe_output, divider, field_label, help_text, icon, icon_pixmap, section_title,
+    ProgressBar, Slider, ToggleSwitch, app_logo, count_photos, new_pipeline_record, pipeline_summary, row_warnings,
+    update_pipeline_record, describe_output, divider, field_label, help_text,
 )
 
 WARNING_COLOR = QColor(T.WARNING)
@@ -312,140 +313,6 @@ def describe_sizes(index, before_size, after_size, half_size, straightened=None)
                      "cropped" if straightened is None else "cropped to the area every frame shows")
     suffix = f" ({', '.join(notes)})" if notes else ""
     return f"Photo {index + 1}: {before_w}×{before_h} → {after_w}×{after_h}{suffix}"
-
-
-class ImagePane(QLabel):
-    """Shows a QImage scaled to fit whatever size the layout gives it.
-
-    Size policy is Ignored on purpose: a QLabel sized to its own pixmap grows the
-    layout, which resizes the label, which rescales the pixmap, so previews creep
-    larger on every resize. Ignored breaks that loop.
-    """
-
-    def __init__(self, placeholder):
-        super().__init__(placeholder)
-        self.setAlignment(Qt.AlignCenter)
-        self.setMinimumSize(160, 120)
-        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
-        self.frames = []
-        self.zoom = None
-        self.setToolTip("Wheel to zoom, drag to pan, double-click for 100% or fit")
-        self._placeholder = placeholder
-        self._image = None
-        self._scaled = None       # the photo scaled to the pane, painted by paintEvent
-        self._old = None          # the photo it replaces, faded out underneath
-        self._fade = Tween(self, 1.0)
-
-    def set_image(self, image):
-        self.frames = []
-        # Look only: the new photo cross-fades over the old one in 350 ms.
-        self._old = self._scaled if self._fade.value > 0.5 else self._old
-        self._image = image
-        self.setText("")
-        self._redraw()
-        self._fade.set(0.0)
-        self._fade.to(1.0, motion.IMAGE)
-
-    def frame(self):
-        if self._image is None:
-            return QRectF()
-        size = self._image.size().scaled(self.size(), Qt.KeepAspectRatio)
-        frame = QRectF((self.width()-size.width())/2, (self.height()-size.height())/2,
-                       size.width(), size.height())
-        return self.zoom.limit_fit(self, frame) if self.zoom else frame
-
-    def set_frames(self, frames):
-        self.clear_image()
-        self.frames = frames
-        self.setText("")
-        self.update()
-
-    def set_message(self, text):
-        """No picture, and why."""
-        self.clear_image()
-        self.setText(text)
-
-    def frame_columns(self):
-        """Columns that show the exposures largest."""
-        shape = next((im.width() / im.height() for im, _label in self.frames if im is not None), 1.5)
-        count = len(self.frames)
-
-        def height(columns):
-            rows = (count + columns - 1) // columns
-            return min((self.width() / columns - 8) / shape, self.height() / rows - 46)
-        return max(range(1, count + 1), key=height)
-
-    def clear_image(self):
-        self.frames = []
-        self._image = self._scaled = self._old = None
-        self._fade.set(1.0)
-        self.setText(self._placeholder)
-
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self._old = None          # sized for the old pane: drop it rather than draw it wrong
-        self._redraw()
-
-    def paintEvent(self, event):
-        super().paintEvent(event)  # the pane's background and border
-        painter = QPainter(self)
-        if self.frames:
-            painter.setRenderHint(QPainter.SmoothPixmapTransform)
-            painter.setPen(QColor(T.TEXT_2))
-            count = len(self.frames)
-            columns = self.frame_columns()
-            rows = (count + columns - 1) // columns
-            w, h = self.width()/columns, self.height()/rows
-            for i, (image, label) in enumerate(self.frames):
-                cell = QRectF(i % columns*w, i // columns*h, w, h).adjusted(4, 4, -4, -4)
-                area = cell.adjusted(0, 0, 0, -38)
-                if image is not None:
-                    target = QRectF(image.rect())
-                    target.setSize(target.size().scaled(area.size(), Qt.KeepAspectRatio))
-                    target.moveCenter(area.center())
-                    painter.drawImage(target, image)
-                else:
-                    painter.drawText(area, Qt.AlignCenter, "Preview unavailable")
-                painter.drawText(QRectF(cell.left(), area.bottom(), cell.width(), 38),
-                                 Qt.AlignCenter | Qt.TextWordWrap, label)
-            return
-        if self._image is None:   # empty state: a picture icon above the placeholder text
-            centre = self.rect().center()
-            painter.drawPixmap(centre.x() - 16, centre.y() - 48, icon_pixmap("image", T.BORDER_STRONG, 32))
-            return
-        painter.setRenderHint(QPainter.SmoothPixmapTransform)
-        if self.zoom and self.zoom.factor != 1:
-            image = self.zoom.full[self.zoom.views.index(self)] if self.zoom.full else self._image
-            painter.drawImage(self.zoom.target(self.frame()), image)
-            self.zoom.paint_percent(painter, self)
-            return
-        t = self._fade.value
-        if self._old is not None and t < 1.0:
-            painter.setOpacity(1.0 - t)
-            self._draw_centred(painter, self._old, 1.0)
-        if self._scaled is not None:
-            painter.setOpacity(t)
-            self._draw_centred(painter, self._scaled, 0.985 + 0.015 * t)
-        if t >= 1.0:
-            self._old = None
-        if self.zoom:
-            self.zoom.paint_percent(painter, self)
-
-    def _draw_centred(self, painter, pixmap, scale):
-        ratio = pixmap.devicePixelRatio() or 1.0
-        w, h = pixmap.width() / ratio * scale, pixmap.height() / ratio * scale
-        x, y = (self.width() - w) / 2, (self.height() - h) / 2
-        painter.drawPixmap(QRectF(x, y, w, h), pixmap, QRectF(pixmap.rect()))
-
-    def _redraw(self):
-        if self._image is None:
-            return
-        ratio = self.devicePixelRatioF()
-        scaled = QPixmap.fromImage(self._image).scaled(
-            (self.frame().size() * ratio).toSize(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        scaled.setDevicePixelRatio(ratio)
-        self._scaled = scaled
-        self.update()
 
 
 def fit_preview(path):
@@ -1419,13 +1286,28 @@ def same_folder(a, b):
         return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
+class Message(QLabel):
+    """What the window has to say about the picture on screen; takes no room when there is nothing."""
+
+    def __init__(self):
+        super().__init__()
+        self.setWordWrap(True)
+        self.hide()
+
+    def setText(self, text):
+        super().setText(text)
+        self.setVisible(bool(text))
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("EstateLens")
         self.setWindowIcon(QIcon(app_logo(64)))
-        self.resize(1360, 840)
-        self.setMinimumSize(1140, 660)
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1440, screen.width()), min(870, screen.height() - 32))      # 32: the title bar
+        self.setMinimumSize(1140, 640)
+        self.setAcceptDrops(True)
 
         self.input_dir = None
         self.output_dir = None
@@ -1437,7 +1319,7 @@ class MainWindow(QMainWindow):
         self._fail_reasons, self._stop_reason = [], ""
         self._thread = None
         self._worker = None
-        self._busy = False
+        self._busy = self._processing = False
         self._close_pending = False
         self._recovery = None
         self._resuming = None
@@ -1535,7 +1417,6 @@ class MainWindow(QMainWindow):
             "Input folder", "folder", "Choose a shoot folder",
             "Drop it here or click to browse", describe=lambda path: count_photos(
                 path, RAW_EXTS, TIFF_EXTS, JPEG_EXTS))
-        self.input_button.setShortcut("Ctrl+O")
         self.input_label = self.input_button
         # Shown only for folders whose files have no EXIF timestamps (see on_scan_finished).
         self.frames_label = field_label("Exposures per photo (no timestamps found)")
@@ -1633,7 +1514,7 @@ class MainWindow(QMainWindow):
         self.suggestion_button = AnimatedButton("Apply")
         self.suggestion_button.setToolTip("Set the sliders to the suggested values for the selected photo.")
         self.suggestion_button.clicked.connect(self.apply_suggestion)
-        self.process_button = AnimatedButton("Process", variant="primary", trailing=None)
+        self.process_button = AnimatedButton("Process all", variant="primary", trailing=None)
         self.process_button.setObjectName("PrimaryButton")
         self.process_button.setToolTip("Merge, straighten and export every photo with the options of each step.")
         self.process_button.setEnabled(False)
@@ -1658,43 +1539,52 @@ class MainWindow(QMainWindow):
         self.zoom.requested.connect(self.request_detail)
         self.after_pane.setObjectName("PreviewImageLabel")
         self.after_pane.setAccessibleName("After preview")
-        self.before_caption = ElidedLabel("Before")
-        self.before_caption.setObjectName("PaneCaption")
-        self.after_caption = ElidedLabel("After")
-        self.after_caption.setObjectName("PaneCaption")
-        self.preview_status = QLabel("Process the photos, or click one that is already done.")
+        self.before_caption, self.after_caption = self.before_pane.caption, self.after_pane.caption
+        self.after_column = self.after_pane             # hidden while a step shows only one picture
+        self.zoom.corner = False                        # the size stands under the photos
+        self.viewer = Viewer(self.before_pane, self.after_pane)
+        self.preview_status = Message()
         self.preview_status.setObjectName("PreviewCaptionLabel")
-        self.preview_status.setWordWrap(True)
         self.sky_button = AnimatedButton("Preview sky")
-        self.sky_button.setIcon(icon("sky"))
         self.sky_button.setToolTip("Show what AeroSwap detects as sky in the selected photo and the "
                                    "replacement, or why the sky is left alone.")
         self.sky_button.setEnabled(False)
-        self.choose_sky_button = AnimatedButton("Use my own sky…")
-        self.choose_sky_button.setIcon(icon("swap"))
+        self.choose_sky_button = AnimatedButton("Use my own…")
         self.choose_sky_button.setToolTip("Use your own sky photo instead of a preset.")
         self.choose_sky_button.setEnabled(False)
-        self.save_sky_button = AnimatedButton("Save sky version…")
-        self.save_sky_button.setIcon(icon("save"))
+        self.save_sky_button = AnimatedButton("Save version…")
         self.save_sky_button.setToolTip("Save the previewed sky version as a new full-size file. "
                                         "Existing photos are never overwritten.")
         self.save_sky_button.setEnabled(False)
         self.photo_button = AnimatedButton("Back to photo")
-        self.photo_button.setIcon(icon("image"))
         self.photo_button.setToolTip("Leave the sky preview and show the saved photo again.")
         self.photo_button.setEnabled(False)
-        self.whole_button = AnimatedButton("First and final")
-        self.whole_button.setCheckable(True)
+        # The tools beside the photo list.
+        self.move_button = ToolButton("Move", "tool_move", "Drag a zoomed photo with the mouse", checkable=True)
+        self.move_button.setChecked(True)
+        self.move_button.toggled.connect(lambda on: setattr(self.zoom, "pan", on))
+        self.zoom_in_button = ToolButton("Zoom +", "tool_zoom_in", "Zoom in")
+        self.zoom_in_button.clicked.connect(lambda: self.zoom_by(1.25))
+        self.zoom_out_button = ToolButton("Zoom −", "tool_zoom_out", "Zoom out")
+        self.zoom_out_button.clicked.connect(lambda: self.zoom_by(0.8))
+        self.fit_button = ToolButton("Fit", "tool_fit", "Show the whole photo")
+        self.fit_button.clicked.connect(lambda: self.zoom_by(0))
+        self.view_buttons, views = {}, QButtonGroup(self)
+        for view, name, tip in (("both", "Both", "Before and after beside each other"),
+                                ("slide", "Slide", "One photo with a divider to drag"),
+                                ("result", "Result", "Only the photo after the step")):
+            button = self.view_buttons[view] = ToolButton(name, f"tool_{view}", tip, checkable=True)
+            button.clicked.connect(lambda _on=False, view=view: self.viewer.set_view(view))
+            views.addButton(button)
+        self.view_buttons["both"].setChecked(True)
+        self.whole_button = ToolButton("Original", "tool_original", "Show the middle exposure from the camera and the "
+                                       "finished photo, in full resolution when zoomed", checkable=True)
         self.whole_button.setEnabled(False)
-        self.whole_button.setToolTip("Show the middle exposure beside the finished photo, in full resolution when zoomed.")
         self.whole_button.clicked.connect(self.show_whole)
-        self.compare_button = AnimatedButton("Compare")
-        self.compare_button.setIcon(icon("compare", T.ACCENT_TEXT))
-        self.compare_button.setToolTip("Open the selected photo's before and after in one frame, "
-                                       "with a divider you move with the mouse.")
+        self.compare_button = ToolButton("Compare", "compare", "Open the selected photo's before and after in one "
+                                         "frame, with a divider you move with the mouse")
         self.compare_button.setEnabled(False)
-        for button in (self.sky_button, self.choose_sky_button, self.save_sky_button, self.photo_button,
-                       self.compare_button):
+        for button in (self.sky_button, self.choose_sky_button, self.save_sky_button, self.photo_button):
             button.setProperty("role", "tool")
         for button in (self.input_button, self.output_button, self.process_button, self.sky_button,
                        self.choose_sky_button, self.save_sky_button, self.photo_button, self.compare_button):
@@ -1722,92 +1612,42 @@ class MainWindow(QMainWindow):
         self.scene_button.setToolTip("Wrong room? Pick the right one; the sky and the web copy are made to match.")
         self.scene_button.setEnabled(False)
         self.scene_button.clicked.connect(lambda: self.scene_menu(self._pipeline_focus, self.scene_button))
-        self.follow_button = AnimatedButton("Follow live", variant="ghost")
-        self.follow_button.setIcon(icon("play", T.TEXT))
+        self.follow_button = ToggleSwitch("Follow live")
         self.follow_button.setToolTip("Show the photo being processed now.")
         self.follow_button.setVisible(False)
-        self.follow_button.clicked.connect(self.follow_live)
+        self.follow_button.clicked.connect(lambda on: self.follow_live() if on else self.stop_following())
 
-        # --- layout: top bar / step strip / [grid | viewer | step details] / status bar ----
-        header = QWidget()
-        header.setObjectName("AppHeader")
-        header.setAttribute(Qt.WA_StyledBackground, True)
-        header.setFixedHeight(60)
-        top = QHBoxLayout(header)
-        top.setContentsMargins(16, 0, 16, 0)
-        top.setSpacing(10)
-        title_label = QLabel("EstateLens")
-        title_label.setObjectName("AppTitleLabel")
-        self.shoot_label = ElidedLabel("No shoot open", elide=Qt.ElideRight)
-        self.shoot_label.setObjectName("ShootLabel")
-        self.count_label = QLabel()
-        self.count_label.setObjectName("CountLabel")
-        self.count_label.setContentsMargins(1, 0, 0, 0)     # under the first letter of the shoot name
-        self.count_label.setVisible(False)          # until a folder is open
-        names = QGridLayout()                       # both names share a row, so they line up
-        names.setHorizontalSpacing(24)
-        names.setVerticalSpacing(1)
-        names.setRowStretch(0, 1)
-        names.setRowStretch(3, 1)
-        names.setColumnStretch(1, 1)
-        names.addWidget(title_label, 1, 0)
-        names.addWidget(self.shoot_label, 1, 1)
-        names.addWidget(self.count_label, 2, 1)
-        top.addLayout(names, 1)
-        for card in (self.input_button, self.output_button):
-            card.setFixedWidth(250)
-            top.addWidget(card)
-        top.addWidget(self.process_button)
-
-        self.strip = StepStrip()
-        self.strip.picked.connect(self.pick_step)
-
-        # Left: the shoot.
-        sidebar = QWidget()
-        sidebar.setObjectName("Sidebar")
-        side = QVBoxLayout(sidebar)
-        side.setContentsMargins(10, 10, 4, 8)
-        side.setSpacing(6)
-        side_top = QHBoxLayout()
-        side_top.addWidget(section_title("Photos"))
-        side_top.addStretch(1)
-        side_top.addWidget(self.follow_button)
-        side.addLayout(side_top)
-        side.addWidget(self.quality_summary)
+        # --- layout: menu bar / tools, photos, viewer, module bar, module settings (see WorkPage) ----
         frames_row = QHBoxLayout()
         frames_row.addWidget(self.frames_label, 1)
         frames_row.addWidget(self.frames_per_bracket)
-        side.addLayout(frames_row)
-        side.addWidget(self.subfolder_box)
-        side.addWidget(self.list, 1)
+        self.photo_card = PhotoCard(self.list, self.follow_button, self.quality_summary, frames_row, self.subfolder_box)
+        self.tool_column = ToolColumn(
+            (self.move_button, self.zoom_in_button, self.zoom_out_button, self.fit_button),
+            (*self.view_buttons.values(), self.whole_button, self.compare_button))
+        self.strip = StepStrip(self.process_button)
+        self.strip.picked.connect(self.pick_step)
 
-        # Centre: the photo before and after the selected step.
-        viewer = QWidget()
-        viewer.setObjectName("ViewerPanel")
-        viewer_layout = QVBoxLayout(viewer)
-        viewer_layout.setContentsMargins(12, 10, 12, 10)
-        viewer_layout.setSpacing(8)
-        panes = QHBoxLayout()
-        panes.setSpacing(10)
-        self.after_column = QWidget()
-        for caption, pane, holder in ((self.before_caption, self.before_pane, QWidget()),
-                                      (self.after_caption, self.after_pane, self.after_column)):
-            column = QVBoxLayout(holder)
-            column.setContentsMargins(0, 0, 0, 0)
-            column.setSpacing(0)
-            column.addWidget(caption)
-            column.addWidget(pane, 1)
-            panes.addWidget(holder, 1)
-        viewer_layout.addLayout(panes, 1)
-        caption_row = QHBoxLayout()
-        caption_row.setSpacing(8)
-        caption_row.addWidget(self.preview_status, 1)
-        caption_row.addWidget(self.whole_button)
-        caption_row.addWidget(self.compare_button)
-        viewer_layout.addLayout(caption_row)
+        # Under the photos: size, message, progress.
+        self.zoom_label, self.size_label, self.count_label = QLabel("Fit"), QLabel(), QLabel()
+        for label in (self.zoom_label, self.size_label):
+            label.setObjectName("StatText")
+        self.count_label.setObjectName("CountLabel")
+        self.status.setAlignment(Qt.AlignRight)
+        self.progress.setFixedWidth(200)
+        self.progress_label.hide()
+        stat = QWidget()
+        stat_row = QHBoxLayout(stat)
+        stat_row.setContentsMargins(10, 0, 24, 0)
+        stat_row.setSpacing(18)
+        for part in (self.zoom_label, self.size_label):
+            stat_row.addWidget(part)
+        stat_row.addWidget(self.status, 1)
+        for part in (self.progress, self.count_label):
+            stat_row.addWidget(part)
 
         # Right: the selected step, with the controls that belong to it.
-        self.panel = StepPanel()
+        self.panel = StepPanel(self.preview_status)
         page = {name: widget.layout() for name, widget in self.panel.pages.items()}
         for name, toggle, note in (("exposures", self.half_size, "Quick preview at half resolution."),
                                    ("merge", self.align, "Corrects small camera movement between shots."),
@@ -1826,7 +1666,7 @@ class MainWindow(QMainWindow):
             for control in self.controls:
                 if control.step == step:
                     control.add_to(page[step])
-            tools.add_buttons_to(page[step])
+            tools.add_buttons_to(self.panel.feet[step].layout())
         for label, button in ((self.slider_scope, self.edit_all_button),
                               (self.suggestion_label, self.suggestion_button)):
             row = QHBoxLayout()
@@ -1851,34 +1691,15 @@ class MainWindow(QMainWindow):
             sky.addLayout(row)
         sky.addWidget(self.sky_gallery)
 
-        splitter = QSplitter(Qt.Horizontal)
-        splitter.setObjectName("MainSplitter")
-        splitter.setHandleWidth(1)
-        splitter.setChildrenCollapsible(False)
-        sidebar.setMinimumWidth(200)
-        self.panel.setMinimumWidth(362)
-        for n, part in enumerate((sidebar, viewer, self.panel)):
-            splitter.addWidget(part)
-            splitter.setStretchFactor(n, 1 if n == 1 else 0)
-        splitter.setSizes([320, 678, 362])
+        self.work = WorkPage(self.tool_column, self.photo_card, self.viewer, stat, self.strip, self.panel)
+        self.strip.hovered.connect(lambda cell: self.work.tip.announce(cell.step, cell) if cell else self.work.tip.leave())
+        self.strip.picked.connect(lambda _step: self.work.tip.leave())
+        self._drawn = QTimer(self)                  # both panes often change together: look once
+        self._drawn.setSingleShot(True)
+        self._drawn.timeout.connect(self.refresh_readouts)
+        for signal in (self.before_pane.changed, self.after_pane.changed, self.zoom.changed):
+            signal.connect(lambda: self._drawn.start(0))
 
-        status_bar = QWidget()
-        status_bar.setObjectName("StatusBar")
-        status_bar.setAttribute(Qt.WA_StyledBackground, True)
-        status_bar.setFixedHeight(32)
-        status_layout = QHBoxLayout(status_bar)
-        status_layout.setContentsMargins(16, 0, 16, 0)
-        status_layout.setSpacing(12)
-        status_layout.addWidget(self.status, 1)
-        status_layout.addWidget(self.progress_label)
-        self.progress.setFixedWidth(220)
-        status_layout.addWidget(self.progress)
-
-        rows = QVBoxLayout()
-        rows.setContentsMargins(0, 0, 0, 0)
-        rows.setSpacing(0)
-        rows.addWidget(header)
-        rows.addWidget(self.strip)
         # Until a folder is open, one page to choose it takes the place of the three columns.
         self.start_page = StartPage()
         self.start_page.drop.button.clicked.connect(self.choose_input)
@@ -1889,14 +1710,13 @@ class MainWindow(QMainWindow):
         self._recent_asked = False
         self.pages = QStackedWidget()
         self.pages.addWidget(self.start_page)
-        self.pages.addWidget(splitter)
-        rows.addWidget(self.pages, 1)
-        rows.addWidget(status_bar)
-        central = QWidget()
-        central.setLayout(rows)
-        self.setCentralWidget(central)
-        # A short notice in the bottom-right corner when a run ends; it never blocks anything.
-        self.toast = Toast(central, T, bottom=32 + 14)   # clear of the 32 px status bar
+        self.pages.addWidget(self.work)
+        self.setCentralWidget(self.pages)
+        # A short notice above the module bar when a run ends; it never blocks anything.
+        self.toast = Toast(self.pages, T, bottom=BAR_HEIGHT + STAT_HEIGHT + 2 * MARGIN,
+                           right=lambda: self.panel.width() + 3 * MARGIN)
+        self.build_folders_dialog()
+        self.build_menus()
         self._run_started = None
 
         self.input_button.clicked.connect(self.choose_input)
@@ -1911,7 +1731,8 @@ class MainWindow(QMainWindow):
         self.photo_button.clicked.connect(self.show_photo_selected)
         self.compare_button.clicked.connect(lambda: self.open_compare(self._shown))
         self.list.itemDelegate().compareClicked.connect(self.open_compare)
-        self.list.itemDelegate().sceneClicked.connect(self.scene_menu)
+        self.list.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(self.photo_menu)
         self.list.currentItemChanged.connect(self.on_list_selection)
         self.list.currentItemChanged.connect(self.on_pipeline_selection)
         self.web_export.toggled.connect(lambda _on: self.lock_controls())
@@ -1931,9 +1752,162 @@ class MainWindow(QMainWindow):
 
     def showEvent(self, event):
         super().showEvent(event)
+        dark_title_bar(self)
         if not self._recent_asked:
             self._recent_asked = True
             self._thumb_pool.start(RecentTask(scheduler.DEFAULT_DB, load_thumbnail, self._recent_signals))
+
+    # --- menus and folders ----------------------------------------------------
+
+    def build_folders_dialog(self):
+        """The two folder cards; a folder can also be dropped on them."""
+        self.folders_dialog = dialog = QDialog(self)
+        dialog.setWindowTitle("Folders")
+        dialog.setMinimumWidth(460)
+        column = QVBoxLayout(dialog)
+        column.setContentsMargins(18, 16, 18, 18)
+        column.setSpacing(6)
+        for name, card in (("Shoot", self.input_button), ("Finished photos", self.output_button)):
+            column.addWidget(field_label(name))
+            column.addWidget(card)
+            column.addSpacing(8)
+        close = AnimatedButton("Close")
+        close.setProperty("role", "tool")
+        close.clicked.connect(dialog.accept)
+        column.addWidget(close, 0, Qt.AlignRight)
+
+    def show_folders(self):
+        dark_title_bar(self.folders_dialog)
+        self.folders_dialog.open()
+
+    def build_menus(self):
+        bar = self.menuBar()
+
+        def add(menu, text, slot, keys=None):
+            action = QAction(text, self)
+            action.triggered.connect(lambda _on=False: slot())
+            if keys:
+                action.setShortcut(keys)
+            menu.addAction(action)
+            return action
+        file = bar.addMenu("File")
+        self.open_action = add(file, "Open shoot folder…", self.choose_input, "Ctrl+O")
+        self.output_action = add(file, "Choose output folder…", self.choose_output)
+        file.addSeparator()
+        self.explore_action = add(file, "Show the shoot in File Explorer", lambda: self.explore(self.input_dir))
+        self.explore_output_action = add(file, "Show the finished photos", lambda: self.explore(self.output_dir))
+        file.addSeparator()
+        self.close_action = add(file, "Close shoot", self.close_shoot)
+        add(file, "Exit", self.close)
+        add(bar.addMenu("Settings"), "Folders…", self.show_folders)
+        self.module_menu = bar.addMenu("Modules")
+        for step in STEPS:
+            add(self.module_menu, step.name, lambda name=step.id: self.pick_step(name))
+        self.view_menu = view = bar.addMenu("View")
+        add(view, "Zoom in", self.zoom_in_button.click, "Ctrl++")
+        add(view, "Zoom out", self.zoom_out_button.click, "Ctrl+-")
+        add(view, "Fit", self.fit_button.click, "Ctrl+0")
+        view.addSeparator()
+        for button in (*self.view_buttons.values(), self.whole_button, self.compare_button):
+            add(view, "Compare…" if button is self.compare_button else button.text(), button.click)
+        add(bar.addMenu("Help"), "About EstateLens", self.show_about)
+        file.aboutToShow.connect(self.update_menus)
+        self.update_menus()
+
+    def update_menus(self):
+        shoot = self.input_dir is not None
+        self.open_action.setEnabled(self.input_button.isEnabled())
+        self.output_action.setEnabled(self.output_button.isEnabled())
+        self.explore_action.setEnabled(shoot)
+        self.explore_output_action.setEnabled(shoot and Path(self.output_dir).is_dir())
+        self.close_action.setEnabled(shoot and self.can_leave())
+        self.module_menu.setEnabled(shoot)
+        self.view_menu.setEnabled(shoot)
+
+    def explore(self, folder):
+        if folder is not None and Path(folder).is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
+
+    def show_about(self):
+        QMessageBox.information(self, "About EstateLens", "EstateLens\n\nMerges exposures, straightens walls, sets "
+                                "colour and replaces skies for whole folders of property photos. "
+                                "Everything runs on this computer.")
+
+    def can_leave(self):
+        """True if nothing is writing or reading files of this shoot."""
+        return not self._busy and self._thread is None and self._sky_thread is None and self._post_thread is None \
+            and not self._post_timer.isActive() and not self._post_queue
+
+    def close_shoot(self):
+        """Back to the start page. Finished files stay where they are."""
+        if self.input_dir is None or not self.can_leave():
+            return
+        self.input_dir = self.output_dir = None
+        self.list.clear()
+        self.brackets, self.bracket_items = [], []
+        self._manual, self._recovery, self._resuming = {}, None, None
+        self._cancelled_run = self._paused = False
+        self.clear_previews()
+        self.reset_quality()
+        self.on_pipeline_reset()
+        self.clear_subfolders()
+        self.frames_label.setVisible(False)
+        self.frames_per_bracket.setVisible(False)
+        self.input_label.setText("")
+        self.output_label.setText("")
+        self.setWindowTitle("EstateLens")
+        self.set_busy(False)
+        self.pages.setCurrentIndex(0)
+        self.start_page.setFocus()
+        self._thumb_pool.start(RecentTask(scheduler.DEFAULT_DB, load_thumbnail, self._recent_signals))
+
+    def dragEnterEvent(self, event):
+        if self.input_button.isEnabled() and FolderCard._dropped_folder(event.mimeData()) is not None:
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        folder = FolderCard._dropped_folder(event.mimeData())
+        if folder is not None and self.input_button.isEnabled():
+            event.acceptProposedAction()
+            self.set_input(Path(folder))
+
+    # --- tools ------------------------------------------------------------------
+
+    def zoom_by(self, change):
+        """Zoom the photos on screen around their middle; 0 shows them whole."""
+        if change == 0:
+            self.zoom.reset(self.zoom.sizes)
+        elif self.zoom.sizes:
+            view = self.before_pane if self.after_pane.isHidden() else self.after_pane
+            self.zoom.zoom_to(view, self.zoom.factor * change)
+
+    def refresh_readouts(self):
+        """The histogram, zoom and size of what is on screen now."""
+        pane = self.after_pane if not self.after_pane.isHidden() and self.after_pane.picture() else self.before_pane
+        self.panel.histogram.show_image(pane.picture())
+        zoomed = bool(self.zoom.sizes) and self.zoom.factor > 1
+        # Only this view has the real files on screen; the step pictures are smaller copies.
+        whole = self.whole_button.isChecked()
+        self.zoom_label.setText("Fit" if not zoomed else f"{self.zoom.percent(self.after_pane)}%" if whole
+                                else f"{self.zoom.factor:.0%} of fit")
+        for button in (self.move_button, self.zoom_out_button, self.fit_button):
+            button.setEnabled(zoomed)
+        self.zoom_in_button.setEnabled(bool(self.zoom.sizes) and self.zoom.factor < self.zoom.max_factor() - 1e-6)
+        found = self._preview_cache.get(self._preview_wanted)
+        self.size_label.setText("{} × {}".format(*found[2][1]) if found else "")
+
+    def photo_menu(self, pos):
+        """Right click on a photo."""
+        item = self.list.itemAt(pos)
+        index = item.data(Qt.UserRole) if item is not None else None
+        if index is None:
+            return
+        self.list.setCurrentItem(item)
+        menu = QMenu(self)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        menu.addAction("Compare…", lambda: self.open_compare(index)).setEnabled(index in self.results)
+        self.add_scenes(menu.addMenu("Correct the scene"), index)
+        menu.popup(self.list.viewport().mapToGlobal(pos))
 
     # --- folder selection and scanning ---------------------------------------
 
@@ -1949,7 +1923,7 @@ class MainWindow(QMainWindow):
             self.list.setFocus()
         self.input_label.setText(str(folder))
         folder = Path(folder)
-        self.shoot_label.setText(shoot_name(folder))
+        self.setWindowTitle(f"{shoot_name(folder)} - EstateLens")
         self.output_dir = folder / "fused"
         self.output_label.setText(str(self.output_dir))
         self._folder_just_opened = True
@@ -2040,7 +2014,8 @@ class MainWindow(QMainWindow):
             for f in bracket:
                 self.add_item(f"      {f['path'].name}", index=i - 1).setHidden(True)   # shown in the Exposures step
             self.request_thumbnail(i - 1)
-        self.strip.set_intro(not brackets)
+        self.photo_card.count.setText(str(len(brackets)) if brackets else "")
+        self.progress.setVisible(bool(brackets))
         if self._recovery:                      # values set by hand in an earlier session
             self._manual = {i: self._recovery.manual(i) for i in self._recovery.rows}
         self.progress.setMaximum(max(len(brackets), 1))
@@ -2105,7 +2080,7 @@ class MainWindow(QMainWindow):
 
     def update_quality_summary(self):
         total, checked = len(self.brackets), len(self._quality)
-        self.quality_summary.setVisible(bool(self._checks_left or checked))
+        self.quality_summary.setVisible(bool(self._checks_left))
         if self._checks_left:
             self.quality_summary.setText(f"Checking {min(checked + 1, total)} of {total}…")
             return
@@ -2133,7 +2108,7 @@ class MainWindow(QMainWindow):
             for index in self._post_queue:              # waiting for an update: they stay as they were made
                 self._manual[index] = manual.copy(self._applied[index][1])
             self._post_queue = []
-            self.status.setText("Cancelling after the current photo. You can resume later.")
+            self.status.setText("Stopping after this photo. You can resume later.")
             return
         if self._paused:
             self.resume_paused()
@@ -2269,7 +2244,8 @@ class MainWindow(QMainWindow):
         self.show_done(saved)
         self.list.setCurrentItem(self.bracket_items[min(saved.done)])
         n = len(saved.done)
-        self.status.setText(f"{n} photo{'' if n == 1 else 's'} finished earlier. Output in {self.output_dir}")
+        self.status.setText(f"{n} photo{'' if n == 1 else 's'} finished earlier")
+        self.status.setToolTip(f"Saved in {self.output_dir}")
 
     def show_done(self, saved):
         """Put the photos an earlier session finished back on their rows."""
@@ -2649,7 +2625,7 @@ class MainWindow(QMainWindow):
         self._quick = index, step
         self.after_pane.set_image(after)
         self.zoom.reset(((source.width(), source.height()), (after.width(), after.height())))
-        self.preview_status.setText(f"{BY_ID[step].name}: quick preview")
+        self.preview_status.setText("Quick preview. The full photo follows when you let go.")
 
     def quick_source(self, index, step):
         if step == "colour":
@@ -2691,19 +2667,22 @@ class MainWindow(QMainWindow):
         if self.selected_index() == index:
             self.update_suggestion()
 
-    def scene_menu(self, index, button=None):
-        if index not in self.results or self._busy or self._sky_thread or self._post_thread or self._post_timer.isActive():
-            return
-        self.list.setCurrentItem(self.bracket_items[index])
-        menu = QMenu(self)
-        menu.setAttribute(Qt.WA_DeleteOnClose)
-        for label, text in SCENE_NAMES.items():
-            menu.addAction(text, lambda checked=False, value=label: self.correct_scene(index, value))
-        if button is not None:
+    def scene_menu(self, index, button):
+        """The kinds of room to choose from, under `button`."""
+        if self.can_correct(index):
+            self.list.setCurrentItem(self.bracket_items[index])
+            menu = QMenu(self)
+            menu.setAttribute(Qt.WA_DeleteOnClose)
+            self.add_scenes(menu, index)
             menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
-            return
-        rect = self.list.visualItemRect(self.bracket_items[index])
-        menu.popup(self.list.viewport().mapToGlobal(rect.bottomLeft()))
+
+    def can_correct(self, index):
+        return index in self.results and self.can_leave()
+
+    def add_scenes(self, menu, index):
+        menu.setEnabled(self.can_correct(index))
+        for label, text in SCENE_NAMES.items():
+            menu.addAction(text, lambda _on=False, value=label: self.correct_scene(index, value))
 
     def correct_scene(self, index, label):
         worker = SceneCorrectionWorker(index, label, self.results[index], self.replace_skies.isChecked(),
@@ -3007,7 +2986,7 @@ class MainWindow(QMainWindow):
         if preview.overlay is not None:
             self.zoom.reset(self.zoom.sizes)
             self.after_pane.set_image(preview.overlay)
-            self.after_caption.setText("After — detected sky highlighted (not replaced)")
+            self.after_caption.setText("Detected sky")
             self._sky_display_index = index
             self._sky_display_mode = "mask"
         if preview.reason == aeroswap.TOO_DARK:
@@ -3086,14 +3065,14 @@ class MainWindow(QMainWindow):
         self.sky_gallery.select_path(sky_path)
         self.zoom.reset(self.zoom.sizes)
         self.after_pane.set_image(image)
-        self.after_caption.setText("After — sky version preview (not saved)")
+        self.after_caption.setText("Preview, not saved")
         self._sky_display_index = index
         self._sky_display_mode = "composite"
         coverage = self._sky_cache[index].coverage
         sky_name = sky_presets.name(sky_path) if sky_path else "a clear blue sky"
         self.preview_status.setText(
             (f"⚠ {warning}. " if warning else "") + f"AeroSwap found sky in {coverage:.0%} of the photo and replaced it with {sky_name}. "
-            "Review the roofline and buildings carefully. Save sky version writes a new file; "
+            "Review the roofline and buildings carefully. Save version writes a new file; "
             "the original remains unchanged.")
         self.update_sky_buttons()
 
@@ -3208,13 +3187,10 @@ class MainWindow(QMainWindow):
             self.render_step()
 
     def render_frames(self, index):
-        """All exposures side by side, and what the quality check says about them."""
-        result = self._quality.get(index)
-        reasons = plain_reasons(result) if result else []
-        self.preview_status.setText(" · ".join(reasons) or ("Quality check passed" if result else "Checking quality…"))
+        """All exposures side by side. What the quality check says about them is in the panel's note."""
+        self.preview_status.setText("")
         self.after_column.setVisible(False)
         self.after_pane.clear_image()
-        self.before_caption.setText("The exposures of this photo")
         self.show_frames(index)
 
     def show_frames(self, index):
@@ -3335,11 +3311,10 @@ class MainWindow(QMainWindow):
                    "waiting": told.result}.get(told.status, NO_PREVIEW)
         if told.status == "earlier" and step.id == "export" and index in self._preview_cache:
             after = self._preview_cache[index][1]            # the finished photo itself is on disk
-        self.preview_status.setText(f"{step.name}: {told.result}" + (
-            ". Small preview; Compare opens the full photo." if after is not None else ""))
+        self.preview_status.setText("")                      # the facts above it say how the step went
         if step.id == "scene":
             self.after_column.setVisible(False)
-            self.before_caption.setText("The photo SceneSense looked at")
+            self.before_caption.setText("Before the sky")
             self.after_pane.clear_image()
             if after is None:
                 self.before_pane.set_message(missing)
@@ -3348,8 +3323,8 @@ class MainWindow(QMainWindow):
                 self.zoom.reset(((after.width(), after.height()),) * 2)
             return
         self.after_column.setVisible(True)
-        self.before_caption.setText("The exposures" if step.id == "merge" else f"Before {step.name.lower()}")
-        self.after_caption.setText(f"After {step.name.lower()}")
+        self.before_caption.setText("Before")
+        self.after_caption.setText("Merged" if step.id == "merge" else "After")
         before = None
         if step.id == "merge" and len(self.brackets[index]) > 1:
             self.show_frames(index)
@@ -3448,10 +3423,11 @@ class MainWindow(QMainWindow):
         self.before_pane.set_image(before)
         self.after_pane.set_image(after)
         source = "single photo" if index < len(self.brackets) and len(self.brackets[index]) == 1 else "middle exposure"
-        self.before_caption.setText(f"Before — {before_path.name} ({source})")
-        self.after_caption.setText(f"After — {after_path.name}")
+        self.before_caption.setText("From the camera")
+        self.after_caption.setText("Finished")
         # Real file dimensions, not the scaled-to-fit preview the panes are showing.
-        self.preview_status.setText(self.size_caption(index, sizes))
+        first, final = (path.name.replace("_", "_\u200b").replace(".", ".\u200b") for path in (before_path, after_path))
+        self.preview_status.setText(f"{first} ({source}) and {final}.\n{self.size_caption(index, sizes)}")
         self.update_sky_buttons()
 
     # --- compare popup (display only) -------------------------------------------
@@ -3507,21 +3483,23 @@ class MainWindow(QMainWindow):
         """Redraw the step strip and the details on the right for the photo they are about."""
         index = self._pipeline_focus
         photo = self.photo_facts(index)
-        first = self._thumbs.get(index)
-        if photo is not None and first is None:
+        if photo is not None:
             self.request_thumbnail(index)
+        live = self._run_active and index is not None and index == self._live_index
         for step in STEPS:
-            told = tell(step.id, photo)
-            raw = step.id in ("exposures", "check")
-            image = first if raw else None
-            if photo is not None and not raw and told.status in ("done", "idle"):
-                image = self.picture_after(index, step.id)
-            if told.status == "earlier" and step.id == "export" and index in self._preview_cache:
-                image = self._preview_cache[index][1]
-            self.strip.cells[step.id].set_step(image, told)
+            self.strip.cells[step.id].set_told(tell(step.id, photo), live)
         self.panel.show_step(self._step, self.strip.cells[self._step].told)
-        self.follow_button.setVisible(self._run_active and self._live_index is not None
-                                      and self._pipeline_focus != self._live_index)
+        self.panel.set_note(self.warnings_about(index))
+        self.follow_button.setVisible(self._run_active and not self._refusing_one)
+        self.follow_button.setChecked(self._follow_live)
+
+    def warnings_about(self, index):
+        """Everything the photo's row and quality check warn about, in full."""
+        if index is None or index >= len(self.bracket_items):
+            return []
+        quality = self._quality.get(index)
+        reasons = plain_reasons(quality) if quality and quality["verdict"] != "ok" else []
+        return row_warnings(self.bracket_items[index].text(), reasons)
 
     def middle_frame(self, index):
         """The frame the worker uses as "before", or None if there is no file to show."""
@@ -3655,6 +3633,10 @@ class MainWindow(QMainWindow):
         self.show_preview(self._live_index)
         self.refresh_pipeline_view()
 
+    def stop_following(self):
+        self._follow_live = False
+        self.refresh_pipeline_view()
+
     def clear_previews(self):
         self._preview_stale = self._preview_thread is not None
         self.zoom.reset()
@@ -3684,7 +3666,7 @@ class MainWindow(QMainWindow):
         self.whole_button.setChecked(False)
         self.before_caption.setText("Before")
         self.after_caption.setText("After")
-        self.preview_status.setText("Process the photos, or click one that is already done.")
+        self.preview_status.setText("")
         self.sync_sliders()
         self.update_sky_buttons()
 
@@ -3730,7 +3712,9 @@ class MainWindow(QMainWindow):
             summary += f", {skipped} rejected and skipped" if skipped else ""
             self.status.setText(f"Cancelled: {summary}. You can resume later." if cancelled else
                                 f"Stopped: {reason} {summary}." if reason else
-                                f"Done: {summary}. Output in {self.output_dir}")
+                                f"Done: {summary}.")
+            if fused:
+                self.status.setToolTip(f"{self.status.text()}\nSaved in {self.output_dir}")
         if left and (fused or failed):
             for i in self._run_indices:
                 item = self.bracket_items[i]
@@ -3804,12 +3788,14 @@ class MainWindow(QMainWindow):
 
     def update_count(self):
         total = len(self.brackets)
-        self.count_label.setVisible(self.input_dir is not None)
-        self.count_label.setText(f"{len(self.results)} of {total} photo{'' if total == 1 else 's'} finished"
-                                 if total else "No photos yet")
+        self.count_label.setText(f"{len(self.results)} of {total} done" if total else "")
+        ready = self.processable()
+        self.process_button.setText(
+            "Stop" if self._processing else "Resume" if self._paused else
+            "Process again" if ready and all(i in self.results for i in ready) else "Process all")
 
     def set_busy(self, busy, processing=False):
-        self._busy = busy
+        self._busy, self._processing = busy, processing
         self.update_count()
         locked = busy or self._sky_thread is not None
         self.input_button.setEnabled(not locked)
@@ -3828,10 +3814,10 @@ class MainWindow(QMainWindow):
         self.lock_controls()
         self.edit_all_button.setEnabled(not locked)
         self.update_suggestion_button()
-        self.process_button.setText("Cancel" if processing else "Resume" if self._paused else "Process")
         # A running post-processing pass is writing a JPEG that Process would overwrite.
         self.process_button.setEnabled(
             processing or (not locked and self._checks_left == 0 and bool(self.processable()) and self._post_thread is None))
+        self.update_menus()
         self.update_sky_buttons()
 
     def show_run_toast(self, fused, failed, cancelled, skipped=0, problems=0, reason="", left=0):

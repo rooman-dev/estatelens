@@ -10,28 +10,28 @@ The module and tool icons are Phosphor's (MIT), in ui/assets/icons with their li
 icons are simple 24 px line drawings made for this app. All are recoloured at runtime.
 """
 
-import math
 import os
+import re
 import time
 from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QByteArray, QEasingCurve, QEvent, QPoint, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, QUrl, QVariantAnimation, Signal,
+    QByteArray, QEvent, QPoint, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, QUrl, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
-    QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPainterPath, QPen,
+    QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPen,
     QPixmap,
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QAbstractButton, QCheckBox, QFrame, QHBoxLayout, QLabel, QListWidget, QProgressBar, QPushButton,
+    QAbstractButton, QCheckBox, QFrame, QLabel, QListWidget, QProgressBar, QPushButton,
     QSizePolicy, QSlider, QStyle, QStyledItemDelegate, QStyleOptionSlider, QToolTip, QWidget,
 )
 
 from core.prototype import is_own_output
 from ui import motion
-from ui.motion import EASE, EASE_IO, Tween, blend
+from ui.motion import EASE, Tween, blend
 from ui.style import ICON_DIR, T, pt, sized
 
 # --- icons --------------------------------------------------------------------
@@ -579,7 +579,7 @@ class AnimatedButton(QPushButton):
 # --- bracket list -------------------------------------------------------------
 
 class BracketList(QListWidget):
-    """The shoot as a grid of thumbnails, with a friendly empty state instead of a blank panel.
+    """The shoot as a list of photos, with a friendly empty state instead of a blank panel.
 
     The window still adds one row per bracket, one per file and one per warning. File rows are
     hidden (their names are in the Exposures step and the tooltip); a warning takes a whole line.
@@ -590,9 +590,8 @@ class BracketList(QListWidget):
         self.setMouseTracking(True)
         self.setVerticalScrollMode(QListWidget.ScrollPerPixel)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setFlow(QListWidget.LeftToRight)
-        self.setWrapping(True)
         self.setResizeMode(QListWidget.Adjust)
+        self.low = False                          # a low window: smaller pictures, so more photos fit
         self.setItemDelegate(BracketDelegate(self))
         # Hover fades in and out per row instead of snapping; the delegate reads hover_level().
         self._hover_row = -1
@@ -606,7 +605,16 @@ class BracketList(QListWidget):
 
     def room(self):
         """Width for the cells, the same with and without a scroll bar."""
-        return self.width() - self.verticalScrollBar().sizeHint().width() - 6
+        return self.width()
+
+    def set_low(self, low):
+        if low != self.low:
+            self.low = low
+            self.scheduleDelayedItemsLayout()
+
+    def content_height(self):
+        """What all visible rows need together."""
+        return sum(self.sizeHintForRow(row) for row in range(self.count()) if not self.item(row).isHidden())
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -698,39 +706,42 @@ class BracketList(QListWidget):
 
 
 UPDATING = "Updating…"                          # row note while a slider change is applied
+# How a photo was made, not something to check in it.
+ONLY_INFO = ("full size (tiled", "JPEG only", "sky kept: interior")
+KEPT = ("sky kept: mask unsure", "sky kept: scene unsure", "adjustment not applied", "This sky may not match")
+PROBLEM = ("failed", "couldn't", "didn't finish")
 
 
 class BracketDelegate(QStyledItemDelegate):
-    """Paints one bracket as a cell: its picture, its name and state, and one line that matters.
+    """Paints one photo as a row: its picture, its name, and its state in a few words.
 
-    MainWindow still writes plain text into each row ("Bracket 2  (-2 EV, 0 EV)  — ✓ out.jpg · web ✓").
-    This delegate reads that text: `_parse` splits it, and paint shows the problem, the quality
-    warning or the current step, whichever comes first. Hovering a cell shows the full text.
+    MainWindow still writes plain text into each row ("Photo 2  (-2 EV, 0 EV)  — ✓ out.jpg · web ✓").
+    This delegate reads that text: `_parse` splits it and `_state` picks the words. Hovering a row
+    shows the full text, and the right panel shows its warnings.
     """
 
-    CELL = 138                          # smallest cell width; the grid fits as many as it can
-    PICTURE = 0.66                      # picture height for its width
-    COMPARE_W, COMPARE_H = 68, 22
-    sceneClicked = Signal(int)
+    PICTURE = QSizeF(62, 46)
+    COMPARE = 26                        # side of the Compare button on a finished photo's picture
     compareClicked = Signal(int)        # bracket index: its Compare button was clicked
+
+    def _low(self):
+        return getattr(self.parent(), "low", False)
 
     @staticmethod
     def _cell(rect):
-        return QRectF(rect).adjusted(3, 3, -3, -3)
+        return QRectF(rect).adjusted(0, 0.5, 0, -0.5)
 
     def _picture_rect(self, cell):
-        return QRectF(cell.left() + 4, cell.top() + 4, cell.width() - 8, round((cell.width() - 8) * self.PICTURE))
-
-    def _scene_rect(self, cell):
-        return QRectF(cell.left() + 4, cell.bottom() - 22, cell.width() - 8, 20)
+        height = 38 if self._low() else self.PICTURE.height()
+        return QRectF(cell.left() + 7, cell.center().y() - height / 2, self.PICTURE.width(), height)
 
     def _compare_rect(self, cell, row):
-        """Where a finished bracket's Compare button sits: on the lower right of its picture."""
+        """Where a finished photo's Compare button sits: in the middle of its picture."""
         if row.get("kind") != "header" or row.get("state") not in ("done", "problem"):
             return QRectF()
-        picture = self._picture_rect(cell)
-        return QRectF(picture.right() - self.COMPARE_W - 4, picture.bottom() - self.COMPARE_H - 4,
-                      self.COMPARE_W, self.COMPARE_H)
+        button = QRectF(0, 0, self.COMPARE, self.COMPARE)
+        button.moveCenter(self._picture_rect(cell).center())
+        return button
 
     def compare_rect_for(self, option_rect, index):
         return self._compare_rect(self._cell(option_rect), self._parse(index))
@@ -738,11 +749,6 @@ class BracketDelegate(QStyledItemDelegate):
     def editorEvent(self, event, model, option, index):
         kind = event.type()
         if kind in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.MouseButtonDblClick):
-            if (event.button() == Qt.LeftButton and index.data(SCENE_ROLE)
-                    and self._scene_rect(self._cell(option.rect)).contains(event.position())):
-                if kind == QEvent.MouseButtonRelease:
-                    self.sceneClicked.emit(int(index.data(Qt.UserRole)))
-                return True
             if (event.button() == Qt.LeftButton
                     and self.compare_rect_for(option.rect, index).contains(event.position())):
                 if kind == QEvent.MouseButtonRelease and index.data(Qt.UserRole) is not None:
@@ -784,29 +790,28 @@ class BracketDelegate(QStyledItemDelegate):
             state, detail = "skipped", status.partition(": ")[2]
         if state == "problem":
             parts = detail.split(" · ")
-            issues = [part for part in parts if "failed" in part or "couldn't" in part or "didn't finish" in part]
+            issues = [part for part in parts if any(word in part for word in PROBLEM)]
             detail = "⚠ " + " · ".join(issues + [part for part in parts if part not in issues]).lstrip("⚠ ")
         # An outdoor photo that kept its old sky: the reason gets its own line, because after the
         # long file name, or beside the Compare button, it would be cut off.
         parts = detail.split(" · ")
-        kept = [part for part in parts if part.startswith(
-            ("sky kept: mask unsure", "sky kept: scene unsure", "adjustment not applied",
-             "This sky may not match", UPDATING))]
+        kept = [part for part in parts if part.startswith((*KEPT, UPDATING))]
         if kept:
             detail = " · ".join(part for part in parts if part not in kept)
         steps, current = index.data(STEPS_ROLE) or ((), "")
         return {"kind": "header", "title": title.strip(), "sub": detail_line, "state": state, "detail": detail,
                 "note": " · ".join(kept),
                 "steps": steps, "current": current if state == "working" else "",
-                "quality": quality, "scene": index.data(SCENE_ROLE)}
+                "quality": quality}
 
     def sizeHint(self, option, index):
-        room = self.parent().room() if isinstance(self.parent(), BracketList) else option.rect.width() or 300
+        room = self.parent().room() if isinstance(self.parent(), BracketList) else option.rect.width() or 200
         row = self._parse(index)
         if row["kind"] != "header":
-            return QSize(room, 34)
-        width = room // max(1, room // self.CELL)
-        return QSize(width, round((width - 14) * self.PICTURE) + 56 + 18 * len(self._lines(row)))
+            wide = int(self._notice_rect(QRectF(0, 0, room, 0)).width())
+            text = QFontMetrics(sized(option.font, T.SMALL_PX)).boundingRect(0, 0, wide, 2000, Qt.TextWordWrap, row["text"])
+            return QSize(room, text.height() + 12)
+        return QSize(room, 46 if self._low() else 57)
 
     def helpEvent(self, event, view, option, index):
         if event is not None and index.isValid():
@@ -827,9 +832,9 @@ class BracketDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.State_Selected)
         level_of = getattr(option.widget, "hover_level", None)
         hover = level_of(index.row()) if level_of else (1.0 if option.state & QStyle.State_MouseOver else 0.0)
-        p.setPen(QPen(QColor(T.ACCENT), 1) if selected else Qt.NoPen)
-        p.setBrush(QColor(T.ACCENT_SOFT) if selected else blend(T.PANEL, T.HOVER, hover * 0.6))
-        p.drawRoundedRect(cell.adjusted(0.5, 0.5, -0.5, -0.5), T.RADIUS, T.RADIUS)
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(T.ACCENT_SOFT) if selected else blend(T.PANEL, T.ROW_HOVER, hover))
+        p.drawRoundedRect(cell, T.RADIUS, T.RADIUS)
 
         picture = self._picture_rect(cell)
         pixmap = index.data(THUMB_ROLE)
@@ -843,58 +848,65 @@ class BracketDelegate(QStyledItemDelegate):
             p.drawPixmap(picture, pixmap, source)
             p.setOpacity(1.0)
         else:
-            p.setPen(QColor(T.BORDER))
-            p.setBrush(Qt.NoBrush)
-            p.drawRect(picture)
+            p.fillRect(picture, QColor(T.SECTION))
 
-        x, width = picture.left() + 2, picture.width() - 4
-        title, small = QFont(option.font), QFont(option.font)
-        title.setPointSizeF(pt(13.5))
-        title.setWeight(QFont.DemiBold)
-        small.setPointSizeF(pt(13.5))
-        state, colour = self._STATES[row["state"]]
-        state_w = QFontMetrics(small).horizontalAdvance(state)
-        line = QRectF(x, picture.bottom() + 4, width, 17)
-        p.setFont(small)
-        p.setPen(QColor(colour))
-        p.drawText(line, Qt.AlignRight | Qt.AlignVCenter, state)
-        p.setFont(title)
+        text, colour = self._state(row)
+        line = QRectF(picture.right() + 11, 0, cell.right() - picture.right() - 16, 19)
+        p.setFont(sized(option.font, T.FONT_PX, QFont.Medium))
         p.setPen(QColor(T.TEXT))
-        p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter,
-                   QFontMetrics(title).elidedText(row["title"], Qt.ElideRight, int(width - state_w - 6)))
-
-        p.setFont(small)
-        for number, (text, colour) in enumerate(self._lines(row), 1):
-            p.setPen(QColor(colour))
-            text = text.lstrip("⚠ ")
-            text = text[:1].upper() + text[1:]
-            p.drawText(line.translated(0, 18 * number), Qt.AlignLeft | Qt.AlignVCenter,
-                       QFontMetrics(small).elidedText(text, Qt.ElideRight, int(width)))
-        if row["scene"]:
-            tag = self._scene_rect(cell)
-            p.setPen(QColor(T.TEXT_2))
-            p.drawText(tag.adjusted(2, 0, -14, 0), Qt.AlignLeft | Qt.AlignVCenter,
-                       QFontMetrics(small).elidedText(row["scene"], Qt.ElideRight, int(tag.width() - 18)))
-            p.setPen(QPen(QColor(T.TEXT_2), 1.3))
-            c = QPointF(tag.right() - 7, tag.center().y())
-            p.drawLine(c + QPointF(-3.5, -1.5), c + QPointF(0, 2))
-            p.drawLine(c + QPointF(0, 2), c + QPointF(3.5, -1.5))
+        line.moveCenter(QPointF(line.center().x(), cell.center().y() - 10))
+        p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter, p.fontMetrics().elidedText(row["title"], Qt.ElideRight, int(line.width())))
+        p.setFont(sized(option.font, T.SMALL_PX))
+        p.setPen(QColor(colour))
+        line.translate(0, 19)
+        p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter, p.fontMetrics().elidedText(text, Qt.ElideRight, int(line.width())))
+        if row["state"] == "working" and row["steps"]:           # steps that have ended, out of all
+            share = sum(step in ("done", "skipped", "failed", "waiting") for step in row["steps"]) / len(row["steps"])
+            track = QRectF(line.left(), cell.bottom() - 6, line.width(), 4)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(255, 255, 255, 31))
+            p.drawRoundedRect(track, 2, 2)
+            p.setBrush(QColor(T.SUCCESS))
+            p.drawRoundedRect(QRectF(track.left(), track.top(), track.width() * share, 4), 2, 2)
 
         button = self._compare_rect(cell, row)
-        if not button.isNull():
+        if not button.isNull() and hover > 0:
             hover_of = getattr(option.widget, "compare_hover", None)
             h = hover_of(index.row()) if hover_of else 0.0
-            p.setPen(QPen(QColor(T.BORDER), 1))
-            p.setBrush(blend(T.PANEL, T.ACCENT, h))
-            p.drawRoundedRect(button.adjusted(0.5, 0.5, -0.5, -0.5), T.RADIUS, T.RADIUS)
-            p.setPen(blend(T.TEXT, T.ACCENT_INK, h))
-            p.drawText(button, Qt.AlignCenter, "Compare")
+            ground = blend(T.CANVAS, T.ACCENT, h)
+            ground.setAlphaF(0.85)
+            p.setOpacity(hover)
+            p.setPen(Qt.NoPen)
+            p.setBrush(ground)
+            p.drawRoundedRect(button, 5, 5)
+            p.drawPixmap(button.center() - QPointF(9, 9), icon_pixmap("compare", T.ACCENT_INK if h > 0.5 else T.ACCENT, 18))
         p.restore()
 
     _STATES = {
-        "ready": ("Ready", T.TEXT_2), "working": ("Working", T.TEXT), "done": ("Done", T.TEXT),
+        "ready": ("Ready", T.TEXT_2), "working": ("Working", T.TEXT), "done": ("Finished", T.SUCCESS),
         "problem": ("Problem", T.WARNING), "failed": ("Failed", T.DANGER), "skipped": ("Skipped", T.DANGER),
     }
+
+    @classmethod
+    def _state(cls, row):
+        """The one line under the name, with its colour. The full text is in the right panel."""
+        state = row["state"]
+        if row["note"] == UPDATING:
+            return UPDATING, T.TEXT
+        if state == "working":
+            running = next((step for step, status in zip(PIPELINE_STEPS, row["steps"]) if status == "running"), None)
+            return WORK_WORDS[running[0]] if running else "Working", T.TEXT
+        if state in ("ready", "done") and cls.needs_a_look(row):
+            return "Needs a look", T.WARNING
+        if state == "ready" and row["steps"]:
+            return "Waiting", T.TEXT_2                  # queued in this run
+        return cls._STATES[state]
+
+    @classmethod
+    def needs_a_look(cls, row):
+        """True if a warning says something about this photo's result, not only how it was made."""
+        texts = [text.lstrip("⚠ ") for text, colour in cls._lines(row) if colour == T.WARNING]
+        return any(text and not text.startswith(ONLY_INFO) for text in texts)
 
     @staticmethod
     def _lines(row):
@@ -914,16 +926,26 @@ class BracketDelegate(QStyledItemDelegate):
             lines.append((warning, T.WARNING))
         return lines or [(row["sub"].strip("()"), T.TEXT_2)]
 
+    @staticmethod
+    def _notice_rect(rect):
+        return rect.adjusted(29, 5, -7, -5)
+
     def _paint_notice(self, p, rect, row, base):
+        """A line about the folder, not about one photo: in full, on as many lines as it needs."""
         colour = T.WARNING if row["kind"] == "warning" else T.DANGER
-        p.drawPixmap(int(rect.left() + 4), int(rect.center().y() - 7), icon_pixmap("alert", colour, 14))
-        font = QFont(base)
-        font.setPointSizeF(pt(13.5))
-        p.setFont(font)
+        p.drawPixmap(QPointF(rect.left() + 8, rect.top() + 7), icon_pixmap("alert", colour, 14))
+        p.setFont(sized(base, T.SMALL_PX))
         p.setPen(QColor(colour))
-        text_rect = rect.adjusted(24, 0, -4, 0)
-        p.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft,
-                   QFontMetrics(font).elidedText(row["text"], Qt.ElideRight, int(text_rect.width())))
+        p.drawText(self._notice_rect(rect), Qt.AlignLeft | Qt.AlignVCenter | Qt.TextWordWrap, row["text"])
+
+
+def row_warnings(text, reasons=()):
+    """Every warning in a photo's row and quality check, in full, for the right panel."""
+    after_header = text.partition(")")[2] or text           # "Photo 1  (exposures)"
+    parts = [part.strip() for part in re.split(r" · |  —|  (?=⚠)", after_header)]
+    found = [part.lstrip("✓✗⚠ ") for part in parts
+             if "⚠" in part or part.startswith(KEPT) or any(word in part for word in PROBLEM)]
+    return list(dict.fromkeys([*reasons, *(part for part in found if part and not part.startswith("full size (tiled"))]))
 
 
 # --- folder cards -------------------------------------------------------------
@@ -1166,6 +1188,9 @@ PIPELINE_STEPS = (
     ("web", "DataShield", "Web export"),
     ("tone", "ToneSync", "Match tone across the shoot"),
 )
+WORK_WORDS = {"memory": "Checking", "read": "Reading files", "align": "Lining up", "merge": "Merging",
+              "straighten": "Straightening", "enhance": "Setting colour", "scene": "Finding the room",
+              "sky": "Checking the sky", "web": "Saving", "tone": "Matching"}
 SCENE_ROLE = Qt.UserRole + 4
 QUALITY_ROLE = Qt.UserRole + 3  # list-row data: (quality gate verdict, [reasons in plain words])
 THUMB_ROLE = Qt.UserRole + 5     # list-row data: the photo's small picture (QPixmap)

@@ -214,7 +214,7 @@ class ManualRunTests(_RunTests):
         w = self.reopen_same()
         w.ask_resume.assert_not_called()
         self.assertEqual([self.state(i) for i in range(2)], ["done", "done"])
-        self.assertEqual(w.count_label.text(), "2 of 2 photos finished")
+        self.assertEqual(w.count_label.text(), "2 of 2 done")
         self.assertEqual([w.post_settings(i)[0] for i in range(2)], [1.5, 3.0])
         out = w.results[0][1]
         w.close()
