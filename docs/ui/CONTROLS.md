@@ -26,6 +26,29 @@ The window was rebuilt around nine steps. Nothing was removed; this is where eve
 | Match tone | Settings tab | Match step |
 | Web export | Settings tab | Export step |
 
+## Settings by hand
+
+The app decides first; you have the final say, photo by photo.
+
+| Step | Control | Range | Automatic value |
+|---|---|---|---|
+| Straighten | Wall tilt | -10° to +10°, 0.1 steps; 0 is not straightened | The angle the app chose |
+| Colour | Contrast, Colour strength | 1.0 to 3.0, 1.0 to 2.0 | 1.5, 1.10 |
+| Colour | Brightness, Warmth, Shadows | -50 to +50 | 0 (no change) |
+| Export | Size of the long side | 2048 px, 1600 px, full size | 2048 px |
+| Export | JPEG quality | 60 to 100 | 85 |
+| Export | Remove GPS | On or off | On |
+
+- **Auto** is on until you change something. Turn it back on to use the app's values; turn it off
+  again and yours come back.
+- **Reset** goes back to automatic and forgets your values for that step.
+- **Copy to all** gives the step's values to every other photo. It asks first and says how many change.
+- Dragging shows a quick preview. The full file is made when you let go, starting at the step you
+  changed. If that fails, the old file stays.
+- Your values are saved with the shoot. With no photo selected, Colour and Export change the values
+  for the whole shoot, used on the next Process.
+- Wall tilt fixes walls that lean in or out. It does not level a photo taken with the camera held sideways.
+
 New: clicking a step shows the photo before and after it. The pictures are small copies (at most
 1200 px) made while processing. The last 10 photos stay in memory, the rest in a temporary folder
 that is deleted when the window closes. A photo finished in an earlier session says

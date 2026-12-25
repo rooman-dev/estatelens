@@ -350,6 +350,98 @@ class ManualRunTests(_RunTests):
         self.web.assert_not_called()
         self.assertEqual(self.saved(0)["export"]["web_quality"], 70)
 
+    def test_auto_switch_and_reset(self):
+        self.scan(1)
+        self.process()
+        w, out = self.window, self.window.results[0][1]
+        automatic = out.read_bytes()
+        w.list.setCurrentItem(w.bracket_items[0])
+        tools = w.tools["colour"]
+        self.assertEqual((tools.auto.isChecked(), tools.reset.isEnabled(), tools.copy.isEnabled()), (True, False, False))
+        self.change(0, w.contrast, 300)
+        by_hand = out.read_bytes()
+        self.assertEqual((tools.auto.isChecked(), tools.reset.isEnabled()), (False, True))
+        self.assertTrue(w.tools["export"].auto.isChecked())         # only the step that was changed
+
+        def press(button):
+            button.click()
+            w._post_timer.stop()
+            w.reprocess_selected()
+            self.settle()
+        press(tools.auto)
+        self.assertEqual((out.read_bytes(), w.contrast.value(), self.saved(0)), (automatic, 150, {}))
+        press(tools.auto)                                           # off again: the same values come back
+        self.assertEqual((out.read_bytes(), w.contrast.value()), (by_hand, 300))
+        press(tools.reset)
+        self.assertEqual((out.read_bytes(), w.contrast.value(), self.saved(0)), (automatic, 150, {}))
+        self.assertTrue(tools.auto.isChecked())
+        self.assertFalse(tools.reset.isEnabled())
+        press(tools.auto)                                           # nothing to bring back: the photo stays
+        self.assertEqual(out.read_bytes(), automatic)
+        self.assertFalse(tools.auto.isChecked())
+
+    def test_copy_to_all_asks_and_changes_only_that_step(self):
+        self.scan(3)
+        self.process()
+        w = self.window
+        self.change(1, w.brightness, 20)                            # stays: another step's copy leaves it alone
+        self.change(2, w.web_quality.slider, 70)
+        self.change(0, w.web_quality.slider, 70)
+        files = [w.results[i][1].read_bytes() for i in range(3)]
+        w.ask_copy = mock.Mock(return_value=False)
+        w.tools["export"].copy.click()
+        w.ask_copy.assert_called_once_with("Export", 1, 1)          # photo 3 has these values already
+        self.assertNotIn("export", w._manual.get(1, {}))
+        self.assertEqual(w._post_queue, [])
+        w.ask_copy.return_value = True
+        self.web.reset_mock()
+        with mock.patch("ui.main_window.echolearn.log_adjustment") as learned:
+            w.tools["export"].copy.click()
+            w._post_timer.stop()
+            w.reprocess_selected()
+            self.settle()
+            learned.assert_not_called()
+        self.web.assert_called_once()
+        self.assertEqual(self.saved(1)["export"]["web_quality"], 70)
+        self.assertEqual(self.saved(1)["colour"]["brightness"], 20)
+        self.assertEqual([w.results[i][1].read_bytes() for i in range(3)], files)
+        w.tools["export"].copy.click()                              # nothing left to change: no question
+        self.assertEqual(w.ask_copy.call_count, 2)
+
+    def test_copy_to_all_of_photos_that_are_not_processed_yet(self):
+        self.scan(2)
+        w = self.window
+        self.change(0, w.angle, 30)
+        w.ask_copy = mock.Mock(return_value=True)
+        w.tools["straighten"].copy.click()
+        w.ask_copy.assert_called_once_with("Straighten", 1, 0)
+        w._post_timer.stop()
+        self.process()
+        self.assertEqual(self.saved(1), {"straighten": {"angle": 3.0}})
+        self.assertIn("straightened 3.0° by hand", w.bracket_items[1].text())
+
+    def test_the_question_says_how_many_photos_change(self):
+        w, said = self.window, []
+        with mock.patch("ui.main_window.QMessageBox.exec",
+                        lambda box: said.append((box.text(), box.informativeText(), box.defaultButton().text()))):
+            self.assertFalse(w.ask_copy("Colour", 4, 3))
+        text, more, default = said[0]
+        self.assertIn("4 photos will change", text)
+        self.assertIn("3 finished", more)
+        self.assertEqual(default, "Cancel")
+
+    def test_cancel_leaves_the_photos_that_were_still_waiting(self):
+        self.scan(2)
+        self.process()
+        w = self.window
+        before = w.results[1][1].read_bytes()
+        w._manual[1] = {"colour": {**manual.COLOUR, "clahe_clip": 3.0}}
+        w._post_queue, w._busy, w._worker, w._ignore_clicks_until = [1], True, mock.Mock(), 0.0
+        w.process_or_cancel()
+        w._busy, w._worker = False, None
+        self.assertEqual((w._post_queue, w.values(1)["colour"]["clahe_clip"]), ([], 1.5))
+        self.assertEqual(w.results[1][1].read_bytes(), before)
+
     def test_dragging_shows_a_quick_preview_and_writes_nothing(self):
         self.scan(1)
         self.process()

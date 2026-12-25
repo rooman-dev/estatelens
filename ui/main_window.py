@@ -83,7 +83,7 @@ from ui.compare import CompareDialog, line_up
 from ui.zoom import Zoom
 from ui.sky_gallery import SkyGallery
 from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
-from ui.manual_controls import Choice, Control, Removal
+from ui.manual_controls import Choice, Control, Removal, StepTools
 from ui.motion import Toast, Tween, fade_window_in
 from ui.start_page import RecentSignals, RecentTask, StartPage, shoot_name
 from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_preview, to_array, to_qimage
@@ -1515,6 +1515,7 @@ class MainWindow(QMainWindow):
         self._shoot = manual.defaults()   # the values for every photo that has none of its own
         self._manual = {}            # photo index -> {step: values set by hand}
         self._turn = {}              # photo index -> angle the automatic step chose (0: left alone)
+        self._parked = {}            # (photo index, step) -> its manual values while Auto is on
         self._auto = {}              # finished photo index -> the shoot's values when it was made
         self._slider_target = None   # bracket the sliders show, or None for the batch values
         self._suggestion = None      # EchoLearn's (contrast, saturation) slider values for that bracket
@@ -1616,6 +1617,7 @@ class MainWindow(QMainWindow):
             Removal("export", "keep_gps", "Remove GPS", "Takes the place where the photo was taken out of the web copy.",
                     "Location will stay in the photo"),
         ]
+        self.tools = {step: StepTools(step, BY_ID[step].name) for step in manual.ORDER}
         self.sliders = [control for control in self.controls if isinstance(control, Control)]
         by_name = {control.name: control for control in self.controls}
         self.web_size, self.web_quality, self.keep_gps = (
@@ -1809,7 +1811,7 @@ class MainWindow(QMainWindow):
         page = {name: widget.layout() for name, widget in self.panel.pages.items()}
         for name, toggle, note in (("exposures", self.half_size, "Quick preview at half resolution."),
                                    ("merge", self.align, "Corrects small camera movement between shots."),
-                                   ("straighten", self.straighten, "Skipped when the lines are unreliable."),
+                                   ("straighten", self.straighten, "For the whole shoot. Skipped when the lines are unreliable."),
                                    ("sky", self.replace_skies, "Use the chosen sky where real sky shows."),
                                    ("match", self.tone_sync, "Runs after the whole shoot; needs 3 similar photos."),
                                    ("export", self.web_export, "Saved in a folder named web, next to the finished photo.")):
@@ -1817,8 +1819,14 @@ class MainWindow(QMainWindow):
             page[name].addWidget(help_text(note))
         page["scene"].addWidget(self.scene_button)
         colour = page["colour"]
-        for control in self.controls:
-            control.add_to(page[control.step])
+        for step in ("straighten", "export"):       # above: a switch for the whole shoot
+            page[step].addWidget(divider())
+        for step, tools in self.tools.items():
+            page[step].addWidget(tools.auto)
+            for control in self.controls:
+                if control.step == step:
+                    control.add_to(page[step])
+            tools.add_buttons_to(page[step])
         for label, button in ((self.slider_scope, self.edit_all_button),
                               (self.suggestion_label, self.suggestion_button)):
             row = QHBoxLayout()
@@ -1907,6 +1915,10 @@ class MainWindow(QMainWindow):
         self.list.currentItemChanged.connect(self.on_list_selection)
         self.list.currentItemChanged.connect(self.on_pipeline_selection)
         self.web_export.toggled.connect(lambda _on: self.lock_controls())
+        for step, tools in self.tools.items():
+            tools.auto.clicked.connect(lambda on, name=step: self.set_auto(name, on))
+            tools.reset.clicked.connect(lambda _on=False, name=step: self.reset_step(name))
+            tools.copy.clicked.connect(lambda _on=False, name=step: self.copy_to_all(name))
         for control in (self.web_size, self.keep_gps):
             control.on_change = lambda c=control: self.on_choice_changed(c)
         for control in self.sliders:
@@ -2118,6 +2130,9 @@ class MainWindow(QMainWindow):
         if self._busy:
             self._worker.cancel()
             self.process_button.setEnabled(False)
+            for index in self._post_queue:              # waiting for an update: they stay as they were made
+                self._manual[index] = manual.copy(self._applied[index][1])
+            self._post_queue = []
             self.status.setText("Cancelling after the current photo. You can resume later.")
             return
         if self._paused:
@@ -2348,10 +2363,90 @@ class MainWindow(QMainWindow):
             return
         own = self._manual.setdefault(index, {})
         own.setdefault(step, dict(self.values(index)[step]))[name] = value
+        self._parked.pop((index, step), None)
+        self.use_values(index)
+        self.update_tools()                     # Auto is off now
+
+    def use_values(self, index):
+        """Photo `index` has other values: make it again soon, or keep them until it is processed."""
         if index in self.results:
             self.queue_post(index)
         else:
             self.save_values(index)             # used when it is processed, now or in a later session
+
+    def step_values(self, index, step):
+        """What a step of photo `index` uses, as the controls show it: an automatic angle as a number."""
+        values = dict(self.values(index)[step])
+        if step == "straighten" and values["angle"] is None:
+            values["angle"] = max(-10.0, min(10.0, round(self._turn.get(index, 0.0), 1)))
+        return values
+
+    def set_auto(self, step, on):
+        """Auto on: the app decides, and the values set by hand wait in case it is turned off again."""
+        index, own = self._slider_target, self._manual.setdefault(self._slider_target, {})
+        if on:
+            self._parked[index, step] = own.pop(step, None)
+        else:       # nothing set before: the same values as now, so the photo stays as it is
+            own[step] = self._parked.pop((index, step), None) or dict(self.values(index)[step])
+        self.values_replaced(index)
+
+    def reset_step(self, step):
+        index = self._slider_target
+        self._manual.get(index, {}).pop(step, None)
+        self._parked.pop((index, step), None)
+        self.values_replaced(index)
+
+    def values_replaced(self, *indices):
+        """Whole steps got other values, not one control: show them and use them."""
+        for index in indices:
+            self.use_values(index)
+        self.end_quick_preview()
+        self.sync_sliders()
+        self._post_timer.start()
+
+    def copy_to_all(self, step):
+        """Give this step's values to every other photo that has different ones, after asking."""
+        source = self._slider_target
+        wanted = self.step_values(source, step)
+        others = [i for i in range(len(self.brackets)) if i != source and not self.rejected(i)
+                  and self.values(i)[step] != wanted]
+        name = BY_ID[step].name
+        if not others:
+            self.status.setText(f"{name}: every other photo already has these values.")
+            return
+        if not self.ask_copy(name, len(others), sum(i in self.results for i in others)):
+            return
+        for i in others:
+            self._manual.setdefault(i, {})[step] = dict(wanted)
+            self._parked.pop((i, step), None)
+        self.values_replaced(*others)
+
+    def ask_copy(self, name, count, finished):
+        """True if the user agrees to change `count` photos, `finished` of which are made again now."""
+        photos = f"{count} photo{'' if count == 1 else 's'}"
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("Copy to all")
+        dialog.setText(f"Copy the {name} values to all photos? {photos} will change.")
+        later = count - finished
+        dialog.setInformativeText(
+            (f"{finished} finished {'one is' if finished == 1 else 'ones are'} made again now. " if finished else "")
+            + (f"{later} not processed yet will use the values when you process." if later else ""))
+        copy = dialog.addButton(f"Change {photos}", QMessageBox.AcceptRole)
+        dialog.setDefaultButton(dialog.addButton("Cancel", QMessageBox.RejectRole))
+        dialog.exec()
+        return dialog.clickedButton() == copy
+
+    def update_tools(self):
+        """Auto shows whether the photo has values of its own; the buttons are on when they'd do something."""
+        index = self._slider_target
+        free = index is not None and not self._busy and self._sky_thread is None
+        for step, tools in self.tools.items():
+            by_hand = step in self._manual.get(index, {})
+            usable = free and (step != "export" or self.web_export.isChecked())
+            tools.auto.setChecked(not by_hand)
+            tools.auto.setEnabled(usable)
+            tools.reset.setEnabled(usable and (by_hand or bool(self._parked.get((index, step)))))
+            tools.copy.setEnabled(usable and by_hand and len(self.brackets) > 1)
 
     def save_values(self, index, **more):
         """Keep the photo's manual values with its job, so Resume and Start over find them."""
@@ -2513,6 +2608,7 @@ class MainWindow(QMainWindow):
         for control in self.controls:
             control.enable(free and (control.step != "straighten" or self._slider_target is not None)
                            and (control.step != "export" or self.web_export.isChecked()))
+        self.update_tools()
 
     def on_slider_changed(self, control, value):
         # A mouse drag lands on any integer; snap to the step. setValue re-enters this
@@ -3571,7 +3667,7 @@ class MainWindow(QMainWindow):
         self._preview_wanted = self._preview_pending = None
         self._post_timer.stop()
         self._post_queue = []
-        self._auto, self._turn, self._quick = {}, {}, None
+        self._auto, self._turn, self._quick, self._parked = {}, {}, None, {}
         self._results_half_size = {}
         self._corrections = {}
         self._scene_types = {}

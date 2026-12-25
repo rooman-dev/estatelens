@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton, QSlider
 
-from ui.widgets import ToggleSwitch, field_label, help_text
+from ui.widgets import AnimatedButton, ToggleSwitch, field_label, help_text
 
 
 @dataclass(eq=False)
@@ -134,3 +134,30 @@ class Removal:
     def add_to(self, layout):
         layout.addWidget(self.switch)
         layout.addWidget(self.warning)
+
+
+class StepTools:
+    """What each step with manual values has: the Auto switch, Reset and Copy to all."""
+
+    def __init__(self, step, name):
+        self.step = step
+        self.auto = ToggleSwitch("Auto")
+        self.auto.setAccessibleName(f"{name}: Auto")
+        self.auto.setToolTip("On: the app decides for this photo. Moving a slider turns it off.")
+        self.reset = AnimatedButton("Reset")
+        self.reset.setToolTip("Go back to automatic and forget the values set by hand for this photo.")
+        self.copy = AnimatedButton("Copy to all")
+        self.copy.setToolTip("Give every other photo of this shoot these values. Asks first.")
+        for button in (self.reset, self.copy):
+            button.setProperty("role", "tool")
+            button.setCursor(Qt.PointingHandCursor)
+            button.setFocusPolicy(Qt.TabFocus)
+            button.setAccessibleName(f"{name}: {button.text()}")
+
+    def add_buttons_to(self, layout):
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 6, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(self.reset, 1)
+        row.addWidget(self.copy, 1)
+        layout.addLayout(row)
