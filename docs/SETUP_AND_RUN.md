@@ -47,6 +47,10 @@ photos in the middle, and the **Processing** switches and **Adjustments** slider
    shows the photo before and after the selected step. Click any photo to see its steps;
    **Follow live** jumps back to the one being processed. A complete list of what is where is
    in `docs/ui/CONTROLS.md`.
+   To change something by hand, select a photo and open Straighten, Colour or Export. Dragging
+   shows a quick preview; the file is made again when you let go. **Auto** and **Reset** go back
+   to what the app chose, **Copy to all** gives the values to the whole shoot. Your values are saved,
+   and a finished shoot opens again with its photos marked Done.
 4. Click **Compare** on a finished bracket's thumbnail (or the **Compare** button under the photos)
    to open the comparison popup: before and after in the same frame, split by a line that
    follows the mouse: the single middle exposure to the left of the line, the processed
