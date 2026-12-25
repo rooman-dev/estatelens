@@ -340,7 +340,7 @@ def bracket_warnings(bracket):
     warnings = []
     kept, others = one_lens(bracket)
     if others:
-        warnings.append(f"⚠ {len(others)} frame(s) from another lens left out")
+        warnings.append(f"⚠ {len(others)} exposure{'' if len(others) == 1 else 's'} left out: taken with another lens")
     levels = sorted(np.log2(b) for b in map(brightness, kept) if b)
     if len(levels) == len(kept) and any(b - a < SAME_EXPOSURE_EV for a, b in zip(levels, levels[1:])):
         warnings.append("⚠ repeated exposure in this bracket")

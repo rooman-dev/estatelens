@@ -152,6 +152,37 @@ class RunTests(TempFolder):
         self.assertEqual([item["index"] for item in self.tone.call_args.args[0]], [0, 1, 2])
         self.assertEqual([r["status"] for r in self.jobs()], ["complete"] * 3)
 
+    def test_resume_after_stop_continues_without_a_scan_or_a_question(self):
+        rows = self.cancel_after_one()
+        w, first = self.window, Path(rows[0]["output_path"])
+        made = first.stat().st_mtime_ns
+        self.assertEqual(w.process_button.text(), "Resume")
+        with mock.patch.object(w, "scan") as scan, mock.patch.object(w, "ask_resume") as ask:
+            self.assertEqual(self.process(), ["done"] * 3)
+        scan.assert_not_called()
+        ask.assert_not_called()
+        self.assertEqual((first.stat().st_mtime_ns, self.sky.call_count), (made, 3))
+        self.assertEqual([r["status"] for r in self.jobs()], ["complete"] * 3)
+        self.assertEqual(w.process_button.text(), "Process again")
+
+    def test_a_reopened_shoot_shows_the_photo_in_straighten_and_colour(self):
+        self.scan(1)
+        self.process()
+        self.window.close()
+        self.window = w = MainWindow()
+        self.addCleanup(w.close)
+        w.set_input(self.dir)
+        self.wait()
+        deadline = time.monotonic() + 30
+        while w._preview_thread is not None and time.monotonic() < deadline:
+            app.processEvents()
+        for step in ("straighten", "colour"):
+            w.pick_step(step)
+            self.assertIsNotNone(w.before_pane.frame())
+            self.assertIsNotNone(w.after_pane.frame())
+            self.assertEqual((w.before_caption.text(), w.after_caption.text()), ("From the camera", "Finished"))
+            self.assertNotIn("No preview", w.strip.cells[step].told.result)
+
     def test_resume_after_crash_retries_running_even_if_output_exists(self):
         rows = self.cancel_after_one()
         with closing(scheduler.connect(scheduler.DEFAULT_DB)) as conn:
@@ -185,7 +216,9 @@ class RunTests(TempFolder):
         self.window.contrast.setValue(180)
         self.window.lighting.setValue(25)
         with mock.patch.object(self.window, "ask_resume", return_value="restart"):
-            self.assertEqual(self.process(), ["done"] * 3)          # Process after Cancel asks again
+            self.window.scan()                                      # asks again
+            self.wait()
+        self.assertEqual([self.state(i) for i in range(3)], ["done"] * 3)
         for row in self.jobs():
             settings = json.loads(row["settings"])
             self.assertEqual((settings["clahe_clip"], settings["lighting"]), (1.8, .25))

@@ -129,7 +129,7 @@ class GateRuleTests(TempFolder):
         self.assertEqual(gate.check_image(self.dir / "a.tif")["verdict"], "reject")
 
     def test_every_reason_has_plain_words(self):
-        for reason in ("incomplete bracket: 2 frame(s), need 3", "incomplete bracket: EV spread 0.3 stops, need 1.5",
+        for reason in ("incomplete bracket: 2 photos, need 3", "incomplete bracket: EV spread 0.3 stops, need 1.5",
                        "incomplete bracket: exposure data missing, EV spread could not be measured",
                        "a.jpg: blur: edges are 2.51 px wide (reject above 2)",
                        "a.jpg: blur: edges are 1.44 px wide (warn above 1.1)",

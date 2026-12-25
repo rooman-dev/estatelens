@@ -68,6 +68,7 @@ class Photo:
     sliders: object = None                          # (contrast, colour) its file was made with
     adjusted: list = field(default_factory=list)    # [(name, value)]: brightness, warmth, shadows, if not 0
     angle: float = 0.0                              # how far Straighten turned it, with its direction
+    angle_known: bool = False                       # False: an earlier session did not save it
     scene: str = ""                                 # "Kitchen 97%"
     outdoors: object = None                         # the answer the sky step used: True, False, None
     sizes: tuple = ()                               # real sizes of the first and the finished photo: "2268 × 4032"
@@ -187,6 +188,9 @@ def tell(step_id, photo):
             return Told("none", NOT_RUN)
         if step_id == "scene" and photo.scene:
             return Told("earlier", photo.scene, _scene(photo.scene))
+        if step_id == "straighten" and photo.angle_known:
+            words = f"Turned {photo.angle:.1f}°" if photo.angle else "Not turned"
+            return Told("earlier", words, [("Turned", f"{photo.angle:.1f}°" if photo.angle else "No")])
         if step_id == "colour" and photo.sliders:
             return Told("earlier", _words("colour", "", photo), [("File", photo.output, photo.output)])
         facts = []

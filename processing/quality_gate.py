@@ -257,7 +257,7 @@ def check_bracket(paths):
 
     if len(paths) < MIN_BRACKET_FRAMES:
         verdict = "warn"
-        reasons.append(f"incomplete bracket: {len(paths)} frame(s), "
+        reasons.append(f"incomplete bracket: {len(paths)} photo{'' if len(paths) == 1 else 's'}, "
                        f"need {MIN_BRACKET_FRAMES}")
 
     levels = _exposure_levels(paths)

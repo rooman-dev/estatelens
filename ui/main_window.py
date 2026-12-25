@@ -2219,11 +2219,8 @@ class MainWindow(QMainWindow):
             self._post_queue = []
             self.status.setText("Stopping after this photo. You can resume later.")
             return
-        if self._paused:
-            self.resume_paused()
-            return
-        if self._cancelled_run:
-            self.scan()
+        if self._paused or self._cancelled_run:
+            self.resume_stopped()
             return
         self.start_batch()
 
@@ -2266,6 +2263,7 @@ class MainWindow(QMainWindow):
         choice = self.ask_resume(saved)
         if not choice:
             self._cancelled_run = True
+            self.update_count()                 # the button says Resume
             return
         self.frames_per_bracket.blockSignals(True)
         self.frames_per_bracket.setValue(saved.settings["frames_per_bracket"])
@@ -2283,8 +2281,8 @@ class MainWindow(QMainWindow):
         self.toast.show_message("Resuming with the settings saved with the last run.", "success")
         self.start_batch(saved)
 
-    def resume_paused(self):
-        """Continue a run that was paused for memory, without asking again."""
+    def resume_stopped(self):
+        """Continue a run that the user stopped or that is waiting for memory, without asking or scanning again."""
         try:
             saved = desktop_jobs.match(desktop_jobs.lookup(self.input_dir), self.brackets)
         except Exception as e:
@@ -2387,10 +2385,10 @@ class MainWindow(QMainWindow):
                 if settings.get("auto_angle") is not None:
                     self._turn[i] = settings["auto_angle"]
                 self._applied[i] = self.values(i), manual.copy(self._manual.get(i))
-                self._saved_rows[i] = row["warnings"] or ""
+                warnings = self._saved_rows[i] = plain_warning(row["warnings"] or "")
                 kept = f" · {settings['kept']}" if settings.get("kept") and not settings.get("corrected") else ""
                 item = self.bracket_items[i]
-                item.setText(f"{item.text().split('  —')[0]}  — ✓ {row['warnings'] or ''}{out.name}{kept}")
+                item.setText(f"{item.text().split('  —')[0]}  — ✓ {warnings}{out.name}{kept}")
                 item.setForeground(OK_COLOR)
             self.progress.setValue(len(saved.done))
             self.update_count()
@@ -3425,6 +3423,7 @@ class MainWindow(QMainWindow):
         photo.outdoors = self._verdicts.get(index)
         angle = self.values(index)["straighten"]["angle"]
         photo.angle = self._turn.get(index, 0.0) if angle is None else angle
+        photo.angle_known = angle is not None or index in self._turn
         if index in self.results:
             output = Path(self.results[index][1])
             web = datashield.web_path(output)
@@ -3479,6 +3478,11 @@ class MainWindow(QMainWindow):
                    "waiting": told.result}.get(told.status, NO_PREVIEW)
         if told.status == "earlier" and step.id == "export" and index in self._preview_cache:
             after = self._preview_cache[index][1]            # the finished photo itself is on disk
+        earlier = told.status == "earlier" and step.id in ("straighten", "colour")
+        if earlier and index in self.results:                # no step pictures: the first and the finished photo
+            missing = "Loading…"
+            if index in self._preview_cache:
+                after = self._preview_cache[index][1]
         self.preview_status.setText("")                      # the facts above it say how the step went
         unmatched = step.id == "match" and told.status == "idle"
         if step.id == "scene" or unmatched:                      # nothing to compare: one picture
@@ -3499,7 +3503,7 @@ class MainWindow(QMainWindow):
         before = None
         if step.id == "merge" and len(self.brackets[index]) > 1:
             self.show_frames(index)
-        elif step.id == "export" and index in self._preview_cache:      # the whole way: first and last
+        elif (step.id == "export" or earlier) and index in self._preview_cache:      # the whole way: first and last
             before = self._preview_cache[index][0]
             self.before_caption.setText("From the camera")
             self.after_caption.setText("Finished")
@@ -3510,7 +3514,7 @@ class MainWindow(QMainWindow):
             before = (None if not ran else self.step_previews.get(index, "read") if step.id == "merge"
                       else self.picture_after(index, order[order.index(step.id) - 1]))
             if before is None:
-                self.before_pane.set_message(NO_PREVIEW if ran or told.status == "earlier" else NOT_RUN)
+                self.before_pane.set_message(missing if earlier else NO_PREVIEW if ran or told.status == "earlier" else NOT_RUN)
             else:
                 self.before_pane.set_image(before)
         if after is None:
@@ -3892,6 +3896,7 @@ class MainWindow(QMainWindow):
             self._resuming = None
         if not self._refusing_one:
             self._cancelled_run = cancelled
+            self.update_count()
         if self._paused and not self._refusing_one:
             done = run_summary(fused, self.look_count(), failed)
             self.status.setText(f"{PAUSED_FOR_MEMORY}. {done}, {left} still to do.")
@@ -3991,7 +3996,7 @@ class MainWindow(QMainWindow):
         self.count_label.setText(f"{len(self.results)} of {total} done" if total else "")
         ready = self.processable()
         self.process_button.setText(
-            "Stop" if self._processing else "Resume" if self._paused else
+            "Stop" if self._processing else "Resume" if self._paused or self._cancelled_run else
             "Process again" if ready and all(i in self.results for i in ready) else "Process all")
 
     def set_busy(self, busy, processing=False):

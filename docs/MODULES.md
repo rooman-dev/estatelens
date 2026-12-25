@@ -23,7 +23,7 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 - Reads RAW (`.cr2 .nef .arw .dng .orf .srw`), plus JPEG and TIFF.
 - Groups files into brackets using the capture time (to the sub-second), the camera's exposure-compensation pattern and the lens. A repeated exposure starts a new bracket.
 - If a RAW and a JPEG of the same shot both exist, the RAW is used.
-- **Leaves out frames from a second lens** (phones sometimes switch to the ultrawide for the dark frame) and warns: "⚠ N frame(s) from another lens left out".
+- **Leaves out frames from a second lens** (phones sometimes switch to the ultrawide for the dark frame) and warns: "⚠ 1 exposure left out: taken with another lens".
 - Files without timestamps: the user sets frames per bracket.
 - **Not supported:** `.cr3 .raf .rw2 .heic`.
 

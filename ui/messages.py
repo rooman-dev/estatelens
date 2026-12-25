@@ -98,6 +98,8 @@ def plain_error(error):
 
 
 _WARNINGS = (
+    (re.compile(r"(\d+) frame\(s\) from another lens left out"),          # as saved by earlier versions
+     lambda m: left_out(int(m[1]))),
     (re.compile(r"some files have no EXIF timestamp; grouping by filename order(?:, (\d+) frames per bracket)?"),
      lambda m: "Some photos don't say when they were taken, so they were grouped by file name"
                + (f", {m[1]} per bracket" if m[1] else "")),
@@ -106,6 +108,10 @@ _WARNINGS = (
     (re.compile(r"incomplete bracket skipped \((\d+) of (at least )?(\d+)\): "),
      lambda m: f"Incomplete bracket skipped, {m[1]} of {m[2] or ''}{m[3]} photos: "),
 )
+
+
+def left_out(count):
+    return f"{count} exposure{'' if count == 1 else 's'} left out: taken with another lens"
 
 
 def plain_warning(text):

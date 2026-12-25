@@ -10,6 +10,7 @@ import numpy as np
 
 from core import memory_guard, prototype as P, truevertical
 from processing import datashield as D, lumamerge, tonesync as T
+from ui.messages import plain_warning
 
 
 def frame(exposure, lens="main", name="a.dng"):
@@ -29,7 +30,9 @@ class ShotProblemsTests(unittest.TestCase):
         frames = [frame(1 / 400, "wide"), frame(1 / 100), frame(1 / 25)]
         kept, others = P.one_lens(frames)
         self.assertEqual((kept, others), (frames[1:], frames[:1]))
-        self.assertIn("another lens", P.bracket_warnings(frames)[0])
+        self.assertEqual(P.bracket_warnings(frames)[0], "⚠ 1 exposure left out: taken with another lens")
+        self.assertEqual(plain_warning("⚠ 2 frame(s) from another lens left out · "),     # saved by an earlier version
+                         "⚠ 2 exposures left out: taken with another lens · ")
 
     def test_lens_is_not_guessed_when_exif_lacks_it_or_there_is_no_majority(self):
         for lenses in ((None, "main", "main"), ("a", "b", "c"), ("a", "a", "a")):

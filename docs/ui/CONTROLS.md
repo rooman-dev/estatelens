@@ -7,7 +7,7 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Open a shoot (Ctrl+O, drop a folder) | Start page, **File > Open shoot folder…**, or drop it anywhere on the window |
 | Input and output folder cards (click, drop, open in File Explorer) | **Settings > Folders…**; also **File > Choose output folder…** and **File > Show…** |
 | Close shoot | **File > Close shoot** (new; off while something is being processed) |
-| Process | White button at the right of the module bar: **Process all**, **Process again**, **Stop** (was Cancel) or **Resume** |
+| Process | White button at the right of the module bar: **Process all**, **Process again**, **Stop** (was Cancel) or, after a stop, **Resume**, which goes on without a new scan |
 | Number of finished photos, progress, messages | Under the photos: "Photo 4: merging" during a run, "5 finished, 1 needs a look" after it and when the shoot is opened again. The bar moves with every module that has ended. The output folder is in the tooltip of the last message |
 | Photo list | Left. File names are in the Exposures module and in the tooltip |
 | Quality result and warnings | Two or three words in the list, the full text in the yellow box on the right |
@@ -59,5 +59,6 @@ The app decides first; you have the final say, photo by photo.
 
 Clicking a module shows the photo before and after it. The pictures are small copies (at most
 1200 px) made while processing. The last 10 photos stay in memory, the rest in a temporary folder
-that is deleted when the window closes. A photo finished in an earlier session says
-"No preview saved"; a step that never ran says "Not run".
+that is deleted when the window closes. A photo finished in an earlier session has
+none: Straighten, Colour and Export show the camera photo beside the finished one, the other pages say
+"No preview saved". A step that never ran says "Not run".
