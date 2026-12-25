@@ -3,7 +3,7 @@
 import numpy as np
 import rawpy
 
-from core.prototype import RAW_EXTS, brighten_if_dark_room, focal_px, load_image, read_focal_35mm
+from core.prototype import RAW_EXTS, focal_px, load_image, read_focal_35mm
 from core.truevertical import correct_perspective_with_diagnostics, straighten as straighten_step
 
 
@@ -38,4 +38,4 @@ def prepare_single(path, half_size, straighten=True, progress=None, preview=None
             preview("straighten", image)
     else:
         report("straighten", "skipped", "off")
-    return brighten_if_dark_room(image), note
+    return image, note

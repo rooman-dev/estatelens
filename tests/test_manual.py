@@ -17,6 +17,7 @@ from core import manual, truevertical
 from core.image_io import WriteError
 from core.staged import StagedOutput
 from processing import datashield
+from processing import scenesense
 from processing.adjust import adjust
 from tests.test_honest_failures import FULL, RunTests as _RunTests
 from ui.main_window import MainWindow
@@ -43,6 +44,7 @@ class ValueTests(unittest.TestCase):
     def test_saved_options_read_back(self):
         shoot = manual.defaults()
         shoot["colour"]["saturation"] = 1.4
+        shoot["room"]["brighten_rooms"] = True
         self.assertEqual(manual.shoot_values(manual.shoot_options(shoot)), shoot)
         self.assertEqual(manual.shoot_values({}), manual.defaults())
 
@@ -383,6 +385,44 @@ class ManualRunTests(_RunTests):
         press(tools.auto)                                           # nothing to bring back: the photo stays
         self.assertEqual(out.read_bytes(), automatic)
         self.assertFalse(tools.auto.isChecked())
+
+    def test_brighten_dark_rooms_is_off_saved_with_the_shoot_and_follows_the_corrected_scene(self):
+        lift = mock.Mock(side_effect=lambda image, indoors: image // 2 + 100 if indoors else image)
+        self.patch("ui.main_window.lift_dark_room", new=lift)
+
+        def classify(image, source, db_path):
+            scenesense._log_row(db_path, "classify_scene", "other", 1.0, image, {}, source)
+            return "other", 1.0
+        self.patch("ui.main_window.classify_scene", side_effect=classify)
+        self.patch("ui.main_window.is_exterior", return_value=(False, 1.0))
+        self.scan(2)
+        self.process()
+        w = self.window
+        lift.assert_not_called()                                    # off unless the user turns it on
+        plain = w.results[0][1].read_bytes()
+        w.brighten_rooms.setChecked(True)
+        self.assertTrue(w.can_reset("colour"))
+        self.process()
+        lifted = w.results[0][1].read_bytes()
+        self.assertNotEqual(lifted, plain)
+        self.assertEqual([call.args[1] for call in lift.call_args_list], [True, True])
+        w.list.setCurrentItem(w.bracket_items[0])
+        w.correct_scene(0, "exterior")                              # the user knows better than SceneSense
+        self.settle()
+        self.assertEqual(w.results[0][1].read_bytes(), plain)
+        w.correct_scene(0, "kitchen")
+        self.settle()
+        self.assertEqual(w.results[0][1].read_bytes(), lifted)
+        w.correct_scene(0, "exterior")
+        self.settle()
+        w = self.reopen_same()
+        self.assertTrue(w.brighten_rooms.isChecked())
+        self.change(0, w.brightness, 10)                            # made again from the start: still outdoors
+        self.assertFalse(lift.call_args.args[1])
+        self.change(1, w.brightness, 10)
+        self.assertTrue(lift.call_args.args[1])
+        w.reset_step("colour")
+        self.assertFalse(w.brighten_rooms.isChecked() or w._shoot["room"]["brighten_rooms"])
 
     def test_copy_to_all_asks_and_changes_only_that_step(self):
         self.scan(3)

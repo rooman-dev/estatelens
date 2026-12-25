@@ -34,7 +34,7 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 - If it still isn't sure the frames line up, the row says "⚠ may not line up: check for double edges".
 - **De-ghosting** (new, on by default, `DEGHOST`): finds where each frame shows something the middle frame doesn't, and there replaces that frame with what the middle frame predicts at its brightness. The prediction uses a brightness curve learned by matching the two frames' brightness distributions (no pixel needs to line up). Differences are compared on the middle frame's brightness scale and per colour; clipped pixels count as no evidence; the threshold is 5 × the noise, measured in each picture on its own (Immerkær's method), and at least 18 levels; specks are removed and the edges feathered. A frame where more than 25% changed is left alone with "⚠ … frames changed too much to de-ghost". The middle frame and every unchanged pixel are never touched. Runs inside `prepare_frames()`, so the app and the batch tool both use it.
 - **Merging:** Mertens exposure fusion, then gentle local contrast (CLAHE) and +10% saturation.
-- **Limits:** de-ghosted areas are a little noisier (only one exposure's information); strong parallax is only partly fixed; dark rooms stay fairly dark (a brightening step exists but is off).
+- **Limits:** de-ghosted areas are a little noisier (only one exposure's information); strong parallax is only partly fixed; dark rooms stay fairly dark unless **Brighten dark rooms** (Colour, off by default) is on. It lifts only rooms, by SceneSense's answer or the scene you corrected, and makes noise in the shadows a little stronger.
 
 ## 3. TrueVertical: straightening vertical lines
 **Code:** `core/truevertical.py`

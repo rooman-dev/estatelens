@@ -11,16 +11,17 @@ from core.prototype import CLAHE_CLIP, SATURATION
 
 COLOUR = {"clahe_clip": CLAHE_CLIP, "saturation": SATURATION, "brightness": 0, "warmth": 0, "shadows": 0}
 EXPORT = {"web_size": 2048, "web_quality": 85, "keep_gps": False}      # web_size 0: full size
+ROOM = {"brighten_rooms": False}      # LumaMerge's dark-room lift: for the whole shoot, never one photo's own value
 ORDER = ("straighten", "colour", "export")
 
 
 def defaults():
-    return {"colour": dict(COLOUR), "export": dict(EXPORT)}
+    return {"colour": dict(COLOUR), "export": dict(EXPORT), "room": dict(ROOM)}
 
 
 def shoot_options(shoot):
     """The shoot's values as they are saved with every job, flat beside the other options."""
-    return {**shoot["colour"], **shoot["export"]}
+    return {**shoot["colour"], **shoot["export"], **shoot["room"]}
 
 
 def shoot_values(options):
@@ -34,7 +35,8 @@ def effective(shoot, by_hand=None):
     by_hand = by_hand or {}
     return {"straighten": {"angle": None, **by_hand.get("straighten", {})},
             "colour": {**shoot["colour"], **by_hand.get("colour", {})},
-            "export": {**shoot["export"], **by_hand.get("export", {})}}
+            "export": {**shoot["export"], **by_hand.get("export", {})},
+            "room": dict(shoot["room"])}
 
 
 def web_options(export):
@@ -47,7 +49,8 @@ def web_options(export):
 
 def first_change(old, new):
     """The earliest step whose values differ, or None. Everything after it has to run again."""
-    return next((step for step in ORDER if old[step] != new[step]), None)
+    steps = (("straighten", "straighten"), ("room", "colour"), ("colour", "colour"), ("export", "export"))
+    return next((step for values, step in steps if old[values] != new[values]), None)
 
 
 def copy(by_hand):

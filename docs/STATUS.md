@@ -56,7 +56,7 @@ Details and how each number was checked: [TESTING.md](TESTING.md).
 - **Tested on few real places:** 2 places from the Pixel 8 plus 16 older brackets. Numbers on public photos are not the same as accuracy on house photos.
 - **TrueVertical** is still sensitive on photos with few straight lines: the stability check turned wild answers (4.5° vs 75° on the same photo) into "left as is", but 3 of 68 tiny changes still flip apply/leave, and it now leaves 3 more of our 17 photos uncorrected (one probably had a real 10° tilt). Its 15° limit was chosen from a small set of photos. Photos without the 35 mm focal tag still use the 0.6 guess: both our Olympus cameras are like that.
 - **EchoLearn** works in tests but has never been used by a real user over time.
-- **Dark rooms** stay dark: a brightening step exists but is switched off until tested on more photos.
+- **Dark rooms** stay dark unless **Brighten dark rooms** in Colour is on. It is off by default; tested on 17 photos.
 - **De-ghosting is new and lightly tested:** checked on one synthetic scene and our 17 brackets (no ground truth for those, judged by eye). Replaced areas are a little noisier (they come from one exposure), parts of a moving TV picture that by chance matched aren't caught, and near objects that shift against far ones (parallax) are only partly fixed.
 - **Skies behind trees, in haze, or in small patches between buildings** are often left unreplaced (safe, but missed): 2 of 7 skies on the public exterior test, which left the hardest cases out.
 - **SceneSense room type:** about 1 in 4 room photos gets "other" (no answer). More data (v3) didn't change that; the frozen network learned objects (ImageNet), not scenes.

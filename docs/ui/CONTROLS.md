@@ -24,7 +24,7 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Half size | Merge: **Half size, for a quick look** |
 | Align frames | Merge: **Line up frames** |
 | Straighten verticals | Straighten: **Straighten photos** |
-| Brightness, Contrast, Shadows, Warmth, Colour strength, suggestion and Apply | Colour |
+| Brightness, Contrast, Shadows, Warmth, Colour strength, Brighten dark rooms, suggestion and Apply | Colour |
 | Edit all | Right end of the **Settings** heading in Colour and Export, beside whose values are shown |
 | Sky for the next run and the preview's sky gallery | Sky: one grid. Clicking a sky chooses it for the next run; **Preview sky** tries it on this photo |
 | Replace skies, Match lighting (now **Match the light**), Preview sky, Back to photo, Save version (was Save sky version) | Sky |
@@ -43,6 +43,7 @@ The app decides first; you have the final say, photo by photo.
 | Straighten | Wall tilt | -10° to +10°, 0.1 steps; 0 is not straightened | The angle the app chose |
 | Colour | Contrast, Colour strength | 1.0 to 3.0, 1.0 to 2.0 | 1.5, 1.10 |
 | Colour | Brightness, Shadows, Warmth | -50 to +50 | 0 (no change) |
+| Colour | Brighten dark rooms (whole shoot, next Process) | on or off | Off |
 | Export | Web size (long side) | 2048 px, 1600 px, full size | 2048 px |
 | Export | JPEG quality | 60 to 100 | 85 |
 | Export | Remove GPS location | On or off | On |

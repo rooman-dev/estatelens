@@ -67,9 +67,11 @@ BLOCK = 96                    # px at work size
 BLOCK_MIN_RESPONSE = 0.12     # phase-correlation peak below this: the block has nothing to compare
 MIN_BLOCKS = 6
 # Dark rooms (lift_dark_room).
-# Off: its values are guesses not validated on independent photos, and it trusts SceneSense, which
-# called 10% of outdoor ADE20K photos interiors (1 Dec 2026). Turn on only after both are settled.
-DARK_ROOM_LIFT = False
+# Off unless the user turns on "Brighten dark rooms": it trusts SceneSense, which called 10% of outdoor
+# ADE20K photos interiors (1 Dec 2026). A scene the user corrected is used instead of SceneSense's.
+# Checked on 17 real photos (25 Dec 2026): 6 dark rooms gained 4 to 15 of lightness, no window blew out and
+# the other 11 stayed as they were. Noise in the shadows at most doubled. 0.8 towards 45 or 50 added little
+# to the darkest rooms, and more haze.
 DARK_ROOM_L = 40.0            # median lightness (LAB, 0-100) below which a confident interior is lifted
 LIFT_STRENGTH = 0.6           # fraction of the distance to DARK_ROOM_L that is closed
 MIN_LIFT_GAMMA = 0.55         # strongest lift allowed, so noise in near-black photos isn't exposed

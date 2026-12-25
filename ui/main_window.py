@@ -69,11 +69,12 @@ from core.preflight import bracket_bytes, check_output
 from core.truevertical import Turn, hand_note
 from core.prototype import (
     BRACKET_SIZE, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, TIFF_EXTS, brightness, describe_exposure,
-    bracket_warnings, brighten_if_dark_room, enhance, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
+    bracket_warnings, enhance, enhance_and_save, exposure_order, find_frames, fuse_to_image, group_brackets, is_jpeg_only,
     is_own_output, pair_stem, unsupported_warning,
 )
 from processing import aeroswap, datashield, tonesync, scenesense, sky_presets
 from processing.adjust import LIMIT, adjust
+from processing.lumamerge import lift_dark_room
 from processing.single_image import prepare_single
 from processing.quality_gate import check_bracket, flag_missing_exposure, plain_reasons
 from processing.scenesense import classify_scene, is_exterior
@@ -928,6 +929,11 @@ class FuseWorker(QObject):
                     cache = None  # a slider edit can still re-run the job
                 if self.track:
                     self.fused_ready.emit(i, cache, self.settings)
+                brighten, found = values["room"]["brighten_rooms"], None
+                if brighten:                # the scene decides, so it is asked before Colour
+                    self.report(i, "scene", "running")
+                    found = recognise(image, out_path)
+                    image = lift_dark_room(image, bool(found) and found["verdict"] is False)
                 self.report(i, "enhance", "running", "contrast, colour, writing the JPEG")
                 if stage:
                     stage.__enter__()
@@ -952,8 +958,9 @@ class FuseWorker(QObject):
             else:
                 label, confidence, correction, verdict = None, 0., None, None
                 group = tonesync.UNSURE_GROUP   # ToneSync group; unclassified brackets are left alone
-                self.report(i, "scene", "running")
-                found = recognise(image, out_path)
+                if not brighten:
+                    self.report(i, "scene", "running")
+                    found = recognise(image, out_path)
                 if found:
                     label, confidence, correction = found["scene"], found["confidence"], found["corrected"]
                     group, verdict = found["group"], found["verdict"]
@@ -1134,7 +1141,7 @@ class PostWorker(QObject):
         self.report("straighten", "done", note)
         if note.startswith("perspective"):
             self.keep("straighten", image)
-        return brighten_if_dark_room(image), straighten_note(note, turn.angle if angle is None else angle)
+        return image, straighten_note(note, turn.angle if angle is None else angle)
 
     def export(self, stage):
         """Only the web copy, from the finished photo as it is on disk."""
@@ -1160,10 +1167,15 @@ class PostWorker(QObject):
                 self.exterior = found["verdict"]
             self.report("scene", *(("done", str(found["scene"]).replace("_", " ")) if found
                                    else ("skipped", "couldn't classify")))
-            self.keep("base", image)
         else:
             image = self.kept.fused.read()
         toned = existing_extra(tonesync.untoned_path(self.out_path)).is_file()
+        if self.values["room"]["brighten_rooms"]:
+            indoors = self.values["room"]["indoors"] = self.exterior is False
+            image = lift_dark_room(image, indoors)
+            self.keep("base", image)            # what the sliders' quick preview starts from
+        elif kept:
+            self.keep("base", image)
         self.report("enhance", "running", "contrast, colour, writing the JPEG")
         out = colour_and_save(image, stage.path, self.values["colour"])
         self.report("enhance", "done", self.out_path.name)
@@ -1498,6 +1510,9 @@ class MainWindow(QMainWindow):
         self.straighten.setToolTip("Make walls and door frames vertical (TrueVertical). Skipped when the "
                                    "lines are unreliable or the result can't be verified; each row says which.")
         self.straighten.setChecked(True)
+        self.brighten_rooms = ToggleSwitch("Brighten dark rooms")
+        self.brighten_rooms.setToolTip("Lightens rooms that came out dark. Outdoor photos and rooms that are bright "
+                                       "enough stay as they are. For the whole shoot, on the next Process.")
         self.replace_skies = ToggleSwitch("Replace skies")
         self.replace_skies.setChecked(True)
         self.replace_skies.setToolTip("Where real sky is present, replace it with the selected preset. "
@@ -1535,7 +1550,7 @@ class MainWindow(QMainWindow):
         ]
         # What each page's switches go back to with Reset.
         self.switches = {"merge": ((self.align, True), (self.half_size, False)), "straighten": ((self.straighten, True),),
-                         "colour": (), "sky": ((self.replace_skies, True),), "match": ((self.tone_sync, False),),
+                         "colour": ((self.brighten_rooms, False),), "sky": ((self.replace_skies, True),), "match": ((self.tone_sync, False),),
                          "export": ((self.web_export, True),)}
         self.tools = {step: StepTools(step, BY_ID[step].name) for step in manual.ORDER}
         self.resets = {step: tools.reset for step, tools in self.tools.items()}
@@ -1715,13 +1730,14 @@ class MainWindow(QMainWindow):
         row.addWidget(self.suggestion_button)
         page["colour"].addWidget(self.suggestion_box)
         for step, tools in self.tools.items():
-            page[step].setSpacing(11)
+            page[step].setSpacing(6 if step == "colour" else 11)      # one more row than the others, still no scrolling
             page[step].addWidget(tools.auto)
             for control in self.controls:
                 if control.step == step and control is not self.keep_gps:
                     control.add_to(page[step])
             tools.add_buttons_to(self.panel.feet[step].layout())
         page["straighten"].addWidget(self.straighten)
+        page["colour"].addWidget(self.brighten_rooms)
         page["export"].addWidget(self.web_export)
         self.keep_gps.add_to(page["export"])
         for step in ("merge", "sky", "match"):
@@ -1806,6 +1822,7 @@ class MainWindow(QMainWindow):
         self.list.currentItemChanged.connect(self.on_list_selection)
         self.list.currentItemChanged.connect(self.on_pipeline_selection)
         self.web_export.toggled.connect(lambda _on: self.lock_controls())
+        self.brighten_rooms.toggled.connect(lambda on: self._shoot["room"].update(brighten_rooms=on))
         for step, tools in self.tools.items():
             tools.auto.clicked.connect(lambda on, name=step: self.set_auto(name, on))
             tools.copy.clicked.connect(lambda _on=False, name=step: self.copy_to_all(name))
@@ -2312,6 +2329,7 @@ class MainWindow(QMainWindow):
                                     f"The next run uses {sky_presets.name(self.sky_gallery.path())}.", "warning", hold_ms=9000)
         self.lighting.setValue(round(options.get("lighting", .4) * 100))
         self._shoot = manual.shoot_values(options)
+        self.brighten_rooms.setChecked(self._shoot["room"]["brighten_rooms"])
         self.sync_sliders()
         self.output_dir = Path(next(iter(saved.rows.values()))["output_path"]).parent
         self.output_label.setText(str(self.output_dir))
@@ -2451,7 +2469,10 @@ class MainWindow(QMainWindow):
 
     def values(self, index=None):
         """Every value photo `index` is made with; for None, those of the whole shoot."""
-        return manual.effective(self._auto.get(index, self._shoot), self._manual.get(index))
+        values = manual.effective(self._auto.get(index, self._shoot), self._manual.get(index))
+        if values["room"]["brighten_rooms"]:        # a corrected scene can change what it does to the photo
+            values["room"]["indoors"] = self._verdicts.get(index) is False
+        return values
 
     def set_by_hand(self, index, step, name, value):
         """Change one value: of photo `index`, or of the whole shoot for None."""
@@ -2865,6 +2886,8 @@ class MainWindow(QMainWindow):
             return
         self.on_scene_ready(index, label, corrected=True)
         self._verdicts[index] = label == "exterior"
+        if index in self._applied and self._applied[index][0]["room"] != self.values(index)["room"]:
+            self.queue_post(index)                  # Brighten dark rooms: indoors and outdoors differ
         self._sky_cache.pop(index, None)
         self._sky_composite_cache.pop(index, None)
         self._preview_cache.pop(index, None)
@@ -3292,6 +3315,8 @@ class MainWindow(QMainWindow):
             self.preview_preset(wanted[1])
         if self._close_pending:
             self.close()
+            return
+        self.run_post_queue()
 
     # --- before/after preview --------------------------------------------------
 
@@ -4011,6 +4036,7 @@ class MainWindow(QMainWindow):
         self.half_size.setEnabled(not locked)
         self.align.setEnabled(not locked)
         self.straighten.setEnabled(not locked)
+        self.brighten_rooms.setEnabled(not locked)
         self.replace_skies.setEnabled(not locked)
         self.sky_gallery.setEnabled(not locked)
         self.lighting.setEnabled(not locked)

@@ -490,15 +490,6 @@ def prepare_frames(bracket, half_size, do_align, warnings=None, progress=None, i
     return images
 
 
-def brighten_if_dark_room(rgb):
-    """LumaMerge's dark-room lift, only where SceneSense is confident it is an interior."""
-    if not lumamerge.DARK_ROOM_LIFT:
-        return rgb
-    from processing.scenesense import is_exterior
-    exterior, confidence = is_exterior(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), db_path=None)
-    return lumamerge.lift_dark_room(rgb, interior=not exterior and confidence >= 0.5)
-
-
 def enhance(img, clahe_clip=CLAHE_CLIP, saturation=SATURATION):
     """Local contrast (CLAHE on L in LAB), then saturation boost (S in HSV).
 
@@ -552,8 +543,7 @@ def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=No
             preview("straighten", out)
     else:
         _report(progress, "straighten", "skipped", "off")
-    _report(progress, "enhance", "running", "checking for a dark room")
-    return brighten_if_dark_room(out), note
+    return out, note
 
 
 def enhance_and_save(img, out_path, clahe_clip=CLAHE_CLIP, saturation=SATURATION):

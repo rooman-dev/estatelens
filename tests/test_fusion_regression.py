@@ -118,11 +118,11 @@ class FuseToImageTests(SingleThreaded):
                                                   progress=lambda *r: reports.append(r))
         self.assertTrue(np.array_equal(plain, watched))
         self.assertEqual(plain_note, watched_note)
-        # Every step starts before it ends, in pipeline order; enhance is left running for the caller.
+        # Every step starts before it ends, in pipeline order; enhance belongs to the caller.
         order = [(step, status) for step, status, _note in reports]
-        self.assertEqual([s for s in order if s[1] != "running" or s[0] == "enhance"],
-                         [("read", "done"), ("align", "done"), ("merge", "done"), ("straighten", "done"),
-                          ("enhance", "running")])
+        self.assertEqual([s for s in order if s[1] != "running"],
+                         [("read", "done"), ("align", "done"), ("merge", "done"), ("straighten", "done")])
+        self.assertNotIn("enhance", [step for step, _status in order])
         self.assertEqual(order[:3], [("read", "running")] * 3)   # one report per frame
         self.assertEqual(reports[3][2], "3 frames, 320×240")
 

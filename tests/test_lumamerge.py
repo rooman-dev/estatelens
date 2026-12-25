@@ -106,14 +106,6 @@ class AlignTests(unittest.TestCase):
 
 
 class DarkRoomTests(unittest.TestCase):
-    def test_lift_is_off_in_the_pipeline(self):
-        """Not validated yet: even a dark photo that SceneSense calls interior must come out unchanged."""
-        from unittest.mock import patch
-        from core.prototype import brighten_if_dark_room
-        photo = self._photo(45)
-        with patch("processing.scenesense.is_exterior", return_value=(False, 1.0)):
-            self.assertIs(brighten_if_dark_room(photo), photo)
-
     def _photo(self, level):
         ramp = np.tile(np.linspace(0, 2 * level, 400), (300, 1))
         return np.dstack([np.clip(ramp, 0, 255).astype(np.uint8)] * 3)

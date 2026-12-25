@@ -47,7 +47,6 @@ import numpy as np
 import psutil
 
 from core.prototype import (CLAHE_CLIP, JPEG_ONLY_WARNING, JPEG_QUALITY, SATURATION, brightness,
-                            brighten_if_dark_room,
                             enhance, find_frames, group_brackets, is_jpeg_only, prepare_frames,
                             read_bias, read_exif, read_shot)
 from core.image_io import existing_extra
@@ -354,8 +353,7 @@ def fuse_tiled_to_image(bracket, half_size, do_align, tile_size, overlap=OVERLAP
             preview("straighten", out)
     if progress:
         progress("straighten", "done" if do_perspective else "skipped", note or "off")
-        progress("enhance", "running", "checking for a dark room")
-    return brighten_if_dark_room(out), note, (width, height), tiles
+    return out, note, (width, height), tiles
 
 
 def fuse_bracket_tiled(bracket, out_path, half_size, do_align, clahe_clip, saturation, tile_size, overlap,
