@@ -1618,7 +1618,7 @@ class MainWindow(QMainWindow):
         self.fit_button = ToolButton("Fit", "tool_fit", "Show the whole photo")
         self.fit_button.clicked.connect(lambda: self.zoom_by(0))
         self.view_buttons, views = {}, QButtonGroup(self)
-        for view, name, tip in (("both", "Both", "Before and after beside each other"),
+        for view, name, tip in (("both", "Both", "Before and after beside each other; landscape photos one above the other"),
                                 ("slide", "Slide", "One photo with a divider to drag"),
                                 ("result", "Result", "Only the photo after the step")):
             button = self.view_buttons[view] = ToolButton(name, f"tool_{view}", tip, checkable=True)
@@ -1950,8 +1950,22 @@ class MainWindow(QMainWindow):
             view = self.before_pane if self.after_pane.isHidden() else self.after_pane
             self.zoom.zoom_to(view, self.zoom.factor * change)
 
+    def update_backdrop(self):
+        """Sky stands on the chosen sky, Scene on the photo it is about, every other page on the plain ground."""
+        key = picture = None
+        if self._step == "sky":
+            tile = self.sky_gallery.currentItem()
+            if tile is not None:
+                key, picture = str(tile.data(Qt.UserRole)), lambda: tile.data(Qt.DecorationRole).toImage()
+        elif self._step == "scene":
+            image = self.before_pane.picture() or self._thumbs.get(self._preview_wanted)
+            if image is not None:
+                key, picture = image.cacheKey(), lambda: image
+        self.work.set_backdrop(key, picture)
+
     def refresh_readouts(self):
         """The histogram, zoom and size of what is on screen now."""
+        self.update_backdrop()                      # another photo may be on screen
         pane = self.after_pane if not self.after_pane.isHidden() and self.after_pane.picture() else self.before_pane
         self.panel.histogram.show_image(pane.picture())
         zoomed = bool(self.zoom.sizes) and self.zoom.factor > 1
@@ -3149,6 +3163,7 @@ class MainWindow(QMainWindow):
     def on_sky_chosen(self, _row):
         path = self.sky_gallery.path()
         self.sky_name.setText(sky_presets.name(path) if path else "")
+        self.update_backdrop()
         self.update_tools()
 
     @Slot()
@@ -3431,6 +3446,7 @@ class MainWindow(QMainWindow):
             self._sky_display_index = self._sky_display_mode = None
         self.refresh_pipeline_view()
         self.render_step()
+        self.update_backdrop()
         self.update_sky_buttons()
 
     def show_whole(self, on):

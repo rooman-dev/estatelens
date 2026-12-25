@@ -59,7 +59,7 @@ middle, the nine modules at the bottom and the settings of the selected module o
 
 The look (colours, fonts) is in `ui/style.py`; the buttons, switches, photo list and
 icons are drawn in `ui/widgets.py`, the module bar and right panel in `ui/steps.py`, the photos in
-`ui/viewer.py`, the places of all parts in `ui/work_page.py`; the animation timings are in
+`ui/viewer.py`, the blurred background of the Sky and Scene pages in `ui/backdrop.py`, the places of all parts in `ui/work_page.py`; the animation timings are in
 `ui/motion.py`. They follow `docs/ui/design/estatelens_final.html`: near-black ground, dark grey panels
 with slightly rounded corners, white for what is selected, and a gradient only on the AI tag.
 

@@ -18,7 +18,7 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Compare | Tools on the left; on a photo's picture in the list; right click on a photo; **View** menu |
 | First and final | **Original**, in the tools |
 | Zoom | Mouse wheel and double click as before, and **Zoom +**, **Zoom −**, **Fit**, **Move** in the tools |
-| Both, Slide, Result (new) | Tools: two photos, one with a divider, or only the result |
+| Both, Slide, Result (new) | Tools: two photos, one with a divider, or only the result. Upright photos stand side by side, landscape photos one above the other |
 | Steps, results, times | Module bar and **Result** on the right |
 | Follow live | Switch above the list while processing |
 | Half size | Merge: **Half size, for a quick look** |

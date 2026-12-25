@@ -73,7 +73,7 @@ class ImagePane(QLabel):
         self.caption = Caption(self)
         self.align = Qt.AlignHCenter        # where a photo narrower than the pane goes
         self.margins = (GAP, GAP, GAP, GAP)
-        self.stacked = False                # exposures one above the other
+        self.columns = None                 # exposures: how many beside each other; None finds the largest
         self.under = None                   # slide view: the pane whose photo is left of the divider
         self.frames = []
         self.zoom = None
@@ -101,6 +101,11 @@ class ImagePane(QLabel):
         left, top, right, bottom = self.margins
         return QRectF(self.rect()).adjusted(left, top, -right, -bottom)
 
+    def _top(self, area, height):
+        """Where something this high starts: against the other pane if that is above or below, else in the middle."""
+        return (area.top() if self.align == Qt.AlignTop else area.bottom() - height if self.align == Qt.AlignBottom
+                else area.center().y() - height / 2)
+
     def frame(self):
         if self._image is None:
             return QRectF()
@@ -108,7 +113,7 @@ class ImagePane(QLabel):
         size = self._image.size().toSizeF().scaled(area.size(), Qt.KeepAspectRatio)
         x = (area.left() if self.align == Qt.AlignLeft else area.right() - size.width() if self.align == Qt.AlignRight
              else area.center().x() - size.width() / 2)
-        frame = QRectF(x, area.center().y() - size.height() / 2, size.width(), size.height())
+        frame = QRectF(x, self._top(area, size.height()), size.width(), size.height())
         return self.zoom.limit_fit(self, frame) if self.zoom else frame
 
     def shape(self):
@@ -145,7 +150,7 @@ class ImagePane(QLabel):
         """Where each exposure goes, as large as they fit, together in the middle."""
         shape, count, area = self.shape() or 1.5, len(self.frames), self.area()
         best = (0, 1, 1)
-        for columns in ((1,) if self.stacked else range(1, count + 1)):
+        for columns in ((self.columns,) if self.columns else range(1, count + 1)):
             rows = (count + columns - 1) // columns
             width = min((area.width() - GAP * (columns - 1)) / columns, (area.height() - GAP * (rows - 1)) / rows * shape)
             best = max(best, (width, columns, rows))
@@ -154,7 +159,7 @@ class ImagePane(QLabel):
         x = area.center().x() - (columns * width + (columns - 1) * GAP) / 2
         if self.align == Qt.AlignRight:
             x = area.right() - columns * width
-        y = area.center().y() - (rows * height + (rows - 1) * GAP) / 2
+        y = self._top(area, rows * height + (rows - 1) * GAP)
         return [QRectF(x + n % columns * (width + GAP), y + n // columns * (height + GAP), width, height)
                 for n in range(count)]
 
@@ -299,7 +304,10 @@ class ImagePane(QLabel):
 
 
 class Viewer(QWidget):
-    """Puts the panes where the pictures ask for: side by side, or small exposures beside a large merge.
+    """Puts the panes where the pictures ask for.
+
+    Upright photos stand side by side, with small exposures left of a large merge. Landscape photos go
+    one above the other, with the exposures in a row above the merge.
 
     `view` is "both", "slide" or "result". The last two need two pictures; until then both panes show.
     """
@@ -328,15 +336,32 @@ class Viewer(QWidget):
         after.setFocusPolicy(Qt.ClickFocus | Qt.TabFocus if view == "slide" else Qt.NoFocus)
         if view != "slide":
             after.unsetCursor()
-        before.stacked = two and bool(before.frames)
+        exposures = len(before.frames)
+        landscape = (after.shape() if two else None) or before.shape() or 0
+        landscape = landscape > 1
+        # Exposures alone: landscape ones in a column too, as long as they stay a useful size.
+        before.columns = (None if not exposures else exposures if two and landscape else 1 if two
+                          else 1 if landscape and exposures <= 3 else None)
         before.setVisible(not two or view == "both")
         around = (GAP,) * 4
         if not two or view != "both":
             self._put(before, whole, around, Qt.AlignHCenter)
             self._put(after, whole, around, Qt.AlignHCenter)
             return
+        if landscape:
+            half = whole.height() // 2
+            if exposures:                                   # as wide as the merge below them
+                shape = before.shape() or 1.5
+                below = after.shape() or shape
+                width = min(whole.width() - 2 * GAP, (whole.height() - 3 * GAP + GAP * (exposures - 1) / exposures / shape)
+                            / (1 / exposures / shape + 1 / below))
+                small, large = (width - GAP * (exposures - 1)) / exposures / shape, width / below
+                half = round((whole.height() - small - large - GAP) / 2 + small + GAP / 2)
+            self._put(before, whole.adjusted(0, 0, 0, half - whole.height()), (GAP, GAP, GAP, GAP // 2), Qt.AlignBottom)
+            self._put(after, whole.adjusted(0, half, 0, 0), (GAP, GAP // 2, GAP, GAP), Qt.AlignTop)
+            return
         half = whole.width() // 2
-        if before.stacked:                                  # the exposures take the width their height gives them
+        if exposures:                                  # the exposures take the width their height gives them
             room, count = whole.height() - 2 * GAP, len(before.frames)
             shape = before.shape() or 1.5
             small = (room - GAP * (count - 1)) / count * shape

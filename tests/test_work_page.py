@@ -10,17 +10,19 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np  # noqa: E402
-from PySide6.QtCore import QEvent, QMimeData, QPointF, Qt, QUrl  # noqa: E402
-from PySide6.QtGui import QDropEvent, QFocusEvent  # noqa: E402
+from PySide6.QtCore import QEvent, QMimeData, QPointF, QSize, Qt, QUrl  # noqa: E402
+from PySide6.QtGui import QColor, QDropEvent, QFocusEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
 from core import manual, scheduler  # noqa: E402
 from processing import sky_presets  # noqa: E402
 from ui.main_window import FuseSettings, FuseWorker, MainWindow  # noqa: E402
-from ui.step_previews import to_qimage  # noqa: E402
+from ui.backdrop import Backdrops  # noqa: E402
+from ui.sky_gallery import thumbnail  # noqa: E402
+from ui.step_previews import to_array, to_qimage  # noqa: E402
 from ui.steps import STEPS, Photo, Told  # noqa: E402
-from ui.style import apply_theme  # noqa: E402
+from ui.style import T, apply_theme  # noqa: E402
 from ui.widgets import MODULES, BracketDelegate  # noqa: E402
 from ui.work_page import Histogram  # noqa: E402
 
@@ -296,6 +298,67 @@ class WorkPageTests(unittest.TestCase):
         self.assertIsNone(w._slider_target)                     # still the values of the whole shoot
         QTest.keyClick(w.list, Qt.Key_Down)
         self.assertEqual((w.selected_index(), w._slider_target), (0, 0))
+
+    def test_landscape_photos_stand_one_above_the_other(self):
+        v = self.w.viewer
+        self.size(1440, 868)
+        before, after = v.before, v.after
+        after.show()
+        for width, height, landscape in ((160, 90, True), (90, 160, False), (100, 100, False)):
+            before.set_image(picture(width, height))
+            after.set_image(picture(width, height))
+            first, second = (pane.frame().translated(pane.pos()) for pane in (before, after))
+            self.assertEqual(first.bottom() < second.top(), landscape)
+            self.assertEqual(first.right() < second.left(), not landscape)
+            self.assertTrue(v.rect().contains(second.toRect()))
+        for count in (3, 5, 7):                                     # Merge: a row as wide as the result below it
+            before.set_frames([(picture(160, 90), "x")] * count)
+            after.set_image(picture(160, 90))
+            cells = [cell.translated(before.pos()) for cell in before.frame_cells()]
+            large = after.frame().translated(after.pos())
+            self.assertEqual(len({round(cell.y()) for cell in cells}), 1)
+            self.assertLess(cells[0].bottom(), large.top())
+            self.assertAlmostEqual(cells[-1].right() - cells[0].left(), large.width(), delta=3)
+            self.assertTrue(v.rect().contains(cells[0].toRect()) and v.rect().contains(large.toRect()))
+        v.set_view("slide")
+        before.set_image(picture(160, 90))
+        self.assertTrue(before.isHidden())
+        self.assertGreater(after.frame().width(), after.frame().height())
+        v.set_view("both")
+        after.hide()                                                # Exposures: from top to bottom
+        before.set_frames([(picture(160, 90), "x")] * 3)
+        self.assertEqual(len({round(cell.x()) for cell in before.frame_cells()}), 1)
+
+    def test_the_sky_and_scene_backgrounds(self):
+        w, page = self.w, self.w.work
+        self.size(1440, 868)
+        w.pick_step("colour")
+        self.assertIsNone(page._behind)
+        w.pick_step("sky")
+        first = page._behind[0]
+        w.sky_gallery.setCurrentRow(3)
+        self.assertNotEqual(page._behind[0], first)                 # another sky, another background
+        w._preview_wanted = None
+        w._thumbs[0], w._preview_wanted = picture(90, 60), 0
+        w._step = "scene"
+        w.update_backdrop()
+        self.assertEqual(page._behind[0], w._thumbs[0].cacheKey())
+        page.grab()
+        made = len(page._backdrops._made)
+        with patch("ui.backdrop.Backdrops._make", side_effect=AssertionError("made twice")):
+            page.grab()
+        self.assertEqual(len(page._backdrops._made), made)
+
+    def test_text_on_every_sky_background_is_easy_to_read(self):
+        def light(rgb):
+            c = np.asarray(rgb, float) / 255
+            return np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4) @ (0.2126, 0.7152, 0.0722)
+        grey = light(QColor(T.TEXT_2).getRgb()[:3])
+        skies = {path.stem: thumbnail(path) for path in sky_presets.PRESETS}
+        for name, image in {**skies, "all white": picture(90, 60, 255)}.items():
+            made = to_array(Backdrops().get(name, QSize(1437, 869), lambda image=image: image).toImage())
+            self.assertGreaterEqual((grey + 0.05) / (light(made).max() + 0.05), 4.5, name)
+            self.assertGreater(made.max(), 25, name)                # dark, but not simply black
 
     def test_exposures_and_check_show_the_size_of_the_camera_files(self):
         w = self.w
