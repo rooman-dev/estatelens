@@ -652,17 +652,21 @@ def save_sky_version(fused_path, output_path, exterior, sky_path=None, prob=None
                          chosen=True)
     if not result.applied:
         raise ValueError(f"sky not replaced: {result.reason}")
+    write_version(result.image, output_path)
+    return result
 
+
+def write_version(rgb, output_path):
+    """Write a sky version through a temporary file, so a crash never leaves half an image."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     temporary = output_path.with_name(output_path.stem + ".tmp" + output_path.suffix)
     options = [cv2.IMWRITE_JPEG_QUALITY, 95] if output_path.suffix.lower() in (".jpg", ".jpeg") else []
     try:
-        if not imwrite_any(temporary, cv2.cvtColor(result.image, cv2.COLOR_RGB2BGR), options):
+        if not imwrite_any(temporary, cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), options):
             raise OSError(f"could not write sky version: {temporary}")
         os.replace(temporary, output_path)
     finally:
         temporary.unlink(missing_ok=True)
-    return result
 
 
 # ---------------------------------------------------------------- pipeline step

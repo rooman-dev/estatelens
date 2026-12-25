@@ -46,14 +46,15 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 - **Limits:** photos with few straight lines are often left uncorrected; the 15° limit came from a small set of photos. The 1° agreement limit was set to twice the 0.5° target before measuring, not tuned.
 
 ## 4. SceneSense: inside or outside, and which room
-**Code:** `processing/scenesense.py`, network in `models/scenesense_net.py`, weights `models/checkpoints/scenesense_v3.pt` (default since 15 Dec 2026; `scenesense_v1.pt` kept as a fallback)
+**Code:** `processing/scenesense.py`, network in `models/scenesense_net.py`, weights `models/checkpoints/scenesense_v4.pt` (default since 25 Dec 2026; `scenesense_v3.pt` answers if it can't be used)
 
-- A **pretrained image network** (MobileNetV3-Small, trained on ImageNet) turns the photo into 576 numbers describing what's in it. This part is **frozen**, not retrained. Two small layers on top were trained to answer "outdoors?" and "kitchen / bathroom / bedroom-living / other?".
-- **v3** (current): the inside/outside layer was trained on 2,236 ADE20K + 4,480 Places365 photos; the room layer on 7,122 photos of **house rooms only** (ADE20K, Places365, MIT Indoor-67; offices, shops, classrooms left out). v1 used ADE20K alone.
+- A **pretrained image network** (ResNet18, trained on Places365, a dataset of places) turns the photo into 512 numbers describing what's in it. This part is **frozen**, not retrained. Two small layers on top were trained to answer "outdoors?" and "kitchen / bathroom / bedroom-living / other?".
+- **v4** (current): v3's recipe and training photos on a network that learned places instead of objects. On photos neither trained on, room type is right on 425 of 478 instead of 338 and wrong on 2 instead of 10; inside/outside has 59 unsure instead of 139 and 27 wrong instead of 34.
+- **v3** (an ImageNet MobileNetV3-Small): the inside/outside layer was trained on 2,236 ADE20K + 4,480 Places365 photos; the room layer on 7,122 photos of **house rooms only** (ADE20K, Places365, MIT Indoor-67; offices, shops, classrooms left out). v1 used ADE20K alone.
 - Compared with v1 on photos neither trained on: inside/outside mistakes on Places365 fell from 57 to 34 (a real difference, p = 0.0002); room type about the same (182 vs 176 right of 279, 6 vs 10 wrong; p = 0.42, not a proven difference); identical answers on our 17 brackets. Details in [TESTING.md](TESTING.md).
 - Answers only when confident: "inside" or "outside" needs ≥ 80% probability; a room name needs ≥ 60%. Otherwise it says **unsure** / **other**.
 - Missing or broken weights mean "unsure", never "outside".
-- **Limits:** about 1 in 4 room photos still gets "other"; the frozen network learned objects (ImageNet), not scenes. A network pretrained on scenes (Places365) is the planned next experiment.
+- **Limits:** about 1 in 9 room photos still gets "other" (v3: about 1 in 4).
 - Retrain: see [SETUP_AND_RUN.md](SETUP_AND_RUN.md) ("Retraining SceneSense"); always save to a new file with `--out`.
 
 ## 5. AeroSwap: sky replacement
@@ -64,6 +65,7 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 - Warns, without blocking, when a strong sun or sunset sky is put on a photo with flat grey light.
 - Your own `.jpg`/`.png` skies can be added to `assets/skies/`; put `blue-hour`, `sunset`, `golden` or `overcast` in the file name to set the type.
 - Keeps the untouched version as `*_nosky.jpg`.
+- **Try window sky** (`processing/window_sky.py`, a button on the Sky page for indoor photos): a preview, never run by itself; only *Save version* writes a (new) file. The darkest RAW exposure shows where daylight comes in, AeroSwap must agree that it is sky, and only that glass changes. It refuses when less than 3% of the photo is sky, or without a dark RAW. A thin pale rim can stay around trees seen through dusty glass.
 - **Limits:** skies behind trees or in haze are often missed (left alone).
 
 ## 6. ToneSync: same look across a shoot

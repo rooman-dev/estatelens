@@ -73,7 +73,7 @@ from core.prototype import (
     bracket_warnings, enhance, enhance_and_save, exposure_order, find_frames, has_timestamps, fuse_to_image, group_brackets, is_jpeg_only,
     is_own_output, pair_stem, unsupported_warning,
 )
-from processing import aeroswap, datashield, tonesync, scenesense, sky_presets
+from processing import aeroswap, datashield, tonesync, scenesense, sky_presets, window_sky
 from processing.adjust import LIMIT, adjust
 from processing.lumamerge import lift_dark_room
 from processing.single_image import prepare_single
@@ -556,6 +556,38 @@ class SkySaveWorker(QObject):
             self.done.emit(self.index, self.output_path, plain_error(e))
         finally:
             self.finished.emit()
+
+
+class WindowSkyWorker(QObject):
+    """Try a sky behind the window glass of an indoor photo, at full size. Writes only if given an output path."""
+
+    ready = Signal(int, object, object, object, str)  # index, QImage or None, sky path, sky share, why not
+    done = Signal(int, object, str)                   # index, output path, error (saving only)
+    finished = Signal()
+
+    def __init__(self, index, photo_path, bracket, sky_path, output_path=None):
+        super().__init__()
+        self.index, self.photo_path, self.bracket = index, photo_path, bracket
+        self.sky_path, self.output_path = sky_path, output_path
+
+    @Slot()
+    def run(self):
+        image, share, problem = None, None, ""
+        try:
+            result = window_sky.replace_window_sky(read_rgb(self.photo_path), window_sky.darkest_exposure(self.bracket),
+                                                   self.sky_path)
+            share, problem = result.sky_fraction, result.reason or ""
+            if result.applied and self.output_path:
+                aeroswap.write_version(result.image, self.output_path)
+            elif result.applied:
+                image = to_qimage(downscale(result.image))
+        except Exception as e:
+            problem = plain_error(e)
+        if self.output_path:
+            self.done.emit(self.index, self.output_path, problem)
+        else:
+            self.ready.emit(self.index, image, self.sky_path, share, problem)
+        self.finished.emit()
 
 
 def photo_subfolders(folder):
@@ -1494,7 +1526,8 @@ class MainWindow(QMainWindow):
         self._sky_cache = {}             # bracket index -> SkyPreview
         self._sky_composite_cache = {}   # bracket index -> (replaced QImage, sky path, lighting percent, warning)
         self._sky_display_index = None   # overlay currently shown in the After pane
-        self._sky_display_mode = None    # mask, composite, or None
+        self._sky_display_mode = None    # mask, composite, window, or None
+        self._window_sky = None          # the sky in the window preview on screen
 
         # Fused images before post-processing, most recently used last.
         self._fused_cache = OrderedDict()  # bracket index -> (FuseSettings, temporary file)
@@ -1696,6 +1729,10 @@ class MainWindow(QMainWindow):
         self.save_sky_button.setToolTip("Save the previewed sky version as a new full-size file. "
                                         "Existing photos are never overwritten.")
         self.save_sky_button.setEnabled(False)
+        self.window_sky_button = AnimatedButton("Try window sky")     # indoor photos only
+        self.window_sky_button.setToolTip("Try the chosen sky behind the window glass of this room. "
+                                          "Nothing is saved until you press Save version.")
+        self.window_sky_button.hide()
         self.photo_button = AnimatedButton("Back to photo")
         self.photo_button.setToolTip("Leave the sky preview and show the saved photo again.")
         self.photo_button.setEnabled(False)
@@ -1724,10 +1761,12 @@ class MainWindow(QMainWindow):
         self.compare_button = ToolButton("Compare", "compare", "Open the selected photo's before and after in one "
                                          "frame, with a divider you move with the mouse")
         self.compare_button.setEnabled(False)
-        for button in (self.sky_button, self.choose_sky_button, self.save_sky_button, self.photo_button):
+        for button in (self.sky_button, self.choose_sky_button, self.save_sky_button, self.photo_button,
+                       self.window_sky_button):
             button.setProperty("role", "tool")
         for button in (self.input_button, self.output_button, self.process_button, self.sky_button,
-                       self.choose_sky_button, self.save_sky_button, self.photo_button, self.compare_button):
+                       self.choose_sky_button, self.save_sky_button, self.photo_button, self.compare_button,
+                       self.window_sky_button):
             button.setCursor(Qt.PointingHandCursor)
             button.setFocusPolicy(Qt.TabFocus)    # focus ring for keyboard users only, not after a click
 
@@ -1840,6 +1879,7 @@ class MainWindow(QMainWindow):
             for button in pair:
                 row.addWidget(button, 1)
             sky.addLayout(row)
+        sky.addWidget(self.window_sky_button)
         light = QHBoxLayout()
         light.addWidget(field_label("Match the light"))
         light.addStretch(1)
@@ -1893,6 +1933,7 @@ class MainWindow(QMainWindow):
                 switch.toggled.connect(lambda _on: self.update_tools())
         self.sky_button.clicked.connect(self.preview_sky_selected)
         self.choose_sky_button.clicked.connect(self.choose_sky_selected)
+        self.window_sky_button.clicked.connect(self.try_window_sky)
         self.save_sky_button.clicked.connect(self.save_sky_selected)
         self.photo_button.clicked.connect(self.show_photo_selected)
         self.compare_button.clicked.connect(lambda: self.open_compare(self._shown))
@@ -3343,13 +3384,17 @@ class MainWindow(QMainWindow):
         ready = (index in self.results and index in self._preview_cache
                  and not self._busy and self._post_thread is None
                  and self._sky_thread is None and not self._post_timer.isActive())
+        indoors = self._scene_types.get(index, "exterior") != "exterior"
+        self.window_sky_button.setVisible(indoors)
+        self.window_sky_button.setEnabled(ready and index < len(self.brackets))
+        window_shown = ready and self._sky_display_index == index and self._sky_display_mode == "window"
         ready = ready and self._corrections.get(index, "exterior") == "exterior"
         self.sky_button.setEnabled(ready)
         found = self._sky_cache.get(index)
         sky_found = found is not None and found.can_choose
         self.choose_sky_button.setEnabled(not self._busy and self._sky_thread is None)
         self.save_sky_button.setEnabled(
-            ready and sky_found and index in self._sky_composite_cache
+            window_shown or ready and sky_found and index in self._sky_composite_cache
             and self._sky_composite_cache[index][2] == self.lighting.value()
             and self._sky_display_index == index and self._sky_display_mode == "composite")
         self.photo_button.setEnabled(index is not None and self._sky_display_index == index)
@@ -3429,6 +3474,35 @@ class MainWindow(QMainWindow):
         self.preview_status.setText(f"Sky not replaced: {preview.reason}. Original output unchanged.{choice}")
         self.update_sky_buttons()
 
+    @Slot()
+    def try_window_sky(self):
+        """Preview the chosen sky in the windows of an indoor photo. Only this button starts it."""
+        index = self.selected_index()
+        if not self.window_sky_button.isEnabled() or self._scene_types.get(index, "exterior") == "exterior":
+            return
+        worker = WindowSkyWorker(index, self.sky_source(index), self.brackets[index], self.sky_gallery.path())
+        self.start_sky_task(worker, worker.ready, self.on_window_sky_ready,
+                            f"Looking for sky in the windows of photo {index + 1}… original photo unchanged.")
+
+    @Slot(int, object, object, object, str)
+    def on_window_sky_ready(self, index, image, sky_path, share, problem):
+        if index != self.selected_index():
+            return
+        if image is None:
+            if self._sky_display_mode == "window":          # an older try with another sky
+                self.show_photo_selected()
+            self.preview_status.setText(f"Window sky not changed: {problem}. Original output unchanged.")
+            return
+        self.show_sky_step()
+        self.zoom.reset(self.zoom.sizes)
+        self.after_pane.set_image(image)
+        self.after_caption.setText("Preview, not saved")
+        self._sky_display_index, self._sky_display_mode, self._window_sky = index, "window", sky_path
+        self.preview_status.setText(
+            f"Sky behind the window glass ({share:.0%} of the photo) replaced with {sky_presets.name(sky_path)}. "
+            "Check the window frames and trees. Save version writes a new file; the original remains unchanged.")
+        self.update_sky_buttons()
+
     def show_sky_step(self):
         """The manual sky preview is drawn in the Sky step: go there first."""
         if self._step != "sky" or self.whole_button.isChecked():
@@ -3459,7 +3533,8 @@ class MainWindow(QMainWindow):
         self.lighting_value.setText(f"{value}%")
         self._lighting_timer.start(220)
         self.update_tools()
-        self.save_sky_button.setEnabled(False)
+        if self._sky_display_mode != "window":              # the room's light stays as it is there
+            self.save_sky_button.setEnabled(False)
 
     def refresh_lighting(self):
         index = self.selected_index()
@@ -3516,7 +3591,8 @@ class MainWindow(QMainWindow):
     @Slot()
     def save_sky_selected(self):
         index = self.selected_index()
-        if (index not in self._sky_composite_cache or self._sky_display_index != index
+        window = self._sky_display_mode == "window" and self.save_sky_button.isEnabled()
+        if not window and (index not in self._sky_composite_cache or self._sky_display_index != index
                 or self._sky_display_mode != "composite" or index not in self._sky_cache
                 or not self._sky_cache[index].can_choose or self._busy or self._post_thread is not None
                 or self._sky_thread is not None or self._post_timer.isActive()):
@@ -3531,7 +3607,7 @@ class MainWindow(QMainWindow):
         output_path = Path(filename)
         if not output_path.suffix:
             output_path = output_path.with_suffix(".jpg")
-        sky_path = self._sky_composite_cache[index][1]   # None: the clear blue sky
+        sky_path = self._window_sky if window else self._sky_composite_cache[index][1]   # None: the clear blue sky
         source = self.sky_source(index)
         protected = {fused_path.resolve(), source.resolve()}
         if sky_path is not None:
@@ -3539,6 +3615,11 @@ class MainWindow(QMainWindow):
         if output_path.resolve() in protected:
             self.preview_status.setText("Choose a new filename; existing outputs and input photos "
                                         "cannot be overwritten.")
+            return
+        if window:
+            worker = WindowSkyWorker(index, source, self.brackets[index], sky_path, output_path)
+            self.start_sky_task(worker, worker.done, self.on_sky_saved,
+                                f"Saving window sky version for photo {index + 1}…")
             return
         worker = SkySaveWorker(index, source, sky_path, self._sky_cache[index].verdict, output_path,
                                self.lighting.value()/100)
