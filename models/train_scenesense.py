@@ -10,6 +10,9 @@ versions of a photo stay in the same fold, so none is tested on a copy of itself
 Labels come from ADE20K scene names (research / non-commercial use). Places365 photos
 (models/prepare_places.py) use the same names; a name not in INTERIOR counts as exterior,
 so every indoor name a dataset uses must be listed there.
+
+--places-net FILE uses the official ResNet18 taught on Places365 (resnet18_places365.pth.tar from
+places2.csail.mit.edu, CC BY) as the frozen part, instead of the ImageNet MobileNetV3-Small.
 """
 
 import argparse
@@ -84,7 +87,7 @@ def softmax(values):
 
 
 def fit(x, scene, room):
-    """x: (N, 576); scene 0/1; room 0..3, or -1 for exteriors (not used for the room layer)."""
+    """x: (N, features); scene 0/1; room 0..3, or -1 for exteriors (not used for the room layer)."""
     mean, std = x.mean(0), x.std(0) + 1e-6
     z = (x - mean) / std
     inside = room >= 0
@@ -93,10 +96,25 @@ def fit(x, scene, room):
     return dict(mean=mean, std=std, scene_w=scene_w, scene_b=scene_b, room_w=room_w, room_b=room_b)
 
 
-def embed_folder(backbone, folder, rows):
-    """-> (ids, categories, photos x versions x 576). The frozen network's answers are cached in
-    <folder>/scenesense_embeddings.npz, since they never change for the same photo."""
-    cache_path = folder / "scenesense_embeddings.npz"
+def places_backbone(path):
+    """The official Places365 ResNet18 without its 365-way answer layer, in build_backbone's layout."""
+    import torch
+    saved = torch.load(path, map_location="cpu", weights_only=True)["state_dict"]
+    parts = {"conv1": "0", "bn1": "1", "layer1": "4", "layer2": "5", "layer3": "6", "layer4": "7"}
+    state = {}
+    for key, value in saved.items():
+        part, rest = key.removeprefix("module.").split(".", 1)
+        if part in parts:
+            state[f"{parts[part]}.{rest}"] = value
+    backbone = build_backbone(network="resnet18")
+    backbone.load_state_dict(state)
+    return backbone
+
+
+def embed_folder(backbone, folder, rows, cache_name="scenesense_embeddings.npz"):
+    """-> (ids, categories, photos x versions x features). The frozen network's answers are cached in
+    <folder>/<cache_name>, one file per network, since they never change for the same photo."""
+    cache_path = folder / cache_name
     cache = dict(np.load(cache_path)) if cache_path.exists() else {}
     ids, cats, x, added = [], [], [], False
     for image_id, category in rows:
@@ -114,7 +132,7 @@ def embed_folder(backbone, folder, rows):
     return ids, cats, x
 
 
-def rooms_only(args, backbone):
+def rooms_only(args, backbone, cache_name="scenesense_embeddings.npz"):
     """Keep --base's inside/outside layer and normalisation; train only the room layer, on HOME_ROOMS."""
     import torch
     base = torch.load(args.base, map_location="cpu", weights_only=True)
@@ -122,11 +140,11 @@ def rooms_only(args, backbone):
     ids, cats, x = [], [], []
     for folder in args.folders:
         rows = [r for r in load_rows(folder) if r[1] in HOME_ROOMS]
-        i, c, e = embed_folder(backbone, folder, rows)
+        i, c, e = embed_folder(backbone, folder, rows, cache_name)
         ids += i
         cats += c
         x += e
-    x = (np.stack(x) - mean) / std                    # photos x versions x 576, in the base's scale
+    x = (np.stack(x) - mean) / std                    # photos x versions x features, in the base's scale
     room = np.array([ROOM_OF.get(c, 3) for c in cats])
     count = x.shape[1]
     print(f"{len(ids)} house-room photos, {count} versions each; rooms {np.bincount(room).tolist()}")
@@ -160,18 +178,20 @@ def main():
                         help=f"where to save; pass a new name, not the app's {CHECKPOINT.name}")
     parser.add_argument("--base", type=Path,
                         help="keep this checkpoint's inside/outside layer; train only rooms, on HOME_ROOMS")
+    parser.add_argument("--places-net", type=Path, help="resnet18_places365.pth.tar: use it as the frozen part")
     args = parser.parse_args()
 
-    backbone = build_backbone(pretrained=True)
+    backbone = places_backbone(args.places_net) if args.places_net else build_backbone(pretrained=True)
+    cache_name = "scenesense_embeddings_places.npz" if args.places_net else "scenesense_embeddings.npz"
     if args.base:
-        return rooms_only(args, backbone)
+        return rooms_only(args, backbone, cache_name)
     ids, cats, x = [], [], []
     for folder in args.folders:
-        i, c, e = embed_folder(backbone, folder, load_rows(folder))
+        i, c, e = embed_folder(backbone, folder, load_rows(folder), cache_name)
         ids += i
         cats += c
         x += e
-    x = np.stack(x)                                   # photos x versions x 576
+    x = np.stack(x)                                   # photos x versions x features
     scene = np.array([c not in INTERIOR for c in cats], int)
     room = np.array([ROOM_OF.get(c, 3) if c in INTERIOR else -1 for c in cats])
     count = x.shape[1]
@@ -201,6 +221,7 @@ def main():
         head = fit(x.reshape(-1, x.shape[2]), np.repeat(scene, count), np.repeat(room, count))
         state = {k: torch.from_numpy(np.asarray(v, np.float32)) for k, v in head.items()}
         state["rooms"] = list(ROOMS)
+        state["network"] = "resnet18" if args.places_net else "mobilenet_v3_small"
         state["backbone"] = {k: v.half() if v.is_floating_point() else v for k, v in backbone.state_dict().items()}
         torch.save(state, args.out)
         print(f"saved {args.out} ({args.out.stat().st_size / 1e6:.1f} MB)")

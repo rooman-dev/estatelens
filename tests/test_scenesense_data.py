@@ -59,7 +59,7 @@ class HouseRoomTests(unittest.TestCase):
                 (folder / f"p{i}.jpg").write_bytes(b"x")
             seen = []
 
-            def fake_embed(backbone, f, rows):
+            def fake_embed(backbone, f, rows, cache_name):
                 seen.extend(c for _, c in rows)
                 return [i for i, _ in rows], [c for _, c in rows], [rng.normal(size=(4, 576)) for _ in rows]
 

@@ -7,6 +7,7 @@ themselves where the local ADE20K folder is missing.
 
 import sqlite3
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -59,13 +60,15 @@ class FailSafeTests(unittest.TestCase):
             corrupt, missing = Path(d) / "corrupt.pt", Path(d) / "missing.pt"
             corrupt.write_bytes(b"not a checkpoint")
             for path in (corrupt, missing):
-                with self.subTest(path=path.name), patch.object(N, "CHECKPOINT", path), self.assertLogs(N.log):
+                with self.subTest(path=path.name), patch.object(N, "CHECKPOINT", path), \
+                        patch.object(N, "FALLBACK", path), self.assertLogs(N.log):
                     self.assertEqual(S.is_exterior(NOISE, db_path=None), (False, 0.2))
                     self.assertEqual(S.classify_scene(NOISE, db_path=None), ("other", 0.2))
 
     def test_without_weights_no_sky_is_ever_replaced(self):
         from processing import aeroswap
-        with patch.object(N, "CHECKPOINT", Path("nowhere.pt")), self.assertLogs(N.log):
+        nowhere = Path("nowhere.pt")
+        with patch.object(N, "CHECKPOINT", nowhere), patch.object(N, "FALLBACK", nowhere), self.assertLogs(N.log):
             verdict = aeroswap.scene_verdict(NOISE)
         self.assertIsNone(verdict)
         self.assertFalse(aeroswap.replace_sky(NOISE, verdict, prob=np.ones((120, 160), np.float32)).applied)
@@ -90,10 +93,22 @@ class NetworkTests(unittest.TestCase):
             for value in (0, 128, 255):
                 S.classify_scene(np.full(shape, value, np.uint8), db_path=None)
 
-    def test_default_is_v3_and_v1_still_loads_as_a_fallback(self):
-        self.assertEqual(N.CHECKPOINT, N.V3_CHECKPOINT)
-        self.assertIsNotNone(N.scene_probabilities(NOISE, checkpoint=N.V1_CHECKPOINT))
-        self.assertIsNotNone(N.scene_probabilities(NOISE, checkpoint=N.V3_CHECKPOINT))
+    def test_default_is_v4_and_the_older_ones_still_load(self):
+        self.assertEqual((N.CHECKPOINT, N.FALLBACK), (N.V4_CHECKPOINT, N.V3_CHECKPOINT))
+        for path in (N.V1_CHECKPOINT, N.V3_CHECKPOINT, N.V4_CHECKPOINT):
+            self.assertIsNotNone(N.scene_probabilities(NOISE, checkpoint=path), path.name)
+
+    def test_v3_answers_when_the_v4_file_cannot_be_used(self):
+        with patch.object(N, "CHECKPOINT", Path("nowhere.pt")), self.assertLogs(N.log):
+            answer = N.scene_probabilities(NOISE)
+        N._loaded.pop(Path("nowhere.pt"))
+        self.assertEqual(answer, N.scene_probabilities(NOISE, checkpoint=N.V3_CHECKPOINT))
+
+    def test_an_answer_takes_far_less_than_a_second(self):
+        N.scene_probabilities(NOISE)                  # loading the file is not part of it
+        start = time.perf_counter()
+        N.scene_probabilities(NOISE)
+        self.assertLess(time.perf_counter() - start, 1.0)
 
     def test_weights_file_holds_everything_so_nothing_is_downloaded(self):
         N._loaded.clear()

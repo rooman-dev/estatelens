@@ -7,7 +7,7 @@
 as Mertens fusion produces).
 
 The answer comes from a small network (models/scenesense_net.py): a frozen pretrained
-MobileNetV3-Small with two layers taught on labelled photos by models/train_scenesense.py.
+ResNet18 taught on places (Places365), with two layers taught on labelled photos by models/train_scenesense.py.
 It replaced hand-picked thresholds on image statistics, which mistook ceilings for skies.
 
 A confident answer needs a probability of at least SCENE_MIN_PROB for one side. Anything

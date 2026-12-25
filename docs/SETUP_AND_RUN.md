@@ -105,8 +105,13 @@ python -m models.prepare_indoor67 data\datasets\indoor67
 python -m models.train_scenesense data\ade_subset data\datasets\places365\prepared --save --out data\scenesense_v2\scenesense_v2.pt
 python -m models.train_scenesense data\ade_subset data\datasets\places365\prepared data\datasets\indoor67\prepared --base data\scenesense_v2\scenesense_v2.pt --save --out data\scenesense_v3\scenesense_v3.pt
 
+# how v4 was made: the same two steps on the Places365 ResNet18
+# (resnet18_places365.pth.tar from places2.csail.mit.edu, saved in data\datasets\places_cnn)
+python -m models.train_scenesense data\ade_subset data\datasets\places365\prepared --places-net data\datasets\places_cnn\resnet18_places365.pth.tar --save --out data\scenesense_v4\step1.pt
+python -m models.train_scenesense data\ade_subset data\datasets\places365\prepared data\datasets\indoor67\prepared --places-net data\datasets\places_cnn\resnet18_places365.pth.tar --base data\scenesense_v4\step1.pt --save --out data\scenesense_v4\scenesense_v4.pt
+
 # score any versions on photos none of them trained on (leaked duplicates are left out)
-python -m eval.scenesense_eval models\checkpoints\scenesense_v1.pt models\checkpoints\scenesense_v3.pt
+python -m eval.scenesense_eval models\checkpoints\scenesense_v3.pt models\checkpoints\scenesense_v4.pt
 ```
 
 `--out` is required, so a run can't overwrite the app's weights by accident; a new version

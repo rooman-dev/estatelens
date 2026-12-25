@@ -1,10 +1,11 @@
-"""SceneSense's network: a frozen ImageNet MobileNetV3-Small with two small learned layers.
+"""SceneSense's network: a frozen ResNet18 that learned places (Places365), with two small learned layers.
 
     scene_probabilities(bgr_uint8) -> (P(exterior), {room: P}) or None if the weights can't be used
 
 Only the two layers on top (interior/exterior, and room type) were trained, by
 models/train_scenesense.py. The frozen part is stored in the same file at half
-precision, so nothing is downloaded when the app runs.
+precision, so nothing is downloaded when the app runs. If the v4 file can't be used, v3
+(a frozen ImageNet MobileNetV3-Small) answers instead.
 """
 
 import logging
@@ -19,9 +20,11 @@ V1_CHECKPOINT = Path(__file__).resolve().parent / "checkpoints" / "scenesense_v1
 # v3: inside/outside layer from v2 (ADE20K + Places365), room layer on house rooms from ADE20K,
 # Places365 and MIT Indoor-67. See models/checkpoints/README.md for how it was made and scored.
 V3_CHECKPOINT = Path(__file__).resolve().parent / "checkpoints" / "scenesense_v3.pt"
-CHECKPOINT = V3_CHECKPOINT
+# v4: the same recipe on a ResNet18 taught on Places365 by its makers (CC BY).
+V4_CHECKPOINT = Path(__file__).resolve().parent / "checkpoints" / "scenesense_v4.pt"
+CHECKPOINT = V4_CHECKPOINT
+FALLBACK = V3_CHECKPOINT
 INPUT_SIZE = 224
-EMBEDDING_SIZE = 576
 ROOMS = ("kitchen", "bathroom", "bedroom-living", "other")
 MEAN = np.float32([0.485, 0.456, 0.406])
 STD = np.float32([0.229, 0.224, 0.225])
@@ -36,14 +39,21 @@ def to_input(bgr):
     return ((rgb - MEAN) / STD).transpose(2, 0, 1)
 
 
-def build_backbone(pretrained=False):
+def build_backbone(pretrained=False, network="mobilenet_v3_small"):
+    """The frozen part, without its own answer layer. Each network ends in a feature map."""
+    if network == "resnet18":
+        from torch.nn import Sequential
+        from torchvision.models import resnet18
+        return Sequential(*list(resnet18(weights=None).children())[:-2]).eval()
+    if network != "mobilenet_v3_small":
+        raise ValueError(f"unknown network {network}")
     from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
     weights = MobileNet_V3_Small_Weights.IMAGENET1K_V1 if pretrained else None
     return mobilenet_v3_small(weights=weights).features.eval()
 
 
 def embed(backbone, inputs):
-    """(N, 3, 224, 224) float32 array -> (N, 576) array."""
+    """(N, 3, 224, 224) float32 array -> (N, features) array: 576 for MobileNetV3-Small, 512 for ResNet18."""
     import torch
     with torch.no_grad():
         return backbone(torch.from_numpy(np.ascontiguousarray(inputs))).mean(dim=(2, 3)).numpy()
@@ -54,7 +64,7 @@ def _load(path):
     state = torch.load(path, map_location="cpu", weights_only=True)
     if tuple(state["rooms"]) != ROOMS:
         raise ValueError("checkpoint was trained for other room types")
-    backbone = build_backbone()
+    backbone = build_backbone(network=state.get("network", "mobilenet_v3_small"))      # v1 and v3 have no name
     backbone.load_state_dict({k: v.float() if v.is_floating_point() else v for k, v in state["backbone"].items()})
     return backbone, {k: state[k].numpy() for k in ("mean", "std", "scene_w", "scene_b", "room_w", "room_b")}
 
@@ -65,13 +75,17 @@ def _softmax(values):
 
 
 def scene_probabilities(bgr, checkpoint=None):
-    """None means "no answer" (missing or broken weights): callers must treat it as unsure."""
-    path = Path(checkpoint or CHECKPOINT)
+    """None means "no answer" (missing or broken weights): callers must treat it as unsure.
+    Without `checkpoint` the app's own is used, or FALLBACK if that one can't be."""
+    if checkpoint is None:
+        answer = scene_probabilities(bgr, CHECKPOINT)
+        return answer if answer is not None else scene_probabilities(bgr, FALLBACK)
+    path = Path(checkpoint)
     if path not in _loaded:
         try:
             _loaded[path] = _load(path)
         except Exception as e:       # missing, corrupt or wrong file must never stop the pipeline
-            log.warning("SceneSense weights not usable (%s); every scene will be 'unsure'", e)
+            log.warning("SceneSense weights %s not usable (%s)", path.name, e)
             _loaded[path] = None
     if _loaded[path] is None:
         return None

@@ -9,7 +9,7 @@ All nine modules run end to end in the desktop app and in the batch tool. Since 
 (one house and the university), which exposed real problems: hand-held brackets did not
 line up, some brackets mixed two lenses, and scene detection was unreliable. These are
 fixed with general rules (not tuned to these 17 photos), and SceneSense now uses a small
-neural network. Since 15 December the app uses **SceneSense v3**, retrained with Places365
+neural network. Since 25 December the app uses **SceneSense v4** ([TESTING.md](TESTING.md)). Before it came **v3** (15 December), retrained with Places365
 and MIT Indoor-67: fewer inside/outside mistakes than v1 (a proven difference), room type
 about the same. The work is ready for team review. What is still unproven: results on
 more houses and AeroSwap on labelled house exteriors (30 photos ready for masking), and the
@@ -59,7 +59,7 @@ Details and how each number was checked: [TESTING.md](TESTING.md).
 - **Dark rooms** stay dark unless **Brighten dark rooms** in Colour is on. It is off by default; tested on 17 photos.
 - **De-ghosting is new and lightly tested:** checked on one synthetic scene and our 17 brackets (no ground truth for those, judged by eye). Replaced areas are a little noisier (they come from one exposure), parts of a moving TV picture that by chance matched aren't caught, and near objects that shift against far ones (parallax) are only partly fixed.
 - **Skies behind trees, in haze, or in small patches between buildings** are often left unreplaced (safe, but missed): 2 of 7 skies on the public exterior test, which left the hardest cases out.
-- **SceneSense room type:** about 1 in 4 room photos gets "other" (no answer). More data (v3) didn't change that; the frozen network learned objects (ImageNet), not scenes.
+- **SceneSense room type:** v4 (25 Dec, a network that learned places) leaves about 1 in 9 room photos as "other" (v3: about 1 in 4).
 - **Public datasets overlap:** 109 test photos turned up as copies of training photos across ADE20K, Places365 and Indoor-67. They are left out of all SceneSense scores, but any number from before 15 Dec that mixed these sets would have been too kind.
 - **Licence:** SceneSense (ADE20K, Places365, MIT Indoor-67) and AeroSwap v2 (ADE20K) were trained on data that allows research use only. Fine for the FYP; a commercial product would need other training data.
 - The desktop app cannot resume an interrupted batch; the batch tool (IronCore) can.
@@ -84,6 +84,6 @@ Details and how each number was checked: [TESTING.md](TESTING.md).
 | Move RAW loading and fusion out of `core/prototype.py` into `processing/chromaraw.py` and `processing/lumamerge.py` | Hadeed |
 | Resume inside the desktop app. Agreed design (16 Dec): offer "N of M done, continue or start again?" only when the last run on that folder never finished (app closed mid-run, power off, crash); after a normal finish or **Cancel**, start fresh; warn if settings changed; always redo the interrupted bracket; reuse IronCore's queue in data/estatelens.db | Rooman (with Arham) |
 | AeroSwap: glance-approve the 13 masks in `data\exteriors\APPROVE_ME.jpg`; judge on the new house exteriors before any v3 Colab run | Arham |
-| SceneSense experiment: network pretrained on scenes (Places365 ResNet-18), with an ImageNet ResNet-18 as control; judge on the new houses | Arham |
+| Judge SceneSense v4 (Places365 ResNet-18, default since 25 Dec) on the new houses | Arham |
 | Update the test report with the new numbers after the new houses | Arham |
 | Usability test (5 people, SUS questionnaire) | Arham |

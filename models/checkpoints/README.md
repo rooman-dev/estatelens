@@ -113,11 +113,24 @@ reviewed carefully. The current dataset of 15 real property brackets contains
 interiors only; an exterior property example is still needed to evaluate the
 feature for its intended use.
 
-# SceneSense v3 (current default)
+# SceneSense v4 (current default)
+
+`scenesense_v4.pt` (22.4 MB, SHA-256 `d7a91964b0be85c29c0a1830387bb034eb77259b99be515320be9557af2fd52d`): default since 25 December 2026. If it can't be
+used, v3 answers instead.
+
+- **Frozen part:** the official ResNet18 taught on Places365 (`resnet18_places365.pth.tar`, 45.5 MB, from
+  places2.csail.mit.edu), stored at half precision without its 365-way answer layer. Its makers (B. Zhou, A. Lapedriza,
+  A. Khosla, A. Oliva, A. Torralba, "Places: A 10 million Image Database for Scene Recognition", TPAMI 2017) share the
+  network under **CC BY**: name them wherever it is used.
+- **Two small layers:** made exactly as v3's, from the same photos (commands in `docs/SETUP_AND_RUN.md`). Those datasets
+  are for research / non-commercial use.
+- **Scores against v3**, about 20 ms a photo on the processor: see `docs/TESTING.md`.
+
+# SceneSense v3 (fallback)
 
 `scenesense_v3.pt` (2.0 MB, SHA-256 `23c76b6cfb8fc62b4f16c50702700b51dbe53fc80135bc09613c0e16886683fe`):
 the same frozen ImageNet MobileNetV3-Small as v1 and the same file format, with retrained layers.
-Default of `models/scenesense_net.py` since 15 December 2026.
+Default of `models/scenesense_net.py` from 15 to 25 December 2026.
 
 **Made in two steps** (commands in `docs/SETUP_AND_RUN.md`):
 
@@ -145,7 +158,7 @@ was used. All three datasets are for research / non-commercial use.
 
 Full table and method: `docs/TESTING.md`.
 
-# SceneSense v1 (fallback)
+# SceneSense v1 (kept for comparison)
 
 `scenesense_v1.pt` (2.0 MB, SHA-256 `623db5e6282ff0a756595eef379b831d66d17f704aebe772d1daea53c8e4e75f`): frozen ImageNet MobileNetV3-Small
 (half precision) with two trained layers, interior/exterior and room type. Made by

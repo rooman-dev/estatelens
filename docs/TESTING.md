@@ -11,7 +11,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 
 ## 1. Automated tests
 
-`python -m unittest discover -s tests`: **467 tests: 461 pass, 5 skipped, 1 expected failure** (25 December 2026, with ExifTool installed; about 3 minutes in six groups). The 5 skipped tests need local photos that were not on the machine.
+`python -m unittest discover -s tests`: **480 tests: 475 pass, 4 skipped, 1 expected failure** (25 December 2026, with ExifTool installed; about 2 minutes in six groups). The 4 skipped tests need local photos that were not on the machine.
 
 - The 2 GPS removal tests and 3 Urdu-path metadata tests need ExifTool; without it they are skipped.
 - 1 expected failure, deliberate: fusing in tiles is not byte-identical to fusing the whole image (tiling is off by default).
@@ -22,7 +22,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 | ChromaRaw | Grouping by time, exposure pattern and lens; RAW preferred over JPEG; repeated exposures; mixed lenses |
 | LumaMerge | Generated scenes moved by a known amount are realigned within 3 px; impossible movements rejected; fusion unchanged; the app's step reporting (`progress`) leaves the fused image byte-identical and reports steps in order; **de-ghosting**: on a synthetic bracket the ghost error falls below 40% of before, a still bracket and one with 1 px of leftover misalignment change 0 pixels, the middle frame is returned untouched, movement in the dark frame is found, a frame showing a different picture is skipped with a warning, the brightness curve recovers a known one within 2 levels, a missing middle exposure is made only for a repeated frame next to a gap over 5 stops, and matches what the camera would have taken within half a level, a wall whose colours clip one after the other is not taken for movement, the noise estimate matches known noise within 10% on a shaded image |
 | TrueVertical | A known tilt is recovered within 0.1°; too-large or harmful corrections declined; with the true focal length a tilt made with a 0.693 lens reads true and the 0.6 guess under-reads it; EXIF focal length to pixels (a 36 mm lens on full frame = image width; a 16:9 crop gives the same as the 4:3 frame; missing/0/absurd tags ignored); stability check: clear lines still corrected, disagreeing or lost re-estimates declined as "unstable"; the same exposures give exactly the same correction whether merged whole or in tiles, and with ±1 level of noise |
-| SceneSense | Decision rules on chosen probabilities; broken weights mean "unsure"; ADE20K held-out accuracy (when the photos are present); the default is v3 and v1 still loads; every indoor name from Places365 and Indoor-67 is taught as indoor (a missing one would silently count as outdoor); offices and classrooms stay out of the room layer; retraining only the room layer leaves the inside/outside layer bit-identical |
+| SceneSense | Decision rules on chosen probabilities; broken weights mean "unsure"; ADE20K held-out accuracy (when the photos are present); the default is v4, v3 answers if its file is broken, and v1 still loads; every indoor name from Places365 and Indoor-67 is taught as indoor (a missing one would silently count as outdoor); offices and classrooms stay out of the room layer; retraining only the room layer leaves the inside/outside layer bit-identical |
 | AeroSwap | No sky change unless SceneSense is confident it's outside; night skies left alone; white, dark and orange clouds inside the sky are fully replaced, outline included, also at the top edge of the photo, while a white wall touching the sky, a dark or pale bird, a white pole and a hazy hill are not; old sky left beside a roof goes and the roof stays; the model's fade at the frame edge is filled only where it is sky; "around trees" is said only when the unsure area has fine detail; training options: haze and sky swap never change the mask, sky swap leaves non-sky pixels untouched, mistakes near the sky edge cost more with edge weighting and the loss is unchanged with it off, one training step runs with every option; scoring: a perfect prediction scores Boundary IoU 1.0 when photos share a camera number (the old code gave 0.61) |
 | ToneSync | Correction lands where aimed and is logged truthfully; re-running gives the same result; a photo over the cap moves exactly the cap (12 L); across random galleries the applied change never exceeds either cap (both caps reached in the test); groups of 2 are left alone |
 | EchoLearn | Defaults match hand calculations |
@@ -85,6 +85,33 @@ So v3 is better than v1 at inside/outside and about the same at room type; v2 ha
 type, which v3's house-room layer won. On our own 17 brackets v1, v2 and v3 give the same
 answer for every photo. Places365's own labels have some mistakes (a kitchen labelled
 "office"), so its numbers carry some label noise.
+
+**SceneSense v3 and v4** (25 December 2026). v4 keeps v3's recipe and training photos, but its
+frozen network is a ResNet18 taught on Places365. Same test sets, scored once after the settings
+were chosen on training photos, copies of training photos left out. The original list of 335
+ADE20K photos was no longer on the machine, so all 864 ADE20K validation photos of those scene
+types were used (710 after leaving out copies); numbers are therefore not comparable with the
+tables above.
+
+Right / wrong / no answer:
+
+| Test set | Inside/outside v3 | v4 | Room type v3 | v4 |
+|---|---|---|---|---|
+| ADE20K (710; 246 rooms) | 705 / 0 / 5 | 709 / 0 / 1 | 189 / 6 / 51 | 226 / 2 / 18 |
+| Places365 (1,916; 150 rooms) | 1756 / 34 / 126 | 1832 / 27 / 57 | 92 / 2 / 56 | 127 / 0 / 23 |
+| Indoor-67 (210; 82 rooms) | 202 / 0 / 8 | 209 / 0 / 1 | 57 / 2 / 23 | 72 / 0 / 10 |
+| All (2,836; 478 rooms) | 2663 / 34 / 139 | **2750 / 27 / 59** | 338 / 10 / 130 | **425 / 2 / 51** |
+
+Photos right only for v3 / only for v4: inside/outside 20 / 107, room type 5 / 92 (both p < 0.0001).
+Wrong answers alone: rooms 10 to 2 (p = 0.04); inside/outside 34 to 27 (p = 0.19, not proven).
+Our 17 brackets: 11 right with v3, 14 with v4; neither calls an indoor photo outdoors, and the
+finished photos are byte-identical. House 1 photo 12 is a closer call with v4 (82%, limit 80%).
+A caveat: the ResNet18 learned from Places365's own training photos; a few ADE20K or Indoor-67
+test photos may have been among them, which can't be checked here.
+
+**Match** (25 December 2026): the colour target was always empty, because a list that can be
+read only once was read three times, so only brightness was matched. Fixed. Mean colour distance
+between the nine house 1 interiors: 3.80 before Match, 3.73 with the bug, 1.16 now.
 
 **AeroSwap** (sky replacement decisions on ADE20K validation photos):
 
