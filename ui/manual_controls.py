@@ -7,9 +7,9 @@ Each kind has `step` and `name` (the value it changes, as in core.manual), `valu
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton, QSlider
+from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton
 
-from ui.widgets import AnimatedButton, ToggleSwitch, field_label, help_text
+from ui.widgets import AnimatedButton, AutoSwitch, Slider, ToggleSwitch, field_label, help_text
 
 
 @dataclass(eq=False)
@@ -24,11 +24,11 @@ class Control:
     scale: int = 1              # QSlider holds whole numbers: slider = value * scale
     tip: str = ""
     hint: str = ""              # a line under the slider
-    slider: QSlider = field(init=False)
+    slider: Slider = field(init=False)
     label: QLabel = field(init=False)
 
     def __post_init__(self):
-        self.slider = QSlider(Qt.Horizontal)
+        self.slider = Slider()
         self.slider.setRange(round(self.low * self.scale), round(self.high * self.scale))
         self.snap = round(self.increment * self.scale)
         self.slider.setSingleStep(self.snap)
@@ -141,9 +141,9 @@ class StepTools:
 
     def __init__(self, step, name):
         self.step = step
-        self.auto = ToggleSwitch("Auto")
+        self.auto = AutoSwitch()
         self.auto.setAccessibleName(f"{name}: Auto")
-        self.auto.setToolTip("On: the app decides for this photo. Moving a slider turns it off.")
+        self.auto.setToolTip("Auto: the app decides for this photo. Moving a slider switches to Manual.")
         self.reset = AnimatedButton("Reset")
         self.reset.setToolTip("Go back to automatic and forget the values set by hand for this photo.")
         self.copy = AnimatedButton("Copy to all")

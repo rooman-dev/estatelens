@@ -18,6 +18,8 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QLabel, QWidget
 
+from ui.style import pt
+
 HOVER_IN, HOVER_OUT, PRESS, SLIDE, PANEL, IMAGE = 280, 200, 100, 280, 280, 420
 
 _motion = None
@@ -165,7 +167,7 @@ class Toast(QWidget):
         self._label.setText(text)
         self.setAccessibleName(text)
         font = QFont(self.font())
-        font.setPixelSize(13)
+        font.setPointSizeF(pt(14.5))
         font.setWeight(QFont.DemiBold)
         self.setFont(font)
         width = self.fontMetrics().horizontalAdvance(text) + 64

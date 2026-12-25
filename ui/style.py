@@ -1,12 +1,12 @@
 """
 ui/style.py — EstateLens visual theme: design tokens, Qt palette and stylesheet.
 
-Contains ONLY colours, fonts and a Qt stylesheet (QSS). Zero processing logic
-lives here. Nothing in this file touches ChromaRaw, LumaMerge, TrueVertical,
-AeroSwap, SceneSense, ToneSync, EchoLearn, IronCore, or DataShield.
+Contains ONLY colours, fonts and a Qt stylesheet (QSS). Zero processing logic lives here.
 
-Look: black ground, light text, thin lines, 2 px corners. The only accent colour marks
-the steps that use AI. Text colours meet WCAG AA contrast (4.5:1); tests/test_ui_widgets.py checks.
+Look (docs/ui/design/estatelens_final.html): near-black ground, dark grey panels with slightly
+rounded corners, white for whatever is selected. Green, yellow and red are only for the state of a
+photo; the gradient is only for the AI tag. Text colours meet WCAG AA contrast (4.5:1);
+tests/test_ui_widgets.py checks.
 
 Usage (already wired into main_window.py):
     from ui.style import apply_theme
@@ -16,295 +16,198 @@ Usage (already wired into main_window.py):
 
 from pathlib import Path
 
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QPalette
 
 FONT_DIR = Path(__file__).resolve().parent / "assets" / "fonts"
+ICON_DIR = Path(__file__).resolve().parent / "assets" / "icons"
 
 
 class T:
     """Design tokens. Use these names, never raw hex, in widget code."""
 
-    # One black ground; areas are separated by lines, not by shades.
-    CANVAS = APP = PANEL = "#000000"
-    RAISED = "#000000"         # buttons and inputs: black with a line around them
-    HOVER = "#1C1C1C"
-    PRESSED = "#2A2A2A"
-    BORDER = BORDER_STRONG = "#333333"
+    MENU = "#08090C"           # the menu bar, and Windows' title bar above it
+    CANVAS = APP = "#0B0C0F"   # behind the photos
+    PANEL = "#17181C"          # tools, photo list, module bar, right panel
+    SECTION = "#22242A"        # a group inside a panel
+    WELL = "#0E1015"           # the ground of a two-way switch or a histogram
 
-    TEXT = "#F2F2F2"
-    TEXT_2 = TEXT_3 = "#A8A8A8"
-    TEXT_OFF = "#6A6A6A"       # disabled controls only (exempt from contrast rules)
+    RAISED = "#30333B"         # buttons, inputs and the selected row
+    HOVER = "#414654"
+    PRESSED = "#525869"
+    ROW_HOVER = "#22252C"
+    TRACK = "#3A4050"          # an empty slider, progress bar or switch
+    BORDER = BORDER_STRONG = "#2E3138"
 
-    AI = "#9CC9F2"             # the one accent: only for the "AI" label
+    TEXT = "#F4F5F8"
+    TEXT_2 = TEXT_3 = "#B0B5C3"
+    TEXT_OFF = "#747A8A"       # disabled controls only (exempt from contrast rules)
+    ICON = "#9EA4B3"           # a module or tool that is not selected
+    ICON_HOVER = "#E2E5EC"
+
+    AI = ("#5CB3FF", "#B18CFF", "#FF7EB6")      # the one gradient: only for the AI tag
 
     # The main button, keyboard focus and selection are white.
     ACCENT = "#FFFFFF"
-    ACCENT_HOVER = "#E2E2E2"
-    ACCENT_PRESSED = "#C8C8C8"
-    ACCENT_INK = "#000000"     # text and icons on ACCENT
-    ACCENT_TEXT = "#F2F2F2"
-    ACCENT_SOFT = "#1C1C1C"    # ground of a selected item
+    ACCENT_HOVER = "#E3E6ED"
+    ACCENT_PRESSED = "#C9CED9"
+    ACCENT_INK = "#0B0C0F"     # text and icons on ACCENT and on the AI tag
+    ACCENT_TEXT = "#F4F5F8"
+    ACCENT_SOFT = "#30333B"    # ground of a selected item
 
-    # Finished is plain text; only a problem gets a muted colour, always beside words.
-    SUCCESS = "#F2F2F2"
-    WARNING = "#D9B38C"
-    DANGER = "#E58F8F"
-    SUCCESS_SOFT = WARNING_SOFT = DANGER_SOFT = "#000000"
+    SUCCESS = "#3FD69B"
+    WARNING = "#FFC24D"
+    DANGER = "#FF9A9A"
+    NOTE, NOTE_TEXT = "#3B2D10", "#FFDC94"      # a warning in the right panel
 
-    # Archivo ships in ui/assets/fonts with its licence.
-    FONT_FAMILIES = ["Archivo", "Segoe UI Variable Text", "Segoe UI", "Arial"]
+    # Outfit ships in ui/assets/fonts with its licence. Its file calls itself "Outfit Thin", after its
+    # lightest weight; asking Windows for "Outfit" would give Tahoma. All weights are in it.
+    FONT_FAMILIES = ["Outfit Thin", "Segoe UI Variable Text", "Segoe UI", "Arial"]
     FONT_DISPLAY = FONT_LABEL = FONT_FAMILIES
-    FONT_PX = 13               # 13 px body, 12 px secondary
+    FONT_PX = 14.5             # 14.5 px body, 13.5 px secondary
+    SMALL_PX = 13.5
 
-    RADIUS = RADIUS_LG = 2
+    RADIUS = 6                 # buttons, inputs, sections. Photos stay square.
+    RADIUS_LG = 9              # panels
 
 
-def label_font(px=11, base=None):
+def pt(px):
+    """Pixels as points. Qt only takes whole numbers for pixel sizes, and the design uses 14.5 px."""
+    return px * 0.75
+
+
+def sized(font, px, weight=None):
+    """A copy of `font` at `px` pixels."""
+    font = QFont(font)
+    font.setPointSizeF(pt(px))
+    if weight is not None:
+        font.setWeight(weight)
+    return font
+
+
+def label_font(px=T.SMALL_PX, base=None):
     """Small labels: captions and module names."""
-    font = QFont(base) if base is not None else QFont()
+    font = sized(base if base is not None else QFont(), px)
     font.setFamilies(T.FONT_LABEL)
-    font.setPixelSize(px)
     return font
 
 
 def display_font(px, weight=QFont.DemiBold, base=None):
     """The heading face."""
-    font = QFont(base) if base is not None else QFont()
+    font = sized(base if base is not None else QFont(), px, weight)
     font.setFamilies(T.FONT_DISPLAY)
-    font.setPixelSize(px)
-    font.setWeight(weight)
     return font
 
 
+_BODY, _SMALL = f"{pt(T.FONT_PX)}pt", f"{pt(T.SMALL_PX)}pt"
+
 _QSS = f"""
 /* ---------- Base ---------- */
-QMainWindow, QWidget {{
-    background-color: {T.PANEL};
+QWidget {{
     color: {T.TEXT};
     font-family: {", ".join(f'"{name}"' for name in T.FONT_FAMILIES)};   /* lists and menus have their own font on Windows */
-    font-size: {T.FONT_PX}px;
+    font-size: {_BODY};
 }}
+QMainWindow, #StartPage {{ background-color: {T.CANVAS}; }}
+QDialog, QMessageBox {{ background-color: {T.PANEL}; }}
+QLabel {{ background: transparent; }}
 
 QToolTip {{
-    background-color: {T.RAISED};
-    color: {T.TEXT};
-    border: 1px solid {T.BORDER_STRONG};
-    border-radius: {T.RADIUS}px;
-    padding: 6px 8px;
-}}
-
-/* ---------- Top bar and step strip ---------- */
-#AppHeader, #StepStrip {{ border-bottom: 1px solid {T.BORDER}; }}
-#AppHeader QLabel {{ background: transparent; }}
-#AppTitleLabel, #ShootLabel, #StepTitle {{ font-size: 16px; font-weight: 600; }}
-#StartTitle {{ font-size: 22px; font-weight: 600; }}
-#StartLine {{ color: {T.TEXT_2}; font-size: 13px; }}
-#CountLabel {{ color: {T.TEXT_2}; font-size: 12px; }}
-#StepTitle {{ font-size: 18px; }}
-#AiLabel {{ color: {T.AI}; font-size: 14px; font-weight: 600; }}
-#FactName, #ModuleLabel {{ color: {T.TEXT_2}; font-size: 12px; }}
-#FactValue {{ font-size: 12px; }}
-
-/* ---------- Side panels ---------- */
-#Sidebar, #Inspector, #InspectorBody, #ViewerPanel {{
-    background-color: {T.PANEL};
-}}
-QScrollArea#Inspector {{ border: none; }}
-
-QLabel#SectionTitle {{
-    color: {T.TEXT};
-    font-size: 13px;
-    font-weight: 600;
-    padding: 0px;
-}}
-QLabel#FieldLabel {{
-    color: {T.TEXT_2};
-    font-size: 12px;
-    font-weight: 500;
-}}
-QLabel#PathLabel {{
-    color: {T.TEXT};
-    background-color: {T.CANVAS};
-    border: 1px solid {T.BORDER};
-    border-radius: {T.RADIUS}px;
-    padding: 6px 8px;
-    font-size: 12px;
-}}
-QLabel#HelpText {{
-    color: {T.TEXT_3};
-    font-size: 12px;
-}}
-QLabel#WarningText {{
-    color: {T.WARNING};
-    font-size: 12px;
-}}
-QLabel#ValueLabel {{
-    color: {T.ACCENT_TEXT};
-    font-size: 12px;
-    font-weight: 600;
-}}
-QFrame#Divider {{
-    background-color: {T.BORDER};
+    background-color: {T.ACCENT};
+    color: {T.ACCENT_INK};
     border: none;
-    max-height: 1px;
-    min-height: 1px;
+    padding: 5px 9px;
 }}
 
-/* ---------- Bracket list (rows are drawn by BracketDelegate) ---------- */
-QListWidget#BracketList {{
-    background-color: {T.PANEL};
-    border: none;
-    outline: none;
+/* ---------- Menu bar and menus ---------- */
+QMenuBar {{ background-color: {T.MENU}; padding: 5px 6px; }}
+QMenuBar::item {{ background: transparent; padding: 5px 11px; border-radius: 5px; }}
+QMenuBar::item:selected, QMenuBar::item:pressed {{ background: #2F333D; }}
+QMenu {{
+    background-color: {T.SECTION};
+    border: 1px solid #36383E;
+    border-radius: 8px;
+    padding: 6px;
 }}
+QMenu::item {{ padding: 7px 26px 7px 10px; border-radius: 5px; min-width: 190px; }}
+QMenu::item:selected {{ background: {T.HOVER}; }}
+QMenu::item:disabled {{ color: {T.TEXT_OFF}; background: transparent; }}
+QMenu::separator {{ height: 1px; background: #383A40; margin: 6px 0; }}
 
-/* ---------- Viewer ---------- */
-QLabel#PreviewImageLabel {{
-    background-color: {T.CANVAS};
-    border: 1px solid {T.BORDER};
-    border-radius: {T.RADIUS_LG}px;
-    color: {T.TEXT_3};
+/* ---------- Text ---------- */
+#AppTitleLabel, #ShootLabel, QLabel#SectionTitle {{ font-size: {pt(15)}pt; font-weight: 600; }}
+#StartTitle {{ font-size: {pt(24)}pt; font-weight: 600; }}
+#StartLine {{ color: {T.TEXT_2}; font-size: {pt(15)}pt; }}
+#StepTitle {{ font-size: {pt(21)}pt; font-weight: 600; }}
+#FactName, #ModuleLabel, #StatText, #CountLabel, #PhotoCount {{ color: {T.TEXT_2}; }}
+#PhotoCount {{ font-size: {pt(14)}pt; }}
+QLabel#FieldLabel {{ color: {T.TEXT}; }}
+QLabel#HelpText, QLabel#PreviewCaptionLabel {{ color: {T.TEXT_2}; font-size: {_SMALL}; }}
+QLabel#StepSentence {{ color: #C9CDD9; }}
+QLabel#WarningText {{ color: {T.WARNING}; font-size: {_SMALL}; }}
+QLabel#Note {{
+    color: {T.NOTE_TEXT};
+    background-color: {T.NOTE};
+    border-radius: {T.RADIUS}px;
+    padding: 10px 12px;
 }}
-QLabel#PaneCaption {{
-    color: {T.TEXT_2};
-    font-size: 12px;
-    font-weight: 600;
-    padding: 0px 4px 8px 4px;
-}}
-QLabel#PreviewCaptionLabel {{
-    color: {T.TEXT_2};
-    font-size: 12px;
-}}
+QLabel#ValueLabel {{ font-weight: 600; }}
+QLabel#StatusLabel {{ font-weight: 500; }}
+QFrame#Divider {{ background-color: #36383E; border: none; max-height: 1px; min-height: 1px; }}
 
-/* ---------- Status bar ---------- */
-#StatusBar {{
-    background-color: {T.APP};
-    border-top: 1px solid {T.BORDER};
-}}
-#StatusBar QLabel {{ background: transparent; }}
-QLabel#StatusLabel {{
-    color: {T.TEXT_2};
-    font-size: 12px;
-}}
-QLabel#ProgressLabel {{
-    color: {T.TEXT_3};
-    font-size: 12px;
-}}
-
-/* ---------- Splitter ---------- */
-QSplitter#MainSplitter::handle {{
-    background-color: {T.BORDER};
-}}
-QSplitter#MainSplitter::handle:hover {{
-    background-color: {T.ACCENT_PRESSED};
-}}
+/* ---------- Panels ---------- */
+QScrollArea, QScrollArea > QWidget > QWidget {{ background: transparent; border: none; }}
+QListWidget {{ background: transparent; border: none; outline: none; }}
+QLabel#PreviewImageLabel {{ background: transparent; border: none; color: {T.TEXT_2}; }}
+#Section {{ background-color: {T.SECTION}; border-radius: {T.RADIUS}px; }}
 
 /* ---------- Buttons ---------- */
 QPushButton {{
     background-color: {T.RAISED};
     color: {T.TEXT};
-    border: 1px solid {T.BORDER_STRONG};
+    border: none;
     border-radius: {T.RADIUS}px;
-    padding: 6px 12px;
-    min-height: 18px;
-    font-size: 12px;
+    padding: 6px 14px;
+    min-height: 24px;
     font-weight: 500;
 }}
 QPushButton:hover {{ background-color: {T.HOVER}; }}
 QPushButton:pressed {{ background-color: {T.PRESSED}; }}
-QPushButton:focus {{ border: 1px solid {T.ACCENT_TEXT}; }}
-QPushButton:disabled {{
-    background-color: transparent;
-    color: {T.TEXT_OFF};
-    border: 1px solid {T.BORDER};
-}}
-QPushButton[role="choice"] {{ padding: 6px 4px; }}
-QPushButton[role="choice"]:checked {{ background: {T.TEXT}; color: {T.CANVAS}; border-color: {T.TEXT}; }}
-QPushButton[role="choice"]:checked:disabled {{ background: {T.BORDER}; color: {T.TEXT_2}; border-color: {T.BORDER}; }}
-QPushButton[role="tool"] {{
-    text-align: left;
-    padding: 7px 10px;
-}}
+QPushButton:focus {{ border: 1px solid {T.ACCENT}; }}
+QPushButton:disabled {{ color: {T.TEXT_OFF}; }}
+QPushButton[role="choice"] {{ padding: 3px 4px; font-size: {_SMALL}; }}
+QPushButton[role="choice"]:checked {{ background: {T.ACCENT}; color: {T.ACCENT_INK}; }}
+QPushButton[role="choice"]:checked:disabled {{ background: {T.HOVER}; color: {T.TEXT_2}; }}
 
-QPushButton#PrimaryButton {{
-    background-color: {T.ACCENT};
-    color: {T.ACCENT_INK};
-    border: 1px solid {T.ACCENT};
-    font-weight: 600;
-    font-size: 13px;
-    padding: 7px 18px;
-}}
-QPushButton#PrimaryButton:hover {{ background-color: {T.ACCENT_HOVER}; border-color: {T.ACCENT_HOVER}; }}
-QPushButton#PrimaryButton:pressed {{ background-color: {T.ACCENT_PRESSED}; border-color: {T.ACCENT_PRESSED}; }}
-QPushButton#PrimaryButton:focus {{ border: 1px solid {T.TEXT}; }}
-QPushButton#PrimaryButton:disabled {{
+/* ---------- Number and choice boxes ---------- */
+QSpinBox, QComboBox {{
     background-color: {T.RAISED};
-    color: {T.TEXT_OFF};
-    border: 1px solid {T.BORDER};
-}}
-/* ---------- Spin box ---------- */
-QSpinBox {{
-    background-color: {T.RAISED};
-    color: {T.TEXT};
-    border: 1px solid {T.BORDER_STRONG};
+    border: 1px solid {T.RAISED};
     border-radius: {T.RADIUS}px;
-    padding: 5px 8px;
-    min-height: 20px;
+    padding: 5px 10px;
+    min-height: 24px;
     selection-background-color: {T.ACCENT};
+    selection-color: {T.ACCENT_INK};
 }}
-QSpinBox:focus {{ border: 1px solid {T.ACCENT_TEXT}; }}
-QSpinBox:disabled {{ color: {T.TEXT_OFF}; border-color: {T.BORDER}; }}
+QSpinBox:hover, QComboBox:hover {{ background-color: {T.HOVER}; }}
+QSpinBox:focus, QComboBox:focus {{ border: 1px solid {T.ACCENT}; }}
+QSpinBox:disabled, QComboBox:disabled {{ color: {T.TEXT_OFF}; }}
 
-/* ---------- Progress bar ---------- */
-QProgressBar#MainProgress {{
-    background-color: {T.RAISED};
-    border: none;
-    border-radius: 2px;
-    max-height: 6px;
-    min-height: 6px;
-}}
-QProgressBar#MainProgress::chunk {{
-    background-color: {T.ACCENT};
-    border-radius: 2px;
-}}
-
-/* ---------- Sliders ---------- */
-QSlider {{ min-height: 22px; }}
-QSlider::groove:horizontal {{
-    background: {T.PRESSED};
-    height: 4px;
-    border-radius: 2px;
-}}
-QSlider::sub-page:horizontal {{
-    background: {T.ACCENT};
-    border-radius: 2px;
-}}
-QSlider::handle:horizontal {{
-    background: {T.ACCENT};
-    border: 1px solid {T.ACCENT};
-    width: 10px;
-    height: 10px;
-    margin: -6px 0;
-    border-radius: 2px;
-}}
-QSlider::handle:horizontal:hover {{ background: {T.ACCENT_HOVER}; border-color: {T.ACCENT_HOVER}; }}
-QSlider:focus::handle:horizontal {{ border-color: {T.ACCENT_TEXT}; }}
-QSlider::sub-page:horizontal:disabled {{ background: {T.BORDER_STRONG}; }}
-QSlider::handle:horizontal:disabled {{ background: {T.TEXT_OFF}; border-color: {T.BORDER_STRONG}; }}
+/* ---------- Sliders: only their measures, ui.widgets.Slider paints them ---------- */
+QSlider {{ min-height: 24px; }}
+QSlider::groove:horizontal {{ height: 6px; }}
+QSlider::handle:horizontal {{ width: 10px; height: 20px; margin: -7px 0; }}
 
 /* ---------- Check boxes (fallback; options use ToggleSwitch) ---------- */
-QCheckBox {{ color: {T.TEXT}; spacing: 8px; }}
+QCheckBox {{ spacing: 8px; background: transparent; }}
 QCheckBox:disabled {{ color: {T.TEXT_OFF}; }}
 
 /* ---------- Scrollbars ---------- */
-QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
-QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
-QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{
-    background: {T.BORDER_STRONG};
-    border-radius: 2px;
-}}
+QScrollBar:vertical {{ background: transparent; width: 8px; margin: 2px 1px; }}
+QScrollBar:horizontal {{ background: transparent; height: 8px; margin: 1px 2px; }}
+QScrollBar::handle:vertical, QScrollBar::handle:horizontal {{ background: {T.TRACK}; border-radius: 3px; }}
 QScrollBar::handle:vertical {{ min-height: 28px; }}
 QScrollBar::handle:horizontal {{ min-width: 28px; }}
-QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{ background: {T.TEXT_OFF}; }}
+QScrollBar::handle:vertical:hover, QScrollBar::handle:horizontal:hover {{ background: {T.PRESSED}; }}
 QScrollBar::add-line, QScrollBar::sub-line {{ width: 0px; height: 0px; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 """
@@ -315,8 +218,8 @@ def _palette():
     p = QPalette()
     roles = {
         QPalette.Window: T.PANEL, QPalette.WindowText: T.TEXT,
-        QPalette.Base: T.RAISED, QPalette.AlternateBase: T.HOVER,
-        QPalette.ToolTipBase: T.RAISED, QPalette.ToolTipText: T.TEXT,
+        QPalette.Base: T.PANEL, QPalette.AlternateBase: T.SECTION,
+        QPalette.ToolTipBase: T.ACCENT, QPalette.ToolTipText: T.ACCENT_INK,
         QPalette.Text: T.TEXT, QPalette.Button: T.RAISED, QPalette.ButtonText: T.TEXT,
         QPalette.BrightText: "#FFFFFF", QPalette.Highlight: T.ACCENT,
         QPalette.HighlightedText: T.ACCENT_INK, QPalette.Link: T.ACCENT_TEXT,
@@ -347,9 +250,28 @@ def apply_theme(app) -> None:
         app.setStyle("Fusion")
         font = QFont()
         font.setFamilies(T.FONT_FAMILIES)
-        font.setPixelSize(T.FONT_PX)
+        font.setPointSizeF(pt(T.FONT_PX))
         app.setFont(font)
         app.setPalette(_palette())
         app.setStyleSheet(_QSS)
     except Exception as e:
         print(f"[style] Could not apply theme: {e}")
+
+
+def dark_title_bar(window):
+    """Windows' own title bar in the window's colours. Look only: it still moves, snaps and resizes."""
+    if QGuiApplication.platformName() != "windows":
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        set_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
+        set_attribute.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD]
+        colour = QColor(T.MENU)
+        DARK_MODE, CAPTION_COLOUR = 20, 35          # the colour needs Windows 11; Windows 10 keeps its dark grey
+        for attribute, value in ((DARK_MODE, 1),
+                                 (CAPTION_COLOUR, colour.red() | colour.green() << 8 | colour.blue() << 16)):
+            value = ctypes.c_int(value)
+            set_attribute(int(window.winId()), attribute, ctypes.byref(value), ctypes.sizeof(value))
+    except Exception as e:
+        print(f"[style] Windows kept its own title bar colour: {e}")

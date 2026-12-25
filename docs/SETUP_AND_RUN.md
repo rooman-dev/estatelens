@@ -67,11 +67,11 @@ photos in the middle, and the **Processing** switches and **Adjustments** slider
 
 The look (colours, fonts) is in `ui/style.py`; the buttons, switches, photo grid and
 icons are drawn in `ui/widgets.py`, the step strip and details in `ui/steps.py`; the animation timings are in
-`ui/motion.py`. The ground is black with light text and thin lines, corners are 2 px, and the
-one accent colour only marks the steps that use AI.
+`ui/motion.py`. They follow `docs/ui/design/estatelens_final.html`: near-black ground, dark grey panels
+with slightly rounded corners, white for what is selected, and a gradient only on the AI tag.
 
-Font: Archivo, from Google Fonts under the SIL Open Font License. It ships in
-`ui/assets/fonts/` with its licence and is loaded when the app starts, so nothing needs
+Font: Outfit, from Google Fonts under the SIL Open Font License. It ships in
+`ui/assets/fonts/` with its licence, the module and tool icons (Phosphor, MIT) in `ui/assets/icons/`. The font is loaded when the app starts, so nothing needs
 installing. If the file is missing, the app falls back to Windows' Segoe UI.
 
 Small fades show what reacts to the mouse. They are switched off when Windows' Animation

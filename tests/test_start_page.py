@@ -18,7 +18,7 @@ from core import scheduler
 from ui.main_window import MainWindow
 from ui.start_page import recent_shoots, shoot_name
 from ui.steps import NOT_RUN, STEPS
-from ui.style import apply_theme
+from ui.style import T, apply_theme
 
 app = QApplication.instance() or QApplication([])
 
@@ -103,7 +103,7 @@ class StartScreenTests(unittest.TestCase):
         self.assertFalse(w.start_page.isVisible())
         self.assertTrue(w.list.isVisible())
 
-    def test_every_text_uses_archivo(self):
+    def test_every_text_uses_outfit(self):
         old = app.font(), app.palette(), app.styleSheet()
         apply_theme(app)
         self.addCleanup(lambda: (app.setFont(old[0]), app.setPalette(old[1]), app.setStyleSheet(old[2])))
@@ -111,7 +111,7 @@ class StartScreenTests(unittest.TestCase):
         for widget in [w.list, w.batch_gallery, w.sky_gallery, *w.strip.cells.values(),
                        *w.findChildren(QLabel), *w.findChildren(QPushButton)]:
             widget.ensurePolished()
-            self.assertEqual(QFontInfo(widget.font()).family(), "Archivo", widget.objectName() or widget)
+            self.assertEqual(QFontInfo(widget.font()).family(), T.FONT_FAMILIES[0], widget.objectName() or widget)
 
 
 if __name__ == "__main__":

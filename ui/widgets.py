@@ -6,13 +6,14 @@ what a signal means: ToggleSwitch is still a QCheckBox (isChecked, toggled,
 setEnabled all behave the same), BracketList is still a QListWidget, and
 BracketDelegate only decides how a row's existing text is painted.
 
-Icons are simple 24 px line drawings in the Lucide style (stroke 1.75, round
-caps), drawn for this app and recoloured at runtime, so no image files ship.
+The module and tool icons are Phosphor's (MIT), in ui/assets/icons with their licence. The other
+icons are simple 24 px line drawings made for this app. All are recoloured at runtime.
 """
 
 import math
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -25,13 +26,13 @@ from PySide6.QtGui import (
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QAbstractButton, QCheckBox, QFrame, QHBoxLayout, QLabel, QListWidget, QProgressBar, QPushButton,
-    QSizePolicy, QStyle, QStyledItemDelegate, QToolTip, QWidget,
+    QSizePolicy, QSlider, QStyle, QStyledItemDelegate, QStyleOptionSlider, QToolTip, QWidget,
 )
 
 from core.prototype import is_own_output
 from ui import motion
 from ui.motion import EASE, EASE_IO, Tween, blend
-from ui.style import T, display_font, label_font
+from ui.style import ICON_DIR, T, pt, sized
 
 # --- icons --------------------------------------------------------------------
 
@@ -60,12 +61,20 @@ _ICON_PATHS = {
 }
 
 
+@lru_cache(maxsize=None)
+def _asset(name):
+    return (ICON_DIR / f"{name}.svg").read_text(encoding="utf-8")
+
+
 def _svg(name, colour):
+    if name not in _ICON_PATHS:                 # "module_sky", "tool_fit": a file in ui/assets/icons
+        return _asset(name).replace("currentColor", colour)
     return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" '
             f'stroke="{colour}" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" '
             f'color="{colour}">{_ICON_PATHS[name].replace("currentColor", colour)}</svg>')
 
 
+@lru_cache(maxsize=256)
 def icon_pixmap(name, colour=T.TEXT, size=16, ratio=2.0):
     """One icon as a HiDPI pixmap, `size` logical pixels square."""
     pixmap = QPixmap(round(size * ratio), round(size * ratio))
@@ -87,7 +96,7 @@ def icon(name, colour=T.TEXT, size=16):
 
 
 def app_logo(size=28, ratio=2.0):
-    """The EstateLens mark: a roof line over three stacked exposures, on the accent colour."""
+    """The EstateLens mark: a black house on a white square."""
     pixmap = QPixmap(round(size * ratio), round(size * ratio))
     pixmap.fill(Qt.transparent)
     pixmap.setDevicePixelRatio(ratio)
@@ -95,23 +104,58 @@ def app_logo(size=28, ratio=2.0):
     p.setRenderHint(QPainter.Antialiasing)
     p.setPen(Qt.NoPen)
     p.setBrush(QColor(T.ACCENT))
-    p.drawRoundedRect(QRectF(0, 0, size, size), 2, 2)
-    s = size / 28.0
-    ink = QColor(T.ACCENT_INK)                          # black on white, like the Process button
-    pen = QPen(ink, 2.1 * s, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
-    p.setPen(pen)
-    roof = QPainterPath(QPointF(6 * s, 13 * s))
-    roof.lineTo(14 * s, 6.5 * s)
-    roof.lineTo(22 * s, 13 * s)
-    p.drawPath(roof)
-    for i, alpha in enumerate((255, 170, 95)):         # three exposures, fading out
-        ink.setAlpha(alpha)
-        pen.setColor(ink)
-        p.setPen(pen)
-        y = (14.5 + i * 3.6) * s
-        p.drawLine(QPointF(9 * s, y), QPointF(19 * s, y))
+    p.drawRoundedRect(QRectF(0, 0, size, size), size * 0.2, size * 0.2)
+    house = size * 0.64
+    p.drawPixmap(QPointF((size - house) / 2, (size - house) / 2),
+                 icon_pixmap("module_scene", T.ACCENT_INK, round(house), ratio))
     p.end()
     return pixmap
+
+
+def paint_shadow(p, rect, radius, blur=14, drop=6, strength=0.5):
+    """A soft shadow under a rounded rectangle, painted before the rectangle itself."""
+    p.save()
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    layers = max(3, round(blur / 2))
+    shade = QColor(0, 0, 0)
+    shade.setAlphaF(1 - (1 - strength) ** (1 / layers))      # together the layers reach `strength`
+    p.setBrush(shade)
+    for n in range(layers):
+        grow = blur * (1 - n / layers) - blur * 0.35
+        p.drawRoundedRect(rect.adjusted(-grow, -grow + drop, grow, grow + drop), radius + max(0, grow), radius + max(0, grow))
+    p.restore()
+
+
+def ai_gradient(rect):
+    gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
+    for place, colour in zip((0, 0.55, 1), T.AI):
+        gradient.setColorAt(place, QColor(colour))
+    return gradient
+
+
+def draw_ai_tag(p, rect, base, opacity=1.0, px=10.5):
+    """The "AI" tag: the only thing in the window with a gradient."""
+    p.save()
+    p.setOpacity(opacity)
+    p.setRenderHint(QPainter.Antialiasing)
+    p.setPen(Qt.NoPen)
+    p.setBrush(ai_gradient(rect))
+    p.drawRoundedRect(rect, 4, 4)
+    p.setFont(sized(base, px, QFont.Bold))
+    p.setPen(QColor(T.ACCENT_INK))
+    p.drawText(rect, Qt.AlignCenter, "AI")
+    p.restore()
+
+
+class AiTag(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setFixedSize(24, 20)
+        self.setAccessibleName("AI")
+
+    def paintEvent(self, _event):
+        draw_ai_tag(QPainter(self), QRectF(self.rect()), self.font(), px=12.5)
 
 
 # --- labels -------------------------------------------------------------------
@@ -210,20 +254,15 @@ class ProgressBar(QProgressBar):
     def paintEvent(self, _event):
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
-        h = min(6.0, self.height())
+        h = min(8.0, self.height())
         track = QRectF(0, (self.height() - h) / 2, self.width(), h)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor(T.RAISED))
-        p.drawRoundedRect(track, h / 2, h / 2)
+        p.setBrush(QColor(255, 255, 255, 31))
+        p.drawRoundedRect(track, 3, 3)
         share = max(0.0, min(1.0, self._shown.value))
-        if share <= 0:
-            return
-        fill = QRectF(track.left(), track.top(), max(h, track.width() * share), h)
-        grad = QLinearGradient(fill.topLeft(), fill.topRight())
-        grad.setColorAt(0, QColor(T.ACCENT_PRESSED))
-        grad.setColorAt(1, QColor(T.ACCENT_HOVER))
-        p.setBrush(grad)
-        p.drawRoundedRect(fill, h / 2, h / 2)
+        if share > 0:
+            p.setBrush(QColor(T.SUCCESS))
+            p.drawRoundedRect(QRectF(track.left(), track.top(), max(h, track.width() * share), h), 3, 3)
 
     def label_text(self):
         return self.text() if self.ranged and self.maximum() > 0 else ""
@@ -238,7 +277,7 @@ class ToggleSwitch(QCheckBox):
     are untouched, so code that used the checkbox works unchanged.
     """
 
-    TRACK_W, TRACK_H = 34, 18
+    TRACK_W, TRACK_H = 36, 21
 
     def __init__(self, text, parent=None):
         super().__init__(text, parent)
@@ -309,24 +348,113 @@ class ToggleSwitch(QCheckBox):
         y = (self.height() - self.TRACK_H) / 2
         track = QRectF(x, y, self.TRACK_W, self.TRACK_H)
         hover = self._hover.value if enabled else 0.0
-        off = blend(T.PRESSED, T.HOVER, hover) if self._pos < 1 else QColor(T.PRESSED)
-        on = blend(T.ACCENT, T.ACCENT_HOVER, hover)
-        p.setPen(QPen(blend(T.BORDER_STRONG, T.TEXT_OFF, hover), 1) if self._pos < 0.5 else Qt.NoPen)
-        p.setBrush(blend(off, on, self._pos))
-        p.drawRoundedRect(track, self.TRACK_H / 2, self.TRACK_H / 2)
+        p.setPen(Qt.NoPen)
+        p.setBrush(blend(blend(T.TRACK, "#5A6172", hover), T.ACCENT, self._pos))
+        p.drawRoundedRect(track, 6, 6)
 
         if self.hasFocus():
-            p.setPen(QPen(QColor(T.ACCENT_TEXT), 2))
+            p.setPen(QPen(QColor(T.ACCENT_TEXT), 1.5))
             p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(track.adjusted(-3, -3, 3, 3), self.TRACK_H / 2 + 3, self.TRACK_H / 2 + 3)
+            p.drawRoundedRect(track.adjusted(-2.5, -2.5, 2.5, 2.5), 8, 8)
 
         # Knob: slides with the state, and stretches towards the middle while the mouse is held.
         d = self.TRACK_H - 6
-        stretch = 5 * self._press.value
+        stretch = 4 * self._press.value
         kx = x + 3 + (self.TRACK_W - d - 6) * self._pos - stretch * self._pos
         p.setPen(Qt.NoPen)
-        p.setBrush(blend(T.TEXT_2, T.ACCENT_INK, self._pos))      # dark knob on white
-        p.drawRoundedRect(QRectF(kx, y + 3, d + stretch, d), d / 2, d / 2)
+        p.setBrush(blend(T.ACCENT, T.ACCENT_INK, self._pos))      # dark knob on white
+        p.drawRoundedRect(QRectF(kx, y + 3, d + stretch, d), 4, 4)
+
+
+class AutoSwitch(ToggleSwitch):
+    """Auto or Manual, side by side. Still a check box: checked means Auto."""
+
+    def __init__(self, parent=None):
+        super().__init__("Auto", parent)
+
+    def sizeHint(self):
+        return QSize(160, 36)
+
+    def minimumSizeHint(self):
+        return self.sizeHint()
+
+    def hitButton(self, pos):
+        """Only the half that is not chosen does something."""
+        return self.rect().contains(pos) and (pos.x() < self.width() / 2) != self.isChecked()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if not self.isEnabled():
+            p.setOpacity(0.45)
+        area = QRectF(self.rect())
+        p.setPen(QPen(QColor(T.ACCENT), 1) if self.hasFocus() else Qt.NoPen)
+        p.setBrush(QColor(T.WELL))
+        p.drawRoundedRect(area.adjusted(0.5, 0.5, -0.5, -0.5), 5, 5)
+        half = (area.width() - 6) / 2
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(T.ACCENT))
+        p.drawRoundedRect(QRectF(3 + half * (1 - self._pos), 3, half, area.height() - 6), 5, 5)
+        for n, text in enumerate(("Auto", "Manual")):
+            chosen = self._pos if n == 0 else 1 - self._pos
+            p.setFont(sized(self.font(), T.FONT_PX, QFont.DemiBold if chosen > 0.5 else QFont.Medium))
+            p.setPen(blend(blend(T.TEXT_2, T.TEXT, self._hover.value), T.ACCENT_INK, chosen))
+            p.drawText(QRectF(3 + half * n, 3, half, area.height() - 6), Qt.AlignCenter, text)
+
+
+class Slider(QSlider):
+    """A QSlider with a small upright handle. White from its resting point to the handle: from 0 for a
+    range that goes both ways, else from the left. `ramp`: colours that show what each end means."""
+
+    def __init__(self, ramp=()):
+        super().__init__(Qt.Horizontal)
+        self.ramp = ramp
+        self._hover = Tween(self)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+
+    def enterEvent(self, event):
+        self._hover.to(1.0, motion.HOVER_IN)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._hover.to(0.0, motion.HOVER_OUT)
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event):
+        option = QStyleOptionSlider()
+        self.initStyleOption(option)
+        handle = QRectF(self.style().subControlRect(QStyle.CC_Slider, option, QStyle.SC_SliderHandle, self))
+        middle, reach = self.height() / 2, self.width() - handle.width()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        if not self.isEnabled():
+            p.setOpacity(0.4)
+        track = QRectF(0, middle - 3, self.width(), 6)
+        p.setPen(Qt.NoPen)
+        if self.ramp:
+            colours = QLinearGradient(track.topLeft(), track.topRight())
+            for n, colour in enumerate(self.ramp):
+                colours.setColorAt(n / (len(self.ramp) - 1), QColor(colour))
+            p.setBrush(colours)
+        else:
+            p.setBrush(QColor(T.TRACK))
+        p.drawRoundedRect(track, 3, 3)
+        x = handle.center().x()
+        if not self.ramp:
+            rest = (max(0, self.minimum()) - self.minimum()) / (self.maximum() - self.minimum()) if self.minimum() < 0 else 0
+            start = rest * reach + handle.width() / 2 if rest else 0
+            p.setBrush(QColor(T.ACCENT))
+            p.drawRoundedRect(QRectF(min(start, x), track.top(), abs(x - start), 6), 3, 3)
+        knob = QRectF(x - 5, middle - 10, 10, 20)
+        ring = QColor(255, 255, 255, 128)
+        ring.setAlphaF(0.5 * (1.0 if self.hasFocus() else self._hover.value))
+        p.setBrush(ring)
+        p.drawRoundedRect(knob.adjusted(-6, -5, 6, 5), 8, 8)
+        p.setBrush(QColor(T.SECTION))                       # a gap, so the handle stands clear of the track
+        p.drawRoundedRect(knob.adjusted(-4, -3, 4, 3), 6, 6)
+        p.setBrush(QColor(T.ACCENT))
+        p.drawRoundedRect(knob, 4, 4)
 
 
 # --- buttons and tabs that move ---------------------------------------------------
@@ -335,15 +463,14 @@ class AnimatedButton(QPushButton):
     """A flat QPushButton painted by hand, so hover and press can fade.
 
     Still a QPushButton: clicked, setText, setIcon, setEnabled, setShortcut and the
-    "danger" property behave as before. Variants:
-      "primary"  white with black text (Process);
-                 setProperty("danger", True) turns it into an outline (Cancel)
-      "tool"     black with a line around it
+    behave as before. Variants:
+      "primary"  white with black text (Process)
+      "tool"     grey
       "ghost"    text only
     """
 
-    PAD = {"primary": 20, "tool": 12, "ghost": 8}
-    HEIGHT = {"primary": 36, "tool": 30, "ghost": 26}
+    PAD = {"primary": 20, "tool": 10, "ghost": 8}
+    HEIGHT = {"primary": 46, "tool": 36, "ghost": 28}
     MARGIN = {"primary": 1, "tool": 1, "ghost": 1}
 
     def __init__(self, text="", parent=None, variant="tool", trailing=None):
@@ -352,7 +479,6 @@ class AnimatedButton(QPushButton):
         self._trailing = trailing
         self._hover = Tween(self)
         self._press = Tween(self)
-        self._danger = Tween(self)
         self.setAttribute(Qt.WA_Hover, True)
         self.setCursor(Qt.PointingHandCursor)
         self.setFocusPolicy(Qt.TabFocus)          # focus ring for keyboard users only
@@ -366,11 +492,7 @@ class AnimatedButton(QPushButton):
         self.update()
 
     def _font(self):
-        font = QFont(self.font())
-        font.setFamilies(T.FONT_DISPLAY if self.variant == "primary" else T.FONT_FAMILIES)
-        font.setPixelSize(13 if self.variant == "primary" else 12)
-        font.setWeight(QFont.DemiBold if self.variant == "primary" else QFont.Medium)
-        return font
+        return sized(self.font(), T.FONT_PX, QFont.DemiBold if self.variant == "primary" else QFont.Medium)
 
     def _extras(self):
         return (24 if not self.icon().isNull() else 0) + (24 if self._trailing else 0)
@@ -381,7 +503,9 @@ class AnimatedButton(QPushButton):
         return QSize(width, self.HEIGHT[self.variant] + 2 * self.MARGIN[self.variant])
 
     def minimumSizeHint(self):
-        return self.sizeHint()
+        # Beside another button in a narrow panel it may give way; the label is then shortened.
+        hint = self.sizeHint()
+        return hint if self.variant == "primary" else QSize(min(hint.width(), 100), hint.height())
 
     def event(self, event):
         kind = event.type()
@@ -389,8 +513,6 @@ class AnimatedButton(QPushButton):
             self._hover.to(1.0, motion.HOVER_IN)
         elif kind == QEvent.HoverLeave:
             self._hover.to(0.0, motion.HOVER_OUT)
-        elif kind == QEvent.DynamicPropertyChange and bytes(event.propertyName()) == b"danger":
-            self._danger.to(1.0 if self.property("danger") else 0.0, motion.PANEL)
         return super().event(event)
 
     def changeEvent(self, event):
@@ -400,15 +522,14 @@ class AnimatedButton(QPushButton):
         super().changeEvent(event)
 
     def _colours(self, h, pr):
-        """(fill, border or None, text) for the current hover/press/danger mix."""
-        if not self.isEnabled():
-            return QColor(T.RAISED), None if self.variant == "ghost" else QColor(T.BORDER), QColor(T.TEXT_OFF)
-        dark = blend(blend(T.RAISED, T.HOVER, h), T.PRESSED, pr)
-        if self.variant == "primary":
-            d = self._danger.value
-            light = blend(blend(T.ACCENT, T.ACCENT_HOVER, h), T.ACCENT_PRESSED, pr)
-            return blend(light, dark, d), QColor(T.ACCENT), blend(T.ACCENT_INK, T.TEXT, d)
-        return dark, None if self.variant == "ghost" else QColor(T.BORDER), QColor(T.TEXT)
+        """(fill, text) for the current hover and press."""
+        if self.variant == "primary" and self.isEnabled():
+            return blend(blend(T.ACCENT, T.ACCENT_HOVER, h), T.ACCENT_PRESSED, pr), QColor(T.ACCENT_INK)
+        rest = QColor(T.RAISED)
+        if self.variant == "ghost":
+            rest.setAlpha(0)
+        return (blend(blend(rest, T.HOVER, h), T.PRESSED, pr) if self.isEnabled() else rest,
+                QColor(T.TEXT if self.isEnabled() else T.TEXT_OFF))
 
     def paintEvent(self, _event):
         p = QPainter(self)
@@ -418,13 +539,15 @@ class AnimatedButton(QPushButton):
         pr = self._press.value if enabled else 0.0
         m = self.MARGIN[self.variant]
         body = QRectF(self.rect()).adjusted(1, m, -1, -m)
-        fill, border, text = self._colours(h, pr)
-        p.setPen(QPen(border, 1) if border is not None else Qt.NoPen)
+        fill, text = self._colours(h, pr)
+        if enabled and self.variant != "ghost":
+            paint_shadow(p, body.adjusted(1, 1, -1, -2), T.RADIUS, blur=2, drop=1, strength=0.35)
+        p.setPen(Qt.NoPen)
         p.setBrush(fill)
         p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), T.RADIUS, T.RADIUS)
         if self.isChecked():
             p.setPen(QPen(QColor(T.ACCENT), 1))
-            p.setBrush(QColor(T.ACCENT_SOFT))
+            p.setBrush(Qt.NoBrush)
             p.drawRoundedRect(body.adjusted(0.5, 0.5, -0.5, -0.5), T.RADIUS, T.RADIUS)
         if self.hasFocus():
             p.setPen(QPen(text, 1))
@@ -561,13 +684,13 @@ class BracketList(QListWidget):
         cx, cy = area.center().x(), area.center().y() - 40
         p.drawPixmap(cx - 18, cy - 18, icon_pixmap("layers", T.TEXT_3, 36))
         title = QFont(self.font())
-        title.setPixelSize(13)
+        title.setPointSizeF(pt(14.5))
         title.setWeight(QFont.DemiBold)
         p.setFont(title)
         p.setPen(QColor(T.TEXT))
         p.drawText(QRectF(16, cy + 28, area.width() - 32, 20), Qt.AlignHCenter, "No photos to show")
         body = QFont(self.font())
-        body.setPixelSize(12)
+        body.setPointSizeF(pt(13.5))
         p.setFont(body)
         p.setPen(QColor(T.TEXT_3))
         p.drawText(QRectF(24, cy + 52, area.width() - 48, 60), Qt.AlignHCenter | Qt.TextWordWrap,
@@ -726,9 +849,9 @@ class BracketDelegate(QStyledItemDelegate):
 
         x, width = picture.left() + 2, picture.width() - 4
         title, small = QFont(option.font), QFont(option.font)
-        title.setPixelSize(12)
+        title.setPointSizeF(pt(13.5))
         title.setWeight(QFont.DemiBold)
-        small.setPixelSize(12)
+        small.setPointSizeF(pt(13.5))
         state, colour = self._STATES[row["state"]]
         state_w = QFontMetrics(small).horizontalAdvance(state)
         line = QRectF(x, picture.bottom() + 4, width, 17)
@@ -795,7 +918,7 @@ class BracketDelegate(QStyledItemDelegate):
         colour = T.WARNING if row["kind"] == "warning" else T.DANGER
         p.drawPixmap(int(rect.left() + 4), int(rect.center().y() - 7), icon_pixmap("alert", colour, 14))
         font = QFont(base)
-        font.setPixelSize(12)
+        font.setPointSizeF(pt(13.5))
         p.setFont(font)
         p.setPen(QColor(colour))
         text_rect = rect.adjusted(24, 0, -4, 0)
@@ -1015,9 +1138,9 @@ class FolderCard(QAbstractButton):
             title, sub = self._empty_title, self._empty_hint if enabled else self._disabled_hint
         x, width = 10, right - 10
         bold, small = QFont(self.font()), QFont(self.font())
-        bold.setPixelSize(13)
+        bold.setPointSizeF(pt(14.5))
         bold.setWeight(QFont.DemiBold)
-        small.setPixelSize(12)
+        small.setPointSizeF(pt(13.5))
         p.setFont(bold)
         p.setPen(QColor(T.TEXT if enabled or filled else T.TEXT_OFF))
         p.drawText(QRectF(x, 5, width, 17), Qt.AlignLeft | Qt.AlignVCenter,

@@ -13,7 +13,7 @@ from PySide6.QtCore import QObject, QPointF, QRectF, QRunnable, QSize, Qt, Signa
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QAbstractButton, QFrame, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
-from ui.style import T
+from ui.style import T, pt
 from ui.widgets import AnimatedButton, FolderCard, icon_pixmap
 
 RECENT = 3
@@ -119,9 +119,9 @@ class RecentRow(QAbstractButton):
         else:
             p.drawPixmap(int(well.center().x() - 9), int(well.center().y() - 9), icon_pixmap("image", T.TEXT_3, 18))
         bold, small = QFont(self.font()), QFont(self.font())
-        bold.setPixelSize(13)
+        bold.setPointSizeF(pt(14.5))
         bold.setWeight(QFont.DemiBold)
-        small.setPixelSize(12)
+        small.setPointSizeF(pt(13.5))
         line = QRectF(90, 0, area.width() - 102, area.height())
         p.setFont(small)
         p.setPen(QColor(T.TEXT_2))

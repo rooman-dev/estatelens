@@ -58,7 +58,7 @@ from PySide6.QtCore import QObject, QRectF, QRunnable, Qt, QThread, QThreadPool,
 from PySide6.QtGui import QColor, QIcon, QImage, QImageReader, QPainter, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QGridLayout, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
-    QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
+    QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from core import desktop_jobs, echolearn, manual, scheduler
@@ -91,7 +91,7 @@ from ui.style import T, apply_theme
 from ui.steps import NO_PREVIEW, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell
 from ui.widgets import (
     SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, THUMB_ROLE, UPDATING, AnimatedButton, BracketList, ElidedLabel, FolderCard,
-    ProgressBar, ToggleSwitch, app_logo, count_photos, new_pipeline_record, pipeline_summary, update_pipeline_record,
+    ProgressBar, Slider, ToggleSwitch, app_logo, count_photos, new_pipeline_record, pipeline_summary, update_pipeline_record,
     describe_output, divider, field_label, help_text, icon, icon_pixmap, section_title,
 )
 
@@ -1707,7 +1707,7 @@ class MainWindow(QMainWindow):
         self.sky_gallery.itemClicked.connect(lambda item: self.preview_preset(item.data(Qt.UserRole)))
         self.batch_gallery.currentRowChanged.connect(
             lambda _: self.sky_gallery.select_path(self.batch_gallery.path()))
-        self.lighting = QSlider(Qt.Horizontal)
+        self.lighting = Slider()
         self.lighting.setRange(0, 100)
         self.lighting.setValue(40)
         self.lighting.setAccessibleName("Match lighting")
@@ -3829,11 +3829,6 @@ class MainWindow(QMainWindow):
         self.edit_all_button.setEnabled(not locked)
         self.update_suggestion_button()
         self.process_button.setText("Cancel" if processing else "Resume" if self._paused else "Process")
-        # Look only: Cancel is an outline with a stop icon, Process is white.
-        self.process_button.setIcon(icon("stop", T.TEXT) if processing else QIcon())
-        self.process_button.setProperty("danger", processing)
-        self.process_button.style().unpolish(self.process_button)
-        self.process_button.style().polish(self.process_button)
         # A running post-processing pass is writing a JPEG that Process would overwrite.
         self.process_button.setEnabled(
             processing or (not locked and self._checks_left == 0 and bool(self.processable()) and self._post_thread is None))

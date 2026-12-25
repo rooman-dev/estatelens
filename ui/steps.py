@@ -14,7 +14,8 @@ from PySide6.QtWidgets import (
     QAbstractButton, QButtonGroup, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
-from ui.style import T
+from ui.style import T, pt
+from ui.widgets import AiTag, draw_ai_tag
 
 
 @dataclass(frozen=True)
@@ -274,7 +275,7 @@ class StepCell(QAbstractButton):
         area = QRectF(self.rect())
         chosen, told = self.isChecked() and not self.intro, self.told
         if chosen or (self.underMouse() and not self.intro):
-            p.fillRect(area, QColor(T.ACCENT_SOFT if chosen else "#0E0E0E"))
+            p.fillRect(area, QColor(T.ACCENT_SOFT if chosen else T.ROW_HOVER))
         if chosen:
             p.fillRect(QRectF(0, 0, area.width(), 2), QColor(T.ACCENT))
         p.setPen(QColor(T.BORDER))
@@ -303,18 +304,16 @@ class StepCell(QAbstractButton):
         """The step's name (with its AI label) and up to two lines under it."""
         width = self.width() - 16
         name = QFont(self.font())
-        name.setPixelSize(13)
+        name.setPointSizeF(pt(14.5))
         name.setWeight(QFont.DemiBold)
         p.setFont(name)
         p.setPen(QColor(name_colour))
         line = QRectF(8, top, width, 18)
         p.drawText(line, Qt.AlignLeft | Qt.AlignVCenter, self.step.name)
         if self.step.ai:
-            p.setPen(QColor(T.AI))
-            p.drawText(line.adjusted(QFontMetrics(name).horizontalAdvance(self.step.name) + 6, 0, 0, 0),
-                       Qt.AlignLeft | Qt.AlignVCenter, "AI")
+            draw_ai_tag(p, QRectF(line.left() + QFontMetrics(name).horizontalAdvance(self.step.name) + 6, line.top() + 1, 20, 16), name)
         small = QFont(self.font())
-        small.setPixelSize(12)
+        small.setPointSizeF(pt(13.5))
         p.setFont(small)
         p.setPen(QColor(colour))
         for n, part in enumerate(two_lines(text, QFontMetrics(small), int(width))):
@@ -377,9 +376,8 @@ class StepPanel(QScrollArea):
         column.setSpacing(8)
         title = QHBoxLayout()
         title.setSpacing(8)
-        self.title, self.ai = QLabel(), QLabel("AI")
+        self.title, self.ai = QLabel(), AiTag()
         self.title.setObjectName("StepTitle")
-        self.ai.setObjectName("AiLabel")
         title.addWidget(self.title)
         title.addWidget(self.ai)
         title.addStretch(1)

@@ -3,6 +3,8 @@
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor
 
+from ui.style import pt
+
 MAX_SCALE = 2.0
 
 
@@ -62,7 +64,7 @@ class Zoom(QObject):
         painter.save()
         painter.setOpacity(1)
         font = view.font()
-        font.setPixelSize(12)
+        font.setPointSizeF(pt(13.5))
         font.setBold(True)
         painter.setFont(font)
         box = QRectF(view.width() - 68, view.height() - 34, 58, 24)

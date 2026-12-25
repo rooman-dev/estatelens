@@ -27,7 +27,7 @@ from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QSizePolicy, QVBoxLa
 from ui.zoom import Zoom
 from ui import motion
 from ui.motion import Tween
-from ui.style import T, label_font
+from ui.style import T, label_font, pt
 from ui.widgets import AnimatedButton, icon, icon_pixmap
 
 
@@ -236,7 +236,7 @@ class CompareCanvas(QWidget):
         frame = self.frame()
         x = frame.left() + frame.width() * self._split.value
         clip = QPainterPath()
-        clip.addRoundedRect(frame, T.RADIUS, T.RADIUS)
+        clip.addRect(frame)
 
         # Before on the left of the divider, after on the right, both in the same frame.
         p.save()
@@ -256,7 +256,7 @@ class CompareCanvas(QWidget):
         p.restore()
 
         # Labels in the top corners; each fades as the divider reaches it.
-        tag_font = label_font(12, self.font())
+        tag_font = label_font(T.FONT_PX, self.font())
         fm = QFontMetrics(tag_font)
         p.setFont(tag_font)
         for text, left in (("Before", True), ("After", False)):
@@ -299,7 +299,7 @@ class CompareCanvas(QWidget):
 
 
 class _Card(QWidget):
-    """The popup's panel: black, with a line around it."""
+    """The popup's panel."""
 
     def paintEvent(self, _event):
         p = QPainter(self)
@@ -338,9 +338,9 @@ class CompareDialog(QDialog):
         # Set in the stylesheet: the app-wide QSS font-size would override a QFont set in code.
         families = ", ".join(f'"{f}"' for f in T.FONT_DISPLAY)
         self.title_label.setStyleSheet(f"color: {T.TEXT}; background: transparent; font-family: {families}; "
-                                       f"font-size: 18px; font-weight: 600;")
+                                       f"font-size: {pt(21)}pt; font-weight: 600;")
         self.subtitle_label = QLabel(subtitle)
-        self.subtitle_label.setStyleSheet(f"color: {T.TEXT_2}; background: transparent; font-size: 12px;")
+        self.subtitle_label.setStyleSheet(f"color: {T.TEXT_2}; background: transparent; font-size: {pt(T.SMALL_PX)}pt;")
         self.close_button = AnimatedButton("Close", variant="tool")
         self.close_button.setIcon(icon("close", T.TEXT))
         self.close_button.setToolTip("Close (Esc)")
@@ -352,27 +352,32 @@ class CompareDialog(QDialog):
         self._line_up_signals.ready.connect(self._on_lined_up)
         self.hint_label = QLabel(self.HINT)
         self.hint_label.setWordWrap(True)
-        self.hint_label.setStyleSheet(f"color: {T.TEXT_3}; background: transparent; font-size: 12px;")
+        # Always room for two lines: a longer hint must not shrink the photo while it is zoomed.
+        self.hint_label.setFixedHeight(42)
+        self.hint_label.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        self.hint_label.setStyleSheet(f"color: {T.TEXT_3}; background: transparent; font-size: {pt(T.SMALL_PX)}pt;")
         self.info_label = QLabel("")
-        self.info_label.setStyleSheet(f"color: {T.TEXT_2}; background: transparent; font-size: 12px;")
+        self.info_label.setStyleSheet(f"color: {T.TEXT_2}; background: transparent; font-size: {pt(T.SMALL_PX)}pt;")
         self.info_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
 
         head = QHBoxLayout()
         titles = QVBoxLayout()
         titles.setSpacing(2)
         titles.addWidget(self.title_label)
-        titles.addWidget(self.subtitle_label)
+        names = QHBoxLayout()
+        names.addWidget(self.subtitle_label)
+        names.addSpacing(24)
+        names.addWidget(self.info_label)
+        names.addStretch(1)
+        titles.addLayout(names)
         head.addLayout(titles, 1)
         head.addWidget(self.close_button, 0, Qt.AlignTop)
-        foot = QHBoxLayout()
-        foot.addWidget(self.hint_label, 1)
-        foot.addWidget(self.info_label)
         layout = QVBoxLayout(self.card)
         layout.setContentsMargins(24, 20, 24, 18)
         layout.setSpacing(14)
         layout.addLayout(head)
         layout.addWidget(self.canvas, 1)
-        layout.addLayout(foot)
+        layout.addWidget(self.hint_label)
 
         self._cover_parent()
 

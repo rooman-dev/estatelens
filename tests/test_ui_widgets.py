@@ -11,6 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, QThreadPool, QUrl  # noqa: E402
 from PySide6.QtGui import QDropEvent, QStandardItem, QStandardItemModel  # noqa: E402
+from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton, QStyleOptionViewItem  # noqa: E402
 
 import cv2  # noqa: E402
@@ -26,7 +27,7 @@ from ui.steps import STEPS, Photo, tell  # noqa: E402
 from ui.style import T, apply_theme  # noqa: E402
 from ui.widgets import (  # noqa: E402
     PIPELINE_STEPS, STEPS_ROLE, THUMB_ROLE, AnimatedButton, BracketDelegate, FolderCard, ProgressBar, count_photos,
-    describe_output, new_pipeline_record, pipeline_summary, update_pipeline_record,
+    Slider, AutoSwitch, describe_output, icon_pixmap, new_pipeline_record, pipeline_summary, update_pipeline_record,
 )
 
 app = QApplication.instance() or QApplication([])
@@ -318,10 +319,13 @@ class ThemeTests(unittest.TestCase):
         # Every text colour on every ground it is drawn on reaches 4.5:1. TEXT_OFF is only
         # used for disabled controls, which WCAG leaves out.
         pairs = [(T.TEXT, T.PANEL), (T.TEXT_2, T.PANEL), (T.TEXT_3, T.PANEL), (T.TEXT_3, T.APP),
-                 (T.TEXT_3, T.RAISED), (T.TEXT_2, T.HOVER), (T.TEXT_2, T.ACCENT_SOFT),
+                 (T.TEXT_3, T.RAISED), (T.TEXT_2, T.HOVER), (T.TEXT_2, T.ACCENT_SOFT), (T.TEXT_2, T.SECTION),
+                 (T.TEXT, T.CANVAS), (T.TEXT_2, T.CANVAS), (T.TEXT, T.MENU), (T.TEXT_2, T.WELL), (T.ICON, T.PANEL),
                  (T.ACCENT_TEXT, T.PANEL), (T.ACCENT_TEXT, T.ACCENT_SOFT),
-                 (T.ACCENT_INK, T.ACCENT), (T.ACCENT_INK, T.ACCENT_PRESSED), (T.AI, T.PANEL),
-                 (T.SUCCESS, T.SUCCESS_SOFT), (T.WARNING, T.WARNING_SOFT), (T.DANGER, T.DANGER_SOFT)]
+                 (T.ACCENT_INK, T.ACCENT), (T.ACCENT_INK, T.ACCENT_PRESSED),
+                 (T.NOTE_TEXT, T.NOTE), *((T.ACCENT_INK, colour) for colour in T.AI),
+                 *((colour, ground) for colour in (T.SUCCESS, T.WARNING, T.DANGER)
+                   for ground in (T.PANEL, T.SECTION, T.ROW_HOVER, T.ACCENT_SOFT))]
         for fg, bg in pairs:
             with self.subTest(fg=fg, bg=bg):
                 self.assertGreaterEqual(contrast(fg, bg), 4.5)
@@ -338,10 +342,33 @@ class MotionWidgetTests(unittest.TestCase):
         # Room for the whole label, so it is never cut to "Proc…".
         self.assertGreaterEqual(button.sizeHint().width(),
                                 button.fontMetrics().horizontalAdvance("Process") + 2 * button.PAD["primary"])
-        button.setProperty("danger", True)
-        self.assertTrue(button.property("danger"))
         button.setEnabled(False)
         self.assertFalse(button.isEnabled())
+
+    def test_auto_switch_is_a_check_box_and_only_the_other_half_reacts(self):
+        switch = AutoSwitch()
+        switch.resize(200, 36)
+        switch.setChecked(True)
+        self.assertIsInstance(switch, QCheckBox)
+        self.assertFalse(switch.hitButton(QPoint(40, 18)))        # Auto is on already
+        QTest.mouseClick(switch, Qt.LeftButton, Qt.NoModifier, QPoint(160, 18))
+        self.assertFalse(switch.isChecked())
+        QTest.mouseClick(switch, Qt.LeftButton, Qt.NoModifier, QPoint(40, 18))
+        self.assertTrue(switch.isChecked())
+
+    def test_slider_fills_from_its_resting_point(self):
+        def white(low, high, value):
+            slider = Slider()
+            slider.setRange(low, high)
+            slider.setValue(value)
+            slider.resize(200, 24)
+            row = slider.grab().toImage()
+            y, ratio = row.height() // 2, row.devicePixelRatio()
+            return [x for x in range(4, 196, 8) if row.pixelColor(int(x * ratio), y).lightness() > 200]
+        self.assertLess(max(white(0, 100, 50)), 110)              # from the left
+        self.assertGreater(min(white(-50, 50, 25)), 90)           # from 0, in the middle
+        self.assertLess(max(white(-50, 50, -25)), 110)
+        self.assertLess(len(white(-50, 50, 0)), 4)                # only the handle
 
     def test_progress_bar_value_is_unchanged_by_the_animation(self):
         bar = ProgressBar()
@@ -644,13 +671,17 @@ class LineUpTests(unittest.TestCase):
 
 
 class FontTests(unittest.TestCase):
-    def test_archivo_ships_with_its_licence_and_loads(self):
-        fonts = Path(__file__).resolve().parents[1] / "ui" / "assets" / "fonts"
-        self.assertTrue((fonts / "Archivo[wdth,wght].ttf").is_file())
-        self.assertIn("SIL Open Font License", (fonts / "OFL-Archivo.txt").read_text(encoding="utf-8"))
+    def test_outfit_and_the_icons_ship_with_their_licences_and_load(self):
+        assets = Path(__file__).resolve().parents[1] / "ui" / "assets"
+        self.assertTrue((assets / "fonts" / "Outfit-Variable.ttf").is_file())
+        self.assertIn("SIL Open Font License", (assets / "fonts" / "OFL-Outfit.txt").read_text(encoding="utf-8"))
+        self.assertIn("MIT License", (assets / "icons" / "MIT-Phosphor.txt").read_text(encoding="utf-8"))
+        for file in (assets / "icons").glob("*.svg"):
+            picture = icon_pixmap(file.stem, T.ACCENT, 24).toImage()
+            self.assertTrue(any(picture.pixelColor(x, y).alpha() for x in range(0, 48, 3) for y in range(0, 48, 3)), file)
         apply_theme(app)
-        self.assertIn("Archivo", QFontDatabase.families())
-        self.assertEqual(T.FONT_FAMILIES[0], "Archivo")
+        self.assertIn(T.FONT_FAMILIES[0], QFontDatabase.families())     # the exact name, or Windows shows Tahoma
+        self.assertTrue(T.FONT_FAMILIES[0].startswith("Outfit"))
 
 
 if __name__ == "__main__":
