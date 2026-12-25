@@ -2344,6 +2344,7 @@ class MainWindow(QMainWindow):
         self.show_saved_settings(saved)
         self.progress.setMaximum(len(saved.rows))
         self.show_done(saved)
+        self.list.setCurrentItem(None)          # so its slots run even if that photo was already selected
         self.list.setCurrentItem(self.bracket_items[min(saved.done)])
         n = len(saved.done)
         self.status.setText(run_summary(n, self.look_count()))

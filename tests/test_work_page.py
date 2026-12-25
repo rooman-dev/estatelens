@@ -10,8 +10,8 @@ from unittest.mock import patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np  # noqa: E402
-from PySide6.QtCore import QMimeData, QPointF, Qt, QUrl  # noqa: E402
-from PySide6.QtGui import QDropEvent  # noqa: E402
+from PySide6.QtCore import QEvent, QMimeData, QPointF, Qt, QUrl  # noqa: E402
+from PySide6.QtGui import QDropEvent, QFocusEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
@@ -286,6 +286,16 @@ class WorkPageTests(unittest.TestCase):
         w.follow_button.click()
         self.assertEqual((w.selected_index(), w._preview_wanted, w._follow_live), (2, 2, True))
         w.on_pipeline_run_finished()
+
+    def test_focus_alone_selects_no_photo(self):
+        w = self.w
+        w.brackets = [[{"path": Path("a.jpg"), "exposure": 1, "f_number": 4, "iso": 100}]]
+        w.bracket_items = [w.add_item("Photo 1  (1/50)", index=0)]
+        app.sendEvent(w.list, QFocusEvent(QEvent.FocusIn))
+        self.assertIsNone(w.list.currentItem())
+        self.assertIsNone(w._slider_target)                     # still the values of the whole shoot
+        QTest.keyClick(w.list, Qt.Key_Down)
+        self.assertEqual((w.selected_index(), w._slider_target), (0, 0))
 
     def test_exposures_and_check_show_the_size_of_the_camera_files(self):
         w = self.w

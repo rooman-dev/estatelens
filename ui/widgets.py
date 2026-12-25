@@ -17,7 +17,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QByteArray, QEvent, QPoint, QPointF, QRectF, QSize, QSizeF, Qt, QTimer, QUrl, QVariantAnimation, Signal,
+    QByteArray, QEvent, QPoint, QPointF, QRectF, QSignalBlocker, QSize, QSizeF, Qt, QTimer, QUrl, QVariantAnimation, Signal,
 )
 from PySide6.QtGui import (
     QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QLinearGradient, QPainter, QPen,
@@ -637,6 +637,15 @@ class BracketList(QListWidget):
         self._tick.timeout.connect(self._advance)
         self._button_row = -1                     # row whose Compare button the mouse is over
         self._button = Tween(self.viewport())     # that button's hover, 0..1
+
+    def focusInEvent(self, event):
+        """Qt would pick the first photo by itself here. No photo selected means the whole shoot."""
+        if self.currentItem() is not None:
+            super().focusInEvent(event)
+            return
+        with QSignalBlocker(self):
+            super().focusInEvent(event)
+            self.setCurrentItem(None)
 
     def room(self):
         """Width for the cells, the same with and without a scroll bar."""
