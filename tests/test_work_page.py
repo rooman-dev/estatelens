@@ -4,6 +4,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -14,10 +15,11 @@ from PySide6.QtGui import QDropEvent  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
 from PySide6.QtWidgets import QApplication, QPushButton  # noqa: E402
 
-from core import scheduler  # noqa: E402
-from ui.main_window import MainWindow  # noqa: E402
+from core import manual, scheduler  # noqa: E402
+from processing import sky_presets  # noqa: E402
+from ui.main_window import FuseSettings, FuseWorker, MainWindow  # noqa: E402
 from ui.step_previews import to_qimage  # noqa: E402
-from ui.steps import STEPS  # noqa: E402
+from ui.steps import STEPS, Photo, Told  # noqa: E402
 from ui.style import apply_theme  # noqa: E402
 from ui.work_page import Histogram  # noqa: E402
 
@@ -174,6 +176,73 @@ class WorkPageTests(unittest.TestCase):
         self.assertTrue(w._follow_live)
         shown.assert_called_once_with(0)
         w._run_active, w._live_index = False, None
+
+    def test_the_sky_grid_never_scrolls_and_takes_own_skies(self):
+        w = self.w
+        w.pick_step("sky")
+        for size in ((1440, 868), (1360, 664)):
+            self.size(*size)
+            grid = w.sky_gallery
+            last = grid.visualItemRect(grid.item(grid.count() - 1))
+            self.assertTrue(grid.viewport().rect().contains(last))
+            self.assertEqual(len({grid.visualItemRect(grid.item(i)).y() for i in range(grid.count())}), 2)   # two rows of four
+        own = Path(self.folder.name) / "my garden sky.png"
+        picture(300, 200, 90).save(str(own))
+        with patch("ui.main_window.QFileDialog.getOpenFileName", return_value=(str(own), "")):
+            w.choose_sky_button.click()
+            w.choose_sky_button.click()                     # the same photo again: still one tile
+        app.processEvents()
+        self.assertEqual((grid.count(), grid.path(), w.sky_name.text()), (9, own, "my garden sky"))
+        self.assertTrue(grid.viewport().rect().contains(grid.visualItemRect(grid.item(8))))
+        broken = Path(self.folder.name) / "broken.jpg"
+        broken.write_bytes(b"no picture")
+        with patch("ui.main_window.QFileDialog.getOpenFileName", return_value=(str(broken), "")):
+            w.choose_sky_button.click()
+        self.assertEqual((grid.count(), grid.path()), (9, own))
+        self.assertIn("can't be read", w.preview_status.text())
+
+    def test_an_own_sky_is_found_again_when_the_shoot_is_reopened(self):
+        own = Path(self.folder.name) / "mine.png"
+        picture(300, 200, 90).save(str(own))
+        frames = [{"path": Path("a.jpg"), "exposure": 1, "f_number": 4, "iso": 100}]
+        options = FuseWorker([frames], Path("."), FuseSettings(False, True, True), 1.5, 1.1, sky_path=own).options
+        plain = FuseWorker([frames], Path("."), FuseSettings(False, True, True), 1.5, 1.1).options
+        self.assertNotIn("sky_file", plain)                 # nothing new is saved for the presets
+        saved = SimpleNamespace(settings=options, rows={0: {"output_path": str(own)}})
+        self.w.show_saved_settings(saved)
+        self.assertEqual(self.w.sky_gallery.path(), own)
+        options["sky_file"] = str(own.with_name("gone.png"))
+        with patch.object(self.w.toast, "show_message") as said:
+            self.w.show_saved_settings(saved)
+        self.assertIn("can't be found", said.call_args.args[0])
+
+    def test_reset_is_on_only_when_the_page_differs_from_the_start(self):
+        w = self.w
+        for step, change in (("merge", lambda: w.half_size.setChecked(True)), ("straighten", lambda: w.straighten.setChecked(False)),
+                             ("sky", lambda: w.lighting.setValue(70)), ("sky", lambda: w.sky_gallery.setCurrentRow(0)),
+                             ("match", lambda: w.tone_sync.setChecked(True)), ("export", lambda: w.web_export.setChecked(False)),
+                             ("colour", lambda: w.brightness.setValue(20)), ("export", lambda: w.web_quality.slider.setValue(70))):
+            w.pick_step(step)
+            self.assertFalse(w.resets[step].isEnabled(), step)
+            change()
+            self.assertTrue(w.resets[step].isEnabled(), step)
+            w.resets[step].click()
+            self.assertFalse(w.resets[step].isEnabled(), step)
+        self.assertEqual(w._shoot, manual.defaults())
+        self.assertEqual((w.brightness.value(), w.lighting.value(), w.sky_gallery.path()), (0, 40, sky_presets.DEFAULT))
+        self.assertEqual({step for step, feet in w.panel.feet.items() for b in feet.findChildren(QPushButton)
+                          if b.text().startswith("Copy")}, {"straighten", "colour", "export"})
+
+    def test_colour_fits_without_scrolling_at_1440x900(self):
+        w = self.w
+        w._suggestion = (160, 110)
+        w.suggestion_label.setText("Your usual for bedrooms and living rooms: contrast 1.6, colour 1.10")
+        w.suggestion_box.show()
+        w.pick_step("colour")
+        photo = Photo(steps=None, earlier=True, sliders=(1.5, 1.1), output="PXL_20261201_071929516.RAW-02.ORIGINAL_fused.jpg")
+        w.panel.show_step("colour", Told("done", "", [("File", photo.output, photo.output), ("Time", "0.2 s")]))
+        self.size(1440, 868)
+        self.assertEqual(w.panel.scroll.verticalScrollBar().maximum(), 0)
 
 
 if __name__ == "__main__":

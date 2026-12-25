@@ -103,7 +103,7 @@ class RunTests(TempFolder):
         self.window.use_output_folder(str(self.dir / "custom"))
         self.window.contrast.setValue(210)
         self.window.tone_sync.setChecked(True)
-        self.window.batch_gallery.setCurrentRow(3)
+        self.window.sky_gallery.setCurrentRow(3)
         self.window.lighting.setValue(68)
 
         def stop(*args, **kwargs):

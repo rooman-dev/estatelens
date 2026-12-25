@@ -303,13 +303,17 @@ class ManualRunTests(_RunTests):
         w.list.setCurrentItem(w.bracket_items[0])
         w.pick_step("export")
         for press, wanted in (
-                (w.web_size.buttons[1600], {"max_long_edge": 1600, "quality": 85, "keep_gps": False}),
-                (w.web_size.buttons[0], {"max_long_edge": None, "quality": 85, "keep_gps": False}),
+                (1600, {"max_long_edge": 1600, "quality": 85, "keep_gps": False}),
+                (0, {"max_long_edge": None, "quality": 85, "keep_gps": False}),
                 (w.keep_gps.switch, {"max_long_edge": None, "quality": 85, "keep_gps": True})):
             self.web.reset_mock()
             with mock.patch("ui.main_window.colour_and_save", side_effect=AssertionError("made again")), \
                     mock.patch("ui.main_window.fuse_to_image", side_effect=AssertionError("merged again")):
-                press.click()
+                if isinstance(press, int):
+                    w.web_size.display(press)
+                    w.web_size.box.activated.emit(w.web_size.box.currentIndex())
+                else:
+                    press.click()
                 w._post_timer.stop()
                 w.reprocess_selected()
                 self.settle()

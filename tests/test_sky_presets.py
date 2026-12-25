@@ -101,7 +101,7 @@ class LoadingTests(unittest.TestCase):
             (folder / "notes.txt").write_text("x")
             code = ("from PySide6.QtWidgets import QApplication; a = QApplication([]);"
                     "from ui.sky_gallery import SkyGallery; from processing import sky_presets as p; g = SkyGallery();"
-                    "print([g.item(i).text() for i in range(g.count())], [p.kind(x) for x in p.PRESETS])")
+                    "print([g.item(i).toolTip().split(chr(32) + chr(183))[0] for i in range(g.count())], [p.kind(x) for x in p.PRESETS])")
             out = subprocess.run([sys.executable, "-c", code], cwd=d, capture_output=True, text=True, timeout=120)
             self.assertEqual(out.stdout.strip(), "['Morning Cirrus', 'my dusk'] ['day', 'day', 'blue-hour']", out.stderr)
 
@@ -136,7 +136,7 @@ class SceneAndBackupTests(unittest.TestCase):
         self.addCleanup(w.close)
         w.show()
         self.assertEqual(w.lighting.value(), 40)
-        self.assertEqual(w.batch_gallery.path(), presets.DEFAULT)
+        self.assertEqual(w.sky_gallery.path(), presets.DEFAULT)
         self.assertEqual(w.sky_gallery.count(), len(presets.PRESETS))
         with patch.object(scenesense, "_probabilities", return_value=(.87, {})), \
              patch.object(sky, "sky_probability", return_value=mask()), \
@@ -194,23 +194,23 @@ class SceneAndBackupTests(unittest.TestCase):
             self.wait(w)
             w.straighten.setChecked(False)
             w.web_export.setChecked(False)
-            w.batch_gallery.select_path(blue)               # not even a blue-hour batch sky is used by itself
+            w.sky_gallery.select_path(blue)                 # not even a blue-hour batch sky is used by itself
             w.process_or_cancel()
             self.wait(w)
             output = w.results[0][1]
             self.assertFalse(sky.nosky_path(output).exists())
             before = output.read_bytes()
+            w.sky_gallery.select_path(presets.DEFAULT)
             w.preview_sky_selected()
             self.wait(w)
             self.assertIn("night or dusk", w.preview_status.text())
-            offered = [w.sky_gallery.item(i).data(Qt.UserRole) for i in range(w.sky_gallery.count())
-                       if w.sky_gallery.item(i).flags() & Qt.ItemIsEnabled]
-            self.assertEqual(offered, [blue])
-            w.preview_preset(presets.DEFAULT)
+            w.preview_sky_selected()
             self.wait(w)
             self.assertNotIn(0, w._sky_composite_cache)
             self.assertIn("only a blue-hour sky", w.preview_status.text())
-            w.preview_preset(blue)
+            w.sky_gallery.select_path(blue)
+            self.assertNotIn(0, w._sky_composite_cache)      # choosing a sky is for the next run
+            w.preview_sky_selected()
             self.wait(w)
             self.assertEqual(w._sky_composite_cache[0][1], blue)
             self.assertTrue(w.save_sky_button.isEnabled())
@@ -235,7 +235,7 @@ class SceneAndBackupTests(unittest.TestCase):
             w.preview_sky_selected()
             self.wait(w)
         self.assertIn("Too dark to replace the sky cleanly", w.preview_status.text())
-        self.assertFalse(w.sky_gallery.isEnabled() or w.choose_sky_button.isEnabled() or w.save_sky_button.isEnabled())
+        self.assertFalse(w.save_sky_button.isEnabled())
 
     def test_backup_scan_and_legacy_resume_lookup(self):
         output = self.root / "house_fused.jpg"

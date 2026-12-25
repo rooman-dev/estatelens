@@ -57,7 +57,7 @@ import rawpy
 from PySide6.QtCore import QObject, QRunnable, Qt, QThread, QThreadPool, QTimer, QUrl, Signal, Slot
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QIcon, QImage, QImageReader, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QDialog, QFileDialog, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMenu,
+    QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMenu,
     QMessageBox, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
@@ -92,7 +92,7 @@ from ui.work_page import BAR_HEIGHT, MARGIN, STAT_HEIGHT, PhotoCard, ToolButton,
 from ui.steps import NO_PREVIEW, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell
 from ui.widgets import (
     SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, THUMB_ROLE, UPDATING, AnimatedButton, BracketList, ElidedLabel, FolderCard,
-    ProgressBar, Slider, ToggleSwitch, app_logo, count_photos, new_pipeline_record, pipeline_summary, row_warnings,
+    PickBox, ProgressBar, Slider, ToggleSwitch, app_logo, count_photos, new_pipeline_record, pipeline_summary, row_warnings,
     update_pipeline_record, describe_output, divider, field_label, help_text,
 )
 
@@ -101,6 +101,7 @@ OK_COLOR = QColor(T.SUCCESS)
 FAIL_COLOR = QColor(T.DANGER)
 THUMB_LONG_EDGE = 720       # the "now processing" card's picture
 FUSED_CACHE_SIZE = 4        # a 24MP fused RGB image is ~72 MB
+LIGHTING = 40               # percent: how strongly the ground takes the light of the new sky
 SLIDER_SCALE = 100          # QSlider holds ints; value 150 means 1.50
 CONTRAST_RANGE = (1.0, 3.0, 0.1)    # min, max, step
 SATURATION_RANGE = (1.0, 2.0, 0.05)
@@ -726,6 +727,8 @@ class FuseWorker(QObject):
                             replace_sky=replace_sky, web_export=web_export, tone_sync=tone_sync,
                             frames_per_bracket=frames_per_bracket, lighting=strength,
                             sky_preset=sky_path.name if sky_path else None)
+        if sky_path and sky_path not in sky_presets.PRESETS:
+            self.options["sky_file"] = str(sky_path)        # the user's own sky photo, to find it again
         self.indices = list(range(len(brackets))) if indices is None else list(indices)
         self._cancelled = False
         self._running_step = None   # (index, step) last reported as running, to mark failed on an error
@@ -1178,6 +1181,10 @@ STRAIGHTEN_REASONS = (            # TrueVertical's reasons, in a few plain words
 STRAIGHTEN_WORDS = ("straightened", "not straightened", "already straight")
 
 
+def signed(value):
+    return f"{value:+d}" if value else "0"
+
+
 def straighten_note(note):
     """'perspective 6.7 deg' / 'no perspective (reason)' from fuse_to_image -> short row text."""
     if not note:
@@ -1451,15 +1458,15 @@ class MainWindow(QMainWindow):
         self.list.setAccessibleName("Photos")
         self.quality_summary = help_text("")
         self.quality_summary.setVisible(False)
-        self.half_size = ToggleSwitch("Half size")
+        self.half_size = ToggleSwitch("Half size, for a quick look")
         self.half_size.setChecked(False)
         self.half_size.setToolTip("Use half resolution for a quick preview. Leave off for full-size output. "
                                   "Large photos use tiles when memory is low.")
-        self.align = ToggleSwitch("Align frames")
+        self.align = ToggleSwitch("Line up frames")
         self.align.setToolTip("Line up the exposures before merging, in case the camera moved slightly "
                               "between shots. Leave on unless shooting from a fixed tripod.")
         self.align.setChecked(True)
-        self.straighten = ToggleSwitch("Straighten verticals")
+        self.straighten = ToggleSwitch("Straighten photos")
         self.straighten.setToolTip("Make walls and door frames vertical (TrueVertical). Skipped when the "
                                    "lines are unreliable or the result can't be verified; each row says which.")
         self.straighten.setChecked(True)
@@ -1467,11 +1474,11 @@ class MainWindow(QMainWindow):
         self.replace_skies.setChecked(True)
         self.replace_skies.setToolTip("Where real sky is present, replace it with the selected preset. "
                                       "The untouched version is kept as *_nosky.jpg.")
-        self.web_export = ToggleSwitch("Web export")
+        self.web_export = ToggleSwitch("Save a web copy")
         self.web_export.setChecked(True)
         self.web_export.setToolTip("Also save a web-ready copy of each photo in a 'web' folder, "
                                    "with the camera details copied.")
-        self.tone_sync = ToggleSwitch("Match tone")
+        self.tone_sync = ToggleSwitch("Match photos in this shoot")
         self.tone_sync.setChecked(False)
         self.tone_sync.setToolTip("After all photos are processed, nudge the photos of this shoot toward "
                                   "a shared brightness and colour (interiors and exteriors separately, at "
@@ -1479,26 +1486,37 @@ class MainWindow(QMainWindow):
         # With a photo selected these change only that photo; otherwise every photo on the next Process.
         self.controls = [
             Control("straighten", "angle", "Wall tilt", -10, 10, 0.1, lambda v: f"{v:.1f}°", 10,
-                    "Turns this photo by the angle you choose. 0 leaves it as it was taken.",
-                    "Makes leaning walls upright."),
+                    "Turns this photo by the angle you choose. 0 leaves it as it was taken."),
+            Control("colour", "brightness", "Brightness", -LIMIT, LIMIT, 1, signed, ramp=("#050507", "#8A8F9C", "#FFFFFF"),
+                    tip="Lighter or darker middle tones. White and black stay as they are."),
             Control("colour", "clahe_clip", "Contrast", *CONTRAST_RANGE, lambda v: f"{v:.1f}", SLIDER_SCALE,
                     "Local contrast."),
+            Control("colour", "shadows", "Shadows", -LIMIT, LIMIT, 1, signed,
+                    tip="Opens up or deepens only the dark parts."),
+            Control("colour", "warmth", "Warmth", -LIMIT, LIMIT, 1, signed, ramp=("#4D8DFF", "#D9DDE6", "#FF9D3C"),
+                    tip="Right for warmer light, left for cooler."),
             Control("colour", "saturation", "Colour strength", *SATURATION_RANGE, lambda v: f"{v:.2f}", SLIDER_SCALE,
-                    "How strong the colours are."),
-            *(Control("colour", name, title, -LIMIT, LIMIT, 1, lambda v: f"{v:+d}" if v else "0", tip=tip)
-              for name, title, tip in (
-                  ("brightness", "Brightness", "Lighter or darker middle tones. White and black stay as they are."),
-                  ("warmth", "Warmth", "Right for warmer light, left for cooler."),
-                  ("shadows", "Shadows", "Opens up or deepens only the dark parts."))),
-            Choice("export", "web_size", "Size of the long side",
-                   ((2048, "2048 px", "Good for most property websites."), (1600, "1600 px", "Smaller and quicker to load."),
-                    (0, "Full size", "As large as the finished photo."))),
+                    "How strong the colours are.", ("#8B909E", "#D98A6A", "#FF3D6E", "#8F5BFF", "#2F9DFF")),
             Control("export", "web_quality", "JPEG quality", 60, 100, 1, str,
                     tip="Higher looks cleaner and makes a larger file."),
-            Removal("export", "keep_gps", "Remove GPS", "Takes the place where the photo was taken out of the web copy.",
+            Choice("export", "web_size", "Web size (long side)",
+                   ((2048, "2048 px", "Good for most property websites."), (1600, "1600 px", "Smaller and quicker to load."),
+                    (0, "Full size", "As large as the finished photo."))),
+            Removal("export", "keep_gps", "Remove GPS location", "Takes the place where the photo was taken out of the web copy.",
                     "Location will stay in the photo"),
         ]
+        # What each page's switches go back to with Reset.
+        self.switches = {"merge": ((self.align, True), (self.half_size, False)), "straighten": ((self.straighten, True),),
+                         "colour": (), "sky": ((self.replace_skies, True),), "match": ((self.tone_sync, False),),
+                         "export": ((self.web_export, True),)}
         self.tools = {step: StepTools(step, BY_ID[step].name) for step in manual.ORDER}
+        self.resets = {step: tools.reset for step, tools in self.tools.items()}
+        for step in ("merge", "sky", "match"):
+            button = self.resets[step] = AnimatedButton("Reset")
+            button.setProperty("role", "tool")
+            button.setFixedHeight(40)
+            button.setToolTip("Put the settings on this page back to how the app starts with them.")
+            button.setAccessibleName(f"{BY_ID[step].name}: Reset")
         self.sliders = [control for control in self.controls if isinstance(control, Control)]
         by_name = {control.name: control for control in self.controls}
         self.web_size, self.web_quality, self.keep_gps = (
@@ -1510,8 +1528,10 @@ class MainWindow(QMainWindow):
         self.edit_all_button = AnimatedButton("Edit all", variant="ghost")
         self.edit_all_button.setToolTip("Go back to the values used for every photo on the next Process.")
         self.edit_all_button.clicked.connect(self.edit_batch_values)
-        self.suggestion_label = help_text("")
-        self.suggestion_button = AnimatedButton("Apply")
+        self.suggestion_label = QLabel()
+        self.suggestion_label.setWordWrap(True)
+        self.suggestion_button = AnimatedButton("Apply", variant="primary")
+        self.suggestion_button.setFixedHeight(34)
         self.suggestion_button.setToolTip("Set the sliders to the suggested values for the selected photo.")
         self.suggestion_button.clicked.connect(self.apply_suggestion)
         self.process_button = AnimatedButton("Process all", variant="primary", trailing=None)
@@ -1546,13 +1566,13 @@ class MainWindow(QMainWindow):
         self.preview_status = Message()
         self.preview_status.setObjectName("PreviewCaptionLabel")
         self.sky_button = AnimatedButton("Preview sky")
-        self.sky_button.setToolTip("Show what AeroSwap detects as sky in the selected photo and the "
-                                   "replacement, or why the sky is left alone.")
+        self.sky_button.setToolTip("Try the chosen sky on this photo, or see why its sky is left alone. "
+                                   "The saved photo does not change.")
         self.sky_button.setEnabled(False)
         self.choose_sky_button = AnimatedButton("Use my own…")
-        self.choose_sky_button.setToolTip("Use your own sky photo instead of a preset.")
+        self.choose_sky_button.setToolTip("Add your own sky photo to the skies above and choose it for the next run.")
         self.choose_sky_button.setEnabled(False)
-        self.save_sky_button = AnimatedButton("Save version…")
+        self.save_sky_button = AnimatedButton("Save version")
         self.save_sky_button.setToolTip("Save the previewed sky version as a new full-size file. "
                                         "Existing photos are never overwritten.")
         self.save_sky_button.setEnabled(False)
@@ -1591,16 +1611,15 @@ class MainWindow(QMainWindow):
             button.setCursor(Qt.PointingHandCursor)
             button.setFocusPolicy(Qt.TabFocus)    # focus ring for keyboard users only, not after a click
 
-        self.batch_gallery = SkyGallery(batch=True)
-        self.sky_gallery = SkyGallery()
-        self.sky_gallery.setEnabled(False)
-        self.sky_gallery.itemClicked.connect(lambda item: self.preview_preset(item.data(Qt.UserRole)))
-        self.batch_gallery.currentRowChanged.connect(
-            lambda _: self.sky_gallery.select_path(self.batch_gallery.path()))
+        self.sky_gallery = SkyGallery()             # the sky for the next run; Preview sky tries it on one photo
+        self.sky_name = QLabel(sky_presets.name(self.sky_gallery.path()))
+        self.sky_name.setObjectName("FactValue")
+        self.sky_gallery.currentRowChanged.connect(self.on_sky_chosen)
+        self._sky_next = None                       # (photo, sky) to preview once the running check has ended
         self.lighting = Slider()
         self.lighting.setRange(0, 100)
-        self.lighting.setValue(40)
-        self.lighting.setAccessibleName("Match lighting")
+        self.lighting.setValue(LIGHTING)
+        self.lighting.setAccessibleName("Match the light")
         self.lighting.setToolTip("Match foreground lighting for previews and the next batch")
         self.lighting_value = QLabel("40%")
         self.lighting_value.setObjectName("ValueLabel")
@@ -1608,10 +1627,15 @@ class MainWindow(QMainWindow):
         self._lighting_timer.setSingleShot(True)
         self._lighting_timer.timeout.connect(self.refresh_lighting)
         self.lighting.valueChanged.connect(self.lighting_changed)
-        self.scene_button = AnimatedButton("Correct the scene…")
-        self.scene_button.setToolTip("Wrong room? Pick the right one; the sky and the web copy are made to match.")
-        self.scene_button.setEnabled(False)
-        self.scene_button.clicked.connect(lambda: self.scene_menu(self._pipeline_focus, self.scene_button))
+        self.scene_box = PickBox()                  # corrects the scene
+        self.scene_box.setPlaceholderText("Not recognised yet")
+        self.scene_box.setAccessibleName("Change the result")
+        self.scene_box.setToolTip("Wrong room? Pick the right one; the sky and the web copy are made to match.")
+        for label, text in SCENE_NAMES.items():
+            self.scene_box.addItem(text, label)
+        self.scene_box.setCurrentIndex(-1)
+        self.scene_box.setEnabled(False)
+        self.scene_box.activated.connect(self.on_scene_picked)
         self.follow_button = ToggleSwitch("Follow live")
         self.follow_button.setToolTip("Show the photo being processed now.")
         self.follow_button.setVisible(False)
@@ -1649,47 +1673,56 @@ class MainWindow(QMainWindow):
         # Right: the selected step, with the controls that belong to it.
         self.panel = StepPanel(self.preview_status)
         page = {name: widget.layout() for name, widget in self.panel.pages.items()}
-        for name, toggle, note in (("exposures", self.half_size, "Quick preview at half resolution."),
-                                   ("merge", self.align, "Corrects small camera movement between shots."),
-                                   ("straighten", self.straighten, "For the whole shoot. Skipped when the lines are unreliable."),
-                                   ("sky", self.replace_skies, "Use the chosen sky where real sky shows."),
-                                   ("match", self.tone_sync, "Runs after the whole shoot; needs 3 similar photos."),
-                                   ("export", self.web_export, "Saved in a folder named web, next to the finished photo.")):
-            page[name].addWidget(toggle)
-            page[name].addWidget(help_text(note))
-        page["scene"].addWidget(self.scene_button)
-        colour = page["colour"]
-        for step in ("straighten", "export"):       # above: a switch for the whole shoot
-            page[step].addWidget(divider())
+        page["merge"].addWidget(self.align)
+        page["merge"].addWidget(self.half_size)
+        page["match"].addWidget(self.tone_sync)
+        page["scene"].addWidget(field_label("Change the result"))
+        page["scene"].addWidget(self.scene_box)
+        # EchoLearn's suggestion stands above the sliders it is about.
+        self.suggestion_box = QFrame()
+        self.suggestion_box.setObjectName("Suggestion")
+        row = QHBoxLayout(self.suggestion_box)
+        row.setContentsMargins(12, 8, 8, 8)
+        row.addWidget(self.suggestion_label, 1)
+        row.addWidget(self.suggestion_button)
+        page["colour"].addWidget(self.suggestion_box)
         for step, tools in self.tools.items():
+            page[step].setSpacing(11)
             page[step].addWidget(tools.auto)
             for control in self.controls:
-                if control.step == step:
+                if control.step == step and control is not self.keep_gps:
                     control.add_to(page[step])
             tools.add_buttons_to(self.panel.feet[step].layout())
-        for label, button in ((self.slider_scope, self.edit_all_button),
-                              (self.suggestion_label, self.suggestion_button)):
-            row = QHBoxLayout()
-            row.addWidget(label, 1)
-            row.addWidget(button)
-            colour.addLayout(row)
+        page["straighten"].addWidget(self.straighten)
+        page["export"].addWidget(self.web_export)
+        self.keep_gps.add_to(page["export"])
+        for step in ("merge", "sky", "match"):
+            self.panel.feet[step].layout().addWidget(self.resets[step])
+        self.panel.scope.layout().addWidget(self.slider_scope)
+        self.panel.scope.layout().addWidget(self.edit_all_button)
         sky = page["sky"]
-        row = QHBoxLayout()
-        row.addWidget(field_label("Match lighting"))
-        row.addWidget(self.lighting, 1)
-        row.addWidget(self.lighting_value)
-        sky.addLayout(row)
-        sky.addWidget(field_label("Sky for the next run"))
-        sky.addWidget(self.batch_gallery)
-        sky.addWidget(divider())
-        sky.addWidget(field_label("Try another sky on this photo"))
-        for pair in ((self.sky_button, self.photo_button), (self.choose_sky_button, self.save_sky_button)):
+        sky.setSpacing(8)
+        sky.addWidget(self.sky_gallery)
+        chosen = QHBoxLayout()
+        label = QLabel("Chosen sky")
+        label.setObjectName("FactName")
+        chosen.addWidget(label)
+        chosen.addStretch(1)
+        chosen.addWidget(self.sky_name)
+        sky.addLayout(chosen)
+        for pair in ((self.sky_button, self.choose_sky_button), (self.photo_button, self.save_sky_button)):
             row = QHBoxLayout()
-            row.setSpacing(6)
+            row.setSpacing(8)
             for button in pair:
                 row.addWidget(button, 1)
             sky.addLayout(row)
-        sky.addWidget(self.sky_gallery)
+        light = QHBoxLayout()
+        light.addWidget(field_label("Match the light"))
+        light.addStretch(1)
+        light.addWidget(self.lighting_value)
+        sky.addLayout(light)
+        sky.addWidget(self.lighting)
+        sky.addWidget(self.replace_skies)
 
         self.work = WorkPage(self.tool_column, self.photo_card, self.viewer, stat, self.strip, self.panel)
         self.strip.hovered.connect(lambda cell: self.work.tip.announce(cell.step, cell) if cell else self.work.tip.leave())
@@ -1725,6 +1758,11 @@ class MainWindow(QMainWindow):
         self.input_button.folderDropped.connect(lambda folder: self.set_input(Path(folder)))
         self.output_button.folderDropped.connect(self.use_output_folder)
         self.process_button.clicked.connect(self.process_or_cancel)
+        for step, button in self.resets.items():
+            button.clicked.connect(lambda _on=False, name=step: self.reset_step(name))
+        for group in self.switches.values():
+            for switch, _start in group:
+                switch.toggled.connect(lambda _on: self.update_tools())
         self.sky_button.clicked.connect(self.preview_sky_selected)
         self.choose_sky_button.clicked.connect(self.choose_sky_selected)
         self.save_sky_button.clicked.connect(self.save_sky_selected)
@@ -1738,7 +1776,6 @@ class MainWindow(QMainWindow):
         self.web_export.toggled.connect(lambda _on: self.lock_controls())
         for step, tools in self.tools.items():
             tools.auto.clicked.connect(lambda on, name=step: self.set_auto(name, on))
-            tools.reset.clicked.connect(lambda _on=False, name=step: self.reset_step(name))
             tools.copy.clicked.connect(lambda _on=False, name=step: self.copy_to_all(name))
         for control in (self.web_size, self.keep_gps):
             control.on_change = lambda c=control: self.on_choice_changed(c)
@@ -2194,8 +2231,15 @@ class MainWindow(QMainWindow):
                              (self.web_export, "web_export"), (self.tone_sync, "tone_sync")):
             switch.setChecked(options[name])
         preset = options.get("sky_preset")
-        if preset:
-            self.batch_gallery.select_path(sky_presets.FOLDER / preset)
+        own = options.get("sky_file")
+        try:
+            if own:
+                self.sky_gallery.add(own)
+            elif preset:
+                self.sky_gallery.select_path(sky_presets.FOLDER / preset)
+        except ValueError:
+            self.toast.show_message(f"The sky photo {Path(own).name} can't be found. "
+                                    f"The next run uses {sky_presets.name(self.sky_gallery.path())}.", "warning", hold_ms=9000)
         self.lighting.setValue(round(options.get("lighting", .4) * 100))
         self._shoot = manual.shoot_values(options)
         self.sync_sliders()
@@ -2217,7 +2261,7 @@ class MainWindow(QMainWindow):
                                      replace_sky=self.replace_skies.isChecked(),
                                      web_export=self.web_export.isChecked(),
                                      tone_sync=self.tone_sync.isChecked(), saved=saved,
-                                     sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100,
+                                     sky_path=self.sky_gallery.path(), strength=self.lighting.value()/100,
                                      frames_per_bracket=self.frames_per_bracket.value(),
                                      previews=self.step_previews, shoot=manual.copy(self._shoot),
                                      by_hand=manual.copy_all(self._manual)))
@@ -2336,6 +2380,7 @@ class MainWindow(QMainWindow):
         """Change one value: of photo `index`, or of the whole shoot for None."""
         if index is None:
             self._shoot[step][name] = value
+            self.update_tools()
             return
         own = self._manual.setdefault(index, {})
         own.setdefault(step, dict(self.values(index)[step]))[name] = value
@@ -2366,11 +2411,36 @@ class MainWindow(QMainWindow):
             own[step] = self._parked.pop((index, step), None) or dict(self.values(index)[step])
         self.values_replaced(index)
 
-    def reset_step(self, step):
+    def own_values(self, step):
+        """True if Reset has values to take back: the photo's own, or the shoot's when no photo is selected."""
         index = self._slider_target
-        self._manual.get(index, {}).pop(step, None)
-        self._parked.pop((index, step), None)
-        self.values_replaced(index)
+        if step not in self.tools:
+            return False
+        if index is None:
+            return step in self._shoot and self._shoot[step] != manual.defaults()[step]
+        return step in self._manual.get(index, {}) or bool(self._parked.get((index, step)))
+
+    def can_reset(self, step):
+        return (self.own_values(step) or any(switch.isChecked() != start for switch, start in self.switches[step])
+                or step == "sky" and (self.sky_gallery.path() != sky_presets.DEFAULT or self.lighting.value() != LIGHTING))
+
+    def reset_step(self, step):
+        """Everything on a page back to how the app starts with it."""
+        for switch, start in self.switches[step]:
+            switch.setChecked(start)
+        if step == "sky":
+            self.sky_gallery.select_path(sky_presets.DEFAULT)
+            self.lighting.setValue(LIGHTING)
+        if self.own_values(step):
+            index = self._slider_target
+            if index is None:
+                self._shoot[step] = manual.defaults()[step]
+                self.sync_sliders()
+            else:
+                self._manual.get(index, {}).pop(step, None)
+                self._parked.pop((index, step), None)
+                self.values_replaced(index)
+        self.update_tools()
 
     def values_replaced(self, *indices):
         """Whole steps got other values, not one control: show them and use them."""
@@ -2421,8 +2491,9 @@ class MainWindow(QMainWindow):
             usable = free and (step != "export" or self.web_export.isChecked())
             tools.auto.setChecked(not by_hand)
             tools.auto.setEnabled(usable)
-            tools.reset.setEnabled(usable and (by_hand or bool(self._parked.get((index, step)))))
             tools.copy.setEnabled(usable and by_hand and len(self.brackets) > 1)
+        for step, button in self.resets.items():
+            button.setEnabled(not self._busy and self._sky_thread is None and self.can_reset(step))
 
     def save_values(self, index, **more):
         """Keep the photo's manual values with its job, so Resume and Start over find them."""
@@ -2568,10 +2639,9 @@ class MainWindow(QMainWindow):
             control.display(value)
         self.lock_controls()
         if self._slider_target is None:
-            self.slider_scope.setText("Used for every photo on the next Process.")
+            self.slider_scope.setText("All photos, next run")
         else:
-            when = "when you let go" if self._slider_target in self.results else "when it is processed"
-            self.slider_scope.setText(f"Changes photo {self._slider_target + 1} only, {when}.")
+            self.slider_scope.setText(f"Photo {self._slider_target + 1}")
         self.edit_all_button.setVisible(self._slider_target is not None)
         self.update_suggestion()
 
@@ -2667,14 +2737,13 @@ class MainWindow(QMainWindow):
         if self.selected_index() == index:
             self.update_suggestion()
 
-    def scene_menu(self, index, button):
-        """The kinds of room to choose from, under `button`."""
-        if self.can_correct(index):
+    def on_scene_picked(self, row):
+        """The user says what the photo shows."""
+        index, label = self._pipeline_focus, self.scene_box.itemData(row)
+        if self.can_correct(index) and label != self._scene_types.get(index):
             self.list.setCurrentItem(self.bracket_items[index])
-            menu = QMenu(self)
-            menu.setAttribute(Qt.WA_DeleteOnClose)
-            self.add_scenes(menu, index)
-            menu.popup(button.mapToGlobal(button.rect().bottomLeft()))
+            self.correct_scene(index, label)
+        self.update_sky_buttons()
 
     def can_correct(self, index):
         return index in self.results and self.can_leave()
@@ -2686,7 +2755,7 @@ class MainWindow(QMainWindow):
 
     def correct_scene(self, index, label):
         worker = SceneCorrectionWorker(index, label, self.results[index], self.replace_skies.isChecked(),
-                                       self.web_export.isChecked(), self.batch_gallery.path(),
+                                       self.web_export.isChecked(), self.sky_gallery.path(),
                                        self.lighting.value() / 100, previews=self.step_previews,
                                        web=manual.web_options(self.values(index)["export"]))
         worker.preview_ready.connect(self.on_step_preview)
@@ -2767,10 +2836,9 @@ class MainWindow(QMainWindow):
         if shown:
             scene = self._scene_types[index]
             contrast, saturation = (v / SLIDER_SCALE for v in self._suggestion)
-            self.suggestion_label.setText(f"EchoLearn suggests contrast {contrast:.1f} and saturation "
-                                          f"{saturation:.2f} for {SCENE_WORDS.get(scene, scene)}.")
-        self.suggestion_label.setVisible(shown)
-        self.suggestion_button.setVisible(shown)
+            self.suggestion_label.setText(f"Your usual for {SCENE_WORDS.get(scene, scene)}: contrast {contrast:.1f}, "
+                                          f"colour {saturation:.2f}")
+        self.suggestion_box.setVisible(shown)
         self.update_suggestion_button()
 
     def update_suggestion_button(self):
@@ -2839,7 +2907,7 @@ class MainWindow(QMainWindow):
                                          *self.post_settings(index), indices=[index],
                                          replace_sky=self.replace_skies.isChecked(),
                                          web_export=self.web_export.isChecked(), track=False,
-                                         sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100,
+                                         sky_path=self.sky_gallery.path(), strength=self.lighting.value()/100,
                                          previews=self.step_previews, shoot=manual.copy(self._auto[index]),
                                          by_hand={index: manual.copy(self._manual.get(index))}))
             return
@@ -2851,7 +2919,7 @@ class MainWindow(QMainWindow):
                             source_path=self.results[index][0],
                             replace_sky=self.replace_skies.isChecked(),
                             web_export=self.web_export.isChecked(), exterior=self._verdicts.get(index, ASK),
-                            sky_path=self.batch_gallery.path(), strength=self.lighting.value()/100,
+                            sky_path=self.sky_gallery.path(), strength=self.lighting.value()/100,
                             previews=self.step_previews)
         worker.step_changed.connect(self.on_correction_step)
         worker.preview_ready.connect(self.on_step_preview)
@@ -2922,10 +2990,8 @@ class MainWindow(QMainWindow):
         ready = ready and self._corrections.get(index, "exterior") == "exterior"
         self.sky_button.setEnabled(ready)
         found = self._sky_cache.get(index)
-        self.sky_gallery.setEnabled(ready and not (found is not None and found.reason == aeroswap.TOO_DARK))
-        self.sky_gallery.only("blue-hour" if found is not None and found.night else None)
         sky_found = found is not None and found.can_choose
-        self.choose_sky_button.setEnabled(ready and sky_found)
+        self.choose_sky_button.setEnabled(not self._busy and self._sky_thread is None)
         self.save_sky_button.setEnabled(
             ready and sky_found and index in self._sky_composite_cache
             and self._sky_composite_cache[index][2] == self.lighting.value()
@@ -2934,8 +3000,8 @@ class MainWindow(QMainWindow):
         self.compare_button.setEnabled(self._shown in self.results)    # look only: the compare popup
         self.whole_button.setEnabled(self._shown in self.results)
         focus = self._pipeline_focus
-        self.scene_button.setEnabled(focus in self.results and not self._busy and self._sky_thread is None
-                                     and self._post_thread is None)
+        self.scene_box.setCurrentIndex(self.scene_box.findData(self._scene_types.get(focus)))
+        self.scene_box.setEnabled(self.can_correct(focus))
 
     def start_sky_task(self, worker, result_signal, result_slot, message):
         thread = QThread(self)
@@ -2955,8 +3021,15 @@ class MainWindow(QMainWindow):
         if (index not in self.results or self._busy or self._post_thread is not None
                 or self._sky_thread is not None or self._post_timer.isActive()):
             return
-        if index in self._sky_cache:
-            self.show_sky_result(index)
+        found = self._sky_cache.get(index)
+        if found is not None:
+            made = self._sky_composite_cache.get(index)
+            if found.can_choose and not (made and made[1:3] == (self.sky_gallery.path(), self.lighting.value())):
+                self.preview_preset(self.sky_gallery.path())
+            elif made:
+                self.show_sky_composite(index)
+            else:
+                self.show_sky_result(index)
             return
         worker = SkyPreviewWorker(index, self.sky_source(index), self.sky_gallery.path(),
                                   self.lighting.value()/100, self._verdicts.get(index, ASK))
@@ -2975,6 +3048,9 @@ class MainWindow(QMainWindow):
                                                  preview.warning)
         if index == self.selected_index():
             self.show_sky_result(index)
+            path = self.sky_gallery.path()
+            if preview.night and sky_presets.type_of(path) == "blue-hour":
+                self._sky_next = index, path            # the one kind of sky a night photo can get
 
     def show_sky_result(self, index):
         """Replaced preview if real sky was found; otherwise what was detected and why it was skipped."""
@@ -2993,7 +3069,7 @@ class MainWindow(QMainWindow):
             self.preview_status.setText(f"{aeroswap.TOO_DARK}. Original output unchanged.")
             self.update_sky_buttons()
             return
-        choice = " You can still pick a blue-hour sky below." if preview.night else ""
+        choice = " You can still choose a blue-hour sky and press Preview sky." if preview.night else ""
         self.preview_status.setText(f"Sky not replaced: {preview.reason}. Original output unchanged.{choice}")
         self.update_sky_buttons()
 
@@ -3004,23 +3080,28 @@ class MainWindow(QMainWindow):
             self.whole_button.setChecked(False)
             self.pick_step("sky", by_user=False)
 
+    def on_sky_chosen(self, _row):
+        path = self.sky_gallery.path()
+        self.sky_name.setText(sky_presets.name(path) if path else "")
+        self.update_tools()
+
     @Slot()
     def choose_sky_selected(self):
-        index = self.selected_index()
-        if (index not in self._sky_cache or not self._sky_cache[index].can_choose
-                or self._busy or self._post_thread is not None or self._sky_thread is not None
-                or self._post_timer.isActive()):
-            return
+        """Add the user's own sky photo to the grid and choose it for the next run."""
         filename, _filter = QFileDialog.getOpenFileName(
             self, "Choose a replacement sky image", str(self.input_dir or Path.home()),
             "Images (*.jpg *.jpeg *.png)")
         if not filename:
             return
-        self.preview_preset(Path(filename))
+        try:
+            self.sky_gallery.add(Path(filename))
+        except ValueError:
+            self.preview_status.setText(f"{Path(filename).name} can't be read. Choose another photo.")
 
     def lighting_changed(self, value):
         self.lighting_value.setText(f"{value}%")
         self._lighting_timer.start(220)
+        self.update_tools()
         self.save_sky_button.setEnabled(False)
 
     def refresh_lighting(self):
@@ -3062,7 +3143,6 @@ class MainWindow(QMainWindow):
             self.preview_preset(sky_path)
             return
         self.show_sky_step()
-        self.sky_gallery.select_path(sky_path)
         self.zoom.reset(self.zoom.sizes)
         self.after_pane.set_image(image)
         self.after_caption.setText("Preview, not saved")
@@ -3128,6 +3208,9 @@ class MainWindow(QMainWindow):
         ended(self._sky_thread)
         self._sky_thread = self._sky_worker = None
         self.set_busy(self._busy)
+        wanted, self._sky_next = self._sky_next, None
+        if wanted and not self._close_pending and wanted[0] == self.selected_index():
+            self.preview_preset(wanted[1])
         if self._close_pending:
             self.close()
 
@@ -3198,8 +3281,8 @@ class MainWindow(QMainWindow):
         self.request_frames(index)
         if index in self._frame_cache:
             self._frame_cache.move_to_end(index)
-            self.before_pane.set_frames(frame_labels(self.brackets[index], self._frame_cache[index],
-                                                     self._quality.get(index)))
+            labelled = frame_labels(self.brackets[index], self._frame_cache[index], self._quality.get(index))
+            self.before_pane.set_frames([(image, label.split(" · ")[0]) for image, label in labelled])
         else:
             self.before_pane.set_message("Loading…")
 
@@ -3257,7 +3340,6 @@ class MainWindow(QMainWindow):
         if index < len(self.bracket_items):
             photo.scene = self.bracket_items[index].data(SCENE_ROLE) or ""
         photo.outdoors = self._verdicts.get(index)
-        photo.row = self._saved_rows.get(index, "").strip(" ·⚠")
         if index in self.results:
             output = Path(self.results[index][1])
             web = datashield.web_path(output)
@@ -3266,7 +3348,7 @@ class MainWindow(QMainWindow):
                 stat = web.stat()
                 photo.web_facts = web_copy_facts(web, (stat.st_size, stat.st_mtime_ns))
             if index in self._preview_cache:
-                photo.sizes = self.size_caption(index, self._preview_cache[index][2]).partition(": ")[2]
+                photo.sizes = tuple("{} × {}".format(*size) for size in self._preview_cache[index][2])
         return photo
 
     def pick_step(self, step_id, by_user=True):
@@ -3312,9 +3394,12 @@ class MainWindow(QMainWindow):
         if told.status == "earlier" and step.id == "export" and index in self._preview_cache:
             after = self._preview_cache[index][1]            # the finished photo itself is on disk
         self.preview_status.setText("")                      # the facts above it say how the step went
-        if step.id == "scene":
+        unmatched = step.id == "match" and told.status == "idle"
+        if step.id == "scene" or unmatched:                      # nothing to compare: one picture
             self.after_column.setVisible(False)
-            self.before_caption.setText("Before the sky")
+            self.before_caption.setText(
+                "Not changed" + (", matching is off" if told.result == "Off" else "") if unmatched else
+                {True: "Recognised as outdoors", False: "Recognised as indoors"}.get(self._verdicts.get(index), "Not sure"))
             self.after_pane.clear_image()
             if after is None:
                 self.before_pane.set_message(missing)
@@ -3328,6 +3413,11 @@ class MainWindow(QMainWindow):
         before = None
         if step.id == "merge" and len(self.brackets[index]) > 1:
             self.show_frames(index)
+        elif step.id == "export" and index in self._preview_cache:      # the whole way: first and last
+            before = self._preview_cache[index][0]
+            self.before_caption.setText("From the camera")
+            self.after_caption.setText("Finished")
+            self.before_pane.set_image(before)
         else:
             order = [name for name, _key in PICTURES]
             ran = self._pipeline.get(index) is not None and told.status != "none"
@@ -3807,7 +3897,7 @@ class MainWindow(QMainWindow):
         self.align.setEnabled(not locked)
         self.straighten.setEnabled(not locked)
         self.replace_skies.setEnabled(not locked)
-        self.batch_gallery.setEnabled(not locked)
+        self.sky_gallery.setEnabled(not locked)
         self.lighting.setEnabled(not locked)
         self.web_export.setEnabled(not locked)
         self.tone_sync.setEnabled(not locked)

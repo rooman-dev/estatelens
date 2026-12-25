@@ -7,9 +7,9 @@ Each kind has `step` and `name` (the value it changes, as in core.manual), `valu
 from dataclasses import dataclass, field
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QButtonGroup, QHBoxLayout, QLabel, QPushButton
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout
 
-from ui.widgets import AnimatedButton, AutoSwitch, Slider, ToggleSwitch, field_label, help_text
+from ui.widgets import AnimatedButton, AutoSwitch, PickBox, Slider, ToggleSwitch, field_label, help_text
 
 
 @dataclass(eq=False)
@@ -23,12 +23,12 @@ class Control:
     show: object                # value -> text beside the slider
     scale: int = 1              # QSlider holds whole numbers: slider = value * scale
     tip: str = ""
-    hint: str = ""              # a line under the slider
+    ramp: tuple = ()            # colours of the track that show what each end means
     slider: Slider = field(init=False)
     label: QLabel = field(init=False)
 
     def __post_init__(self):
-        self.slider = Slider()
+        self.slider = Slider(self.ramp)
         self.slider.setRange(round(self.low * self.scale), round(self.high * self.scale))
         self.snap = round(self.increment * self.scale)
         self.slider.setSingleStep(self.snap)
@@ -60,49 +60,39 @@ class Control:
         row.addWidget(field_label(self.title))
         row.addStretch(1)
         row.addWidget(self.label)
-        layout.addLayout(row)
-        layout.addWidget(self.slider)
-        if self.hint:
-            layout.addWidget(help_text(self.hint))
+        both = QVBoxLayout()
+        both.setSpacing(4)
+        both.addLayout(row)
+        both.addWidget(self.slider)
+        layout.addLayout(both)
 
 
 class Choice:
-    """A few fixed values as a row of buttons. `on_change` is called when the user picks one."""
+    """One of a few fixed values. `on_change` is called when the user picks one."""
 
     def __init__(self, step, name, title, options):
         self.step, self.name, self.title = step, name, title
         self.on_change = lambda: None
-        self.buttons = {}
-        self._group = QButtonGroup()
+        self.box = PickBox()
+        self.box.setAccessibleName(title)
         for value, text, tip in options:
-            button = self.buttons[value] = QPushButton(text)
-            button.setCheckable(True)
-            button.setProperty("role", "choice")
-            button.setCursor(Qt.PointingHandCursor)
-            button.setFocusPolicy(Qt.TabFocus)
-            button.setAccessibleName(f"{title}: {text}")
-            button.setToolTip(tip)
-            button.clicked.connect(lambda: self.on_change())
-            self._group.addButton(button)
+            self.box.addItem(text, value)
+            self.box.setItemData(self.box.count() - 1, tip, Qt.ToolTipRole)
+        self.box.activated.connect(lambda _row: self.on_change())
 
     @property
     def value(self):
-        return next(value for value, button in self.buttons.items() if button.isChecked())
+        return self.box.currentData()
 
     def display(self, value):
-        self.buttons.get(value, next(iter(self.buttons.values()))).setChecked(True)
+        self.box.setCurrentIndex(max(0, self.box.findData(value)))
 
     def enable(self, on):
-        for button in self.buttons.values():
-            button.setEnabled(on)
+        self.box.setEnabled(on)
 
     def add_to(self, layout):
         layout.addWidget(field_label(self.title))
-        row = QHBoxLayout()
-        row.setSpacing(6)
-        for button in self.buttons.values():
-            row.addWidget(button, 1)
-        layout.addLayout(row)
+        layout.addWidget(self.box)
 
 
 class Removal:
@@ -145,7 +135,8 @@ class StepTools:
         self.auto.setAccessibleName(f"{name}: Auto")
         self.auto.setToolTip("Auto: the app decides for this photo. Moving a slider switches to Manual.")
         self.reset = AnimatedButton("Reset")
-        self.reset.setToolTip("Go back to automatic and forget the values set by hand for this photo.")
+        self.reset.setToolTip("Go back to automatic and forget the values set by hand for this photo. "
+                              "The switch on this page goes back too.")
         self.copy = AnimatedButton("Copy to all photos")
         self.copy.setToolTip("Give every other photo of this shoot these values. Asks first.")
         for button in (self.reset, self.copy):

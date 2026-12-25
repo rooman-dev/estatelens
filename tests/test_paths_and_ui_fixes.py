@@ -166,7 +166,7 @@ class WindowTests(unittest.TestCase):
         w = self.finished_brackets()
         w.list.setCurrentItem(w.bracket_items[0])
         self.assertEqual(w.contrast.value(), 150)          # suggested, not applied
-        self.assertIn("contrast 1.8 and saturation 1.20 for kitchens", w.suggestion_label.text())
+        self.assertIn("kitchens: contrast 1.8, colour 1.20", w.suggestion_label.text())
         self.assertTrue(w.suggestion_button.isEnabled())
         w.suggestion_button.click()
         self.assertEqual(w.post_settings(0), (1.8, 1.2))
@@ -178,7 +178,7 @@ class WindowTests(unittest.TestCase):
     def test_no_suggestion_until_something_is_learned(self):
         w = self.finished_brackets()
         w.list.setCurrentItem(w.bracket_items[0])
-        self.assertTrue(w.suggestion_button.isHidden())
+        self.assertTrue(w.suggestion_box.isHidden())
 
     # --- Process and closing ---
     def test_second_click_of_a_double_click_does_not_cancel(self):

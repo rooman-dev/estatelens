@@ -55,7 +55,7 @@ middle, the nine modules at the bottom and the settings of the selected module o
    Esc closes it. The result is rotated and cropped by straightening, so the popup first lines the
    before photo up with it. If the two can't be matched reliably (a blank wall, say), each photo is
    shown whole, and the note says so. This only changes what the popup shows, not the saved photo.
-   **Preview sky**, **Use my own…**, **Save version…** and **Back to photo** are in the Sky module.
+   **Preview sky**, **Use my own…**, **Save version** and **Back to photo** are in the Sky module.
 
 The look (colours, fonts) is in `ui/style.py`; the buttons, switches, photo list and
 icons are drawn in `ui/widgets.py`, the module bar and right panel in `ui/steps.py`, the photos in

@@ -103,7 +103,7 @@ class StartScreenTests(unittest.TestCase):
         apply_theme(app)
         self.addCleanup(lambda: (app.setFont(old[0]), app.setPalette(old[1]), app.setStyleSheet(old[2])))
         w = self.window()
-        for widget in [w.list, w.batch_gallery, w.sky_gallery, *w.strip.cells.values(),
+        for widget in [w.list, w.sky_gallery, *w.strip.cells.values(),
                        *w.findChildren(QLabel), *w.findChildren(QPushButton)]:
             widget.ensurePolished()
             self.assertEqual(QFontInfo(widget.font()).family(), T.FONT_FAMILIES[0], widget.objectName() or widget)

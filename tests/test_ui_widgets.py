@@ -265,12 +265,14 @@ class StepTests(unittest.TestCase):
         def level(pane):
             return None if pane._image is None else round(pane._image.pixelColor(5, 5).red(), -1)
         for step, before, after in (("straighten", 10, 10), ("colour", 10, 60), ("sky", 60, 120),
-                                    ("match", 120, 120), ("export", 120, 180)):
+                                    ("export", 120, 180)):
             window.pick_step(step)
             self.assertEqual((step, level(window.before_pane), level(window.after_pane)), (step, before, after))
-        window.pick_step("scene")
-        self.assertEqual(level(window.before_pane), 60)
-        self.assertTrue(window.after_column.isHidden())
+        for step, only in (("scene", 60), ("match", 120)):   # nothing to compare: one picture
+            window.pick_step(step)
+            self.assertEqual((step, level(window.before_pane)), (step, only))
+            self.assertTrue(window.after_column.isHidden())
+        self.assertEqual(window.before_caption.text(), "Not changed, matching is off")
         window.pick_step("merge")
         self.assertEqual(level(window.after_pane), 10)
         window.step_previews.drop(0, "enhance")            # it ran, but its picture is gone: say so, don't guess
@@ -281,14 +283,15 @@ class StepTests(unittest.TestCase):
         window = MainWindow()
         self.addCleanup(window.close)
         for step, widgets in {
-                "exposures": [window.half_size], "merge": [window.align], "straighten": [window.straighten],
-                "colour": [window.contrast, window.saturation, window.edit_all_button, window.suggestion_button],
-                "scene": [window.scene_button], "match": [window.tone_sync], "export": [window.web_export],
-                "sky": [window.replace_skies, window.lighting, window.batch_gallery, window.sky_gallery,
+                "merge": [window.align, window.half_size], "straighten": [window.straighten],
+                "colour": [window.contrast, window.saturation, window.suggestion_button],
+                "scene": [window.scene_box], "match": [window.tone_sync], "export": [window.web_export],
+                "sky": [window.replace_skies, window.lighting, window.sky_gallery,
                         window.sky_button, window.photo_button, window.choose_sky_button, window.save_sky_button]}.items():
             for widget in widgets:
                 self.assertTrue(window.panel.pages[step].isAncestorOf(widget), (step, widget))
             window.pick_step(step)
+            self.assertEqual(window.panel.scope.isHidden(), step not in ("colour", "export"))
             self.assertEqual([name for name, page in window.panel.pages.items() if not page.isHidden()], [step])
 
 

@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from ui.style import T, sized
-from ui.widgets import AiTag, draw_ai_tag, icon_pixmap
+from ui.widgets import AiTag, ElidedLabel, draw_ai_tag, icon_pixmap
 from ui.work_page import Histogram, Panel, Section
 
 
@@ -69,18 +69,17 @@ class Photo:
     adjusted: list = field(default_factory=list)    # [(name, value)]: brightness, warmth, shadows, if not 0
     scene: str = ""                                 # "Kitchen 97%"
     outdoors: object = None                         # the answer the sky step used: True, False, None
-    sizes: str = ""                                 # real pixel sizes of the first and the finished photo
+    sizes: tuple = ()                               # real sizes of the first and the finished photo: "2268 × 4032"
     output: str = ""
     web: str = ""                                   # name of the web copy, if it is on disk
     web_facts: list = field(default_factory=list)   # [(name, value)], read from the web copy itself
-    row: str = ""                                   # what an earlier session saved about it
 
 
 @dataclass
 class Told:
     status: str                 # none, running, waiting, done, idle (ran or was off, changed nothing), failed, earlier
     result: str                 # a few words
-    facts: list = field(default_factory=list)       # [(name, value)]
+    facts: list = field(default_factory=list)       # [(name, value)], or (name, value, full text shown on hover)
 
     @property
     def dimmed(self):
@@ -108,6 +107,21 @@ def changed(step_id, report):
 def _seconds(steps, step):
     times = [steps[r]["secs"] for r in step.reports if steps[r]["secs"] is not None]
     return [("Time", f"{sum(times):.1f} s")] if times else []
+
+
+def _scene(text):
+    """"Other 64%" as two facts; a scene corrected by the user has no percentage."""
+    kind, _, share = text.rpartition(" ")
+    return [("Kind of photo", kind), ("Confidence", share)] if share.endswith("%") else [("Kind of photo", text)]
+
+
+def _files(photo):
+    """What Export left on disk."""
+    facts = [("Finished size", photo.sizes[1])] if photo.sizes else []
+    facts.append(("File", photo.output, photo.output))
+    if photo.web:
+        facts.append(("Web copy", photo.web, photo.web))
+    return facts + photo.web_facts
 
 
 def _words(step_id, note, photo):
@@ -143,9 +157,12 @@ def tell(step_id, photo):
         status = "running"                              # lined up, not merged yet
     facts = []
     if step_id == "exposures":
-        facts = [(label, name) for label, name in photo.frames]
+        facts = [(*(label.split(" · ", 1) if " · " in label else (label, name)), name) for label, name in photo.frames]
+        facts = [(role, value.replace(" ISO", ", ISO "), name) for role, value, name in facts]
+        if photo.sizes:
+            facts.append(("Size", photo.sizes[0]))
         if status == "done":
-            facts += [("Read", note)] + _seconds(photo.steps, step)
+            facts += _seconds(photo.steps, step)
         if status in ("running", "failed"):
             return Told(status, first_upper(note) or "Reading", facts)
         return Told("done", "Single photo" if count == 1 else f"{count} exposures", facts)
@@ -153,8 +170,7 @@ def tell(step_id, photo):
         if photo.quality is None:
             return Told("running", "Checking")
         verdict, reasons = photo.quality
-        facts = [("Result", {"ok": "Passed", "warn": "Warning", "reject": "Rejected, not processed"}[verdict])]
-        facts += [("Found", reason) for reason in reasons]
+        facts = [("Focus and files", {"ok": "Passed", "warn": "Warning", "reject": "Rejected, not processed"}[verdict])]
         if photo.ev_spread is not None:
             facts.append(("Exposure range", f"{photo.ev_spread:g} stops"))
         if status in ("done", "failed", "running") and note:
@@ -169,13 +185,12 @@ def tell(step_id, photo):
         if not photo.earlier:
             return Told("none", NOT_RUN)
         if step_id == "scene" and photo.scene:
-            return Told("earlier", photo.scene, [("Scene", photo.scene)])
+            return Told("earlier", photo.scene, _scene(photo.scene))
         if step_id == "colour" and photo.sliders:
-            return Told("earlier", _words("colour", "", photo), [("Contrast", f"{photo.sliders[0]:.1f}"),
-                                                                 ("Colour", f"{photo.sliders[1]:.2f}"), *photo.adjusted])
-        facts = [("Saved result", photo.row)] if photo.row and step_id == "merge" else []
+            return Told("earlier", _words("colour", "", photo), [("File", photo.output, photo.output)])
+        facts = []
         if step_id == "export":
-            facts = [("Photo", photo.output)] + ([("Web copy", photo.web)] if photo.web else []) + photo.web_facts
+            facts = _files(photo)
             return Told("earlier", "Web copy saved" if photo.web else NO_PREVIEW, facts)
         return Told("earlier", NO_PREVIEW, facts)
 
@@ -189,29 +204,30 @@ def tell(step_id, photo):
         return Told("failed", f"Failed: {note}", [("Problem", first_upper(note))])
     if status == "skipped":
         words = {"off": "Off", "couldn't classify": "Couldn't classify"}.get(note, first_upper(note) or "Skipped")
-        return Told("idle", words, [("Result", words)])
+        facts = [("Matching", words), ("Needs", "3 similar photos")] if step_id == "match" else [("Result", words)]
+        return Told("idle", words, facts)
 
     words = _words(step_id, note, photo)
     if step_id == "merge":
         align = photo.steps["align"]
-        facts = [("Merged", first_upper(note)), ("Lined up", first_upper(align["note"]) or align["status"])]
-        facts += [("Warning", first_upper(w)) for w in photo.warnings]
+        lined_up = "Yes" if align["note"] == "frames line up" else first_upper(align["note"]) or align["status"]
+        facts = [("Merged", first_upper(note).removesuffix(" merged")), ("Frames lined up", lined_up)]
     elif step_id == "colour" and photo.sliders:
-        facts = [("Contrast", f"{photo.sliders[0]:.1f}"), ("Colour", f"{photo.sliders[1]:.2f}"),
-                 *photo.adjusted, ("Saved as", note)]
+        facts = [("File", note, note)]
     elif step_id == "scene":
-        facts = [("Scene", photo.scene or words),
+        facts = [*_scene(photo.scene or words),
                  ("For the sky", {True: "Outdoors", False: "Indoors", None: "Unsure, so left alone"}[photo.outdoors])]
     elif step_id == "export":
-        facts = [("Photo", photo.output)] + ([("Web copy", photo.web)] if photo.web else []) + photo.web_facts
+        facts = _files(photo)
         if not photo.web or "without" in note:
             facts.append(("Result", first_upper(note)))
-        if photo.sizes:
-            facts.append(("Full photo", photo.sizes))
     else:
-        facts = [("Result", words)]
+        name = {"sky": "Sky", "match": "Matching"}.get(step_id, "Result")
+        facts = [("Turned", words[7:])] if words.startswith("Turned ") else [(name, words)]
+        if words == "Sky replaced":
+            facts = [("Sky", "Replaced")]
         if step_id == "sky" and changed("sky", reports[0]) and not note.startswith("sky replaced"):
-            facts, words = [("Result", "Sky replaced"), ("Look at", note)], "Sky replaced, check the light"
+            facts, words = [("Sky", "Replaced"), ("Look at", note)], "Sky replaced, check the light"
     facts += _seconds(photo.steps, step)
     works = step_id == "scene" or changed(step_id, reports[-1])
     return Told("done" if works else "idle", words, facts)
@@ -361,6 +377,10 @@ class StepPanel(Panel):
         column.addWidget(self.note)
 
         self.settings, self.result = Section("Settings"), Section("Result")
+        self.scope = QWidget()                      # whose values these are: one photo's or the shoot's
+        QHBoxLayout(self.scope).setContentsMargins(0, 0, 0, 0)
+        self.scope.layout().setSpacing(2)
+        self.settings.aside.addWidget(self.scope)
         self.pages, self.feet = {}, {}
         foot = QHBoxLayout()
         foot.setContentsMargins(10, 10, 10, 10)
@@ -379,7 +399,7 @@ class StepPanel(Panel):
         self._grid = QGridLayout(facts)
         self._grid.setContentsMargins(0, 0, 0, 0)
         self._grid.setHorizontalSpacing(14)
-        self._grid.setVerticalSpacing(9)
+        self._grid.setVerticalSpacing(11)
         self._grid.setColumnStretch(1, 1)
         self.result.box.addWidget(facts)
         self.result.box.addWidget(message)
@@ -416,6 +436,7 @@ class StepPanel(Panel):
             page.setVisible(name == step_id)
             self.feet[name].setVisible(name == step_id and self.feet[name].layout().count() > 0)
         self.settings.setVisible(self.pages[step_id].layout().count() > 0)
+        self.scope.setVisible(step_id in ("colour", "export"))
         facts = told.facts or [("Result", told.result)]
         if facts == self._facts:
             return
@@ -424,13 +445,15 @@ class StepPanel(Panel):
             widget = self._grid.takeAt(0).widget()
             widget.hide()
             widget.deleteLater()
-        for row, (name, value) in enumerate(facts):
-            # A break is allowed after "_" and ".", so a long file name can wrap.
-            label, text = QLabel(name), QLabel(value.replace("_", "_\u200b").replace(".", ".\u200b"))
+        for row, (name, value, *full) in enumerate(facts):
+            label, text = QLabel(name), ElidedLabel(value) if full else QLabel(value)
             label.setObjectName("FactName")
             text.setObjectName("FactValue")
-            text.setWordWrap(True)
-            text.setMinimumWidth(60)
+            if full:                                # a file name: shortened, in full on hover
+                text.setToolTip(full[0])
+            else:
+                text.setWordWrap(True)
+                text.setMinimumWidth(60)
             text.setAlignment(Qt.AlignRight | Qt.AlignTop)
             self._grid.addWidget(label, row, 0, Qt.AlignTop)
             self._grid.addWidget(text, row, 1)

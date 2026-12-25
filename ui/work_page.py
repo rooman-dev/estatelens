@@ -227,6 +227,10 @@ class Section(QFrame):
         super().__init__()
         self.setObjectName("Section")
         self.head, self.body = _SectionHead(title), QWidget()
+        self.aside = QHBoxLayout(self.head)         # at the right end of the heading
+        self.aside.setContentsMargins(120, 0, 8, 0)
+        self.aside.setSpacing(4)
+        self.aside.addStretch(1)
         self.box = QVBoxLayout(self.body)
         self.box.setContentsMargins(13, 0, 13, 12)
         self.box.setSpacing(8)

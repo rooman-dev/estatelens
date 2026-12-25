@@ -25,7 +25,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QAbstractButton, QCheckBox, QFrame, QLabel, QListWidget, QProgressBar, QPushButton,
+    QAbstractButton, QCheckBox, QComboBox, QFrame, QLabel, QListWidget, QProgressBar, QPushButton,
     QSizePolicy, QSlider, QStyle, QStyledItemDelegate, QStyleOptionSlider, QToolTip, QWidget,
 )
 
@@ -455,6 +455,35 @@ class Slider(QSlider):
         p.drawRoundedRect(knob.adjusted(-4, -3, 4, 3), 6, 6)
         p.setBrush(QColor(T.ACCENT))
         p.drawRoundedRect(knob, 4, 4)
+
+
+class PickBox(QComboBox):
+    """A list to pick from, closed. The mouse wheel scrolls the panel instead of changing it."""
+
+    def __init__(self):
+        super().__init__()
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setMinimumWidth(80)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        area = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        p.setPen(QPen(QColor(T.ACCENT), 1) if self.hasFocus() else Qt.NoPen)
+        p.setBrush(QColor(T.HOVER if self.isEnabled() and self.underMouse() else T.RAISED))
+        p.drawRoundedRect(area, T.RADIUS, T.RADIUS)
+        p.setPen(QColor(T.TEXT if self.isEnabled() else T.TEXT_OFF))
+        room = area.adjusted(13, 0, -34, 0)
+        text = self.currentText() if self.currentIndex() >= 0 else self.placeholderText()
+        p.drawText(room, Qt.AlignLeft | Qt.AlignVCenter, self.fontMetrics().elidedText(text, Qt.ElideRight, int(room.width())))
+        p.setPen(QPen(p.pen().color(), 1.7, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        x, y = area.right() - 17, area.center().y()
+        p.drawPolyline([QPointF(x - 4.5, y - 2), QPointF(x, y + 2.5), QPointF(x + 4.5, y - 2)])
 
 
 # --- buttons and tabs that move ---------------------------------------------------

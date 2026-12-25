@@ -160,6 +160,8 @@ QListWidget {{ background: transparent; border: none; outline: none; }}
 QLabel#PreviewImageLabel {{ background: transparent; border: none; color: {T.TEXT_2}; }}
 #Section {{ background-color: {T.SECTION}; border-radius: {T.RADIUS}px; }}
 
+#Suggestion {{ background-color: {T.PANEL}; border-radius: {T.RADIUS}px; }}
+
 /* ---------- Buttons ---------- */
 QPushButton {{
     background-color: {T.RAISED};
@@ -174,9 +176,6 @@ QPushButton:hover {{ background-color: {T.HOVER}; }}
 QPushButton:pressed {{ background-color: {T.PRESSED}; }}
 QPushButton:focus {{ border: 1px solid {T.ACCENT}; }}
 QPushButton:disabled {{ color: {T.TEXT_OFF}; }}
-QPushButton[role="choice"] {{ padding: 3px 4px; font-size: {_SMALL}; }}
-QPushButton[role="choice"]:checked {{ background: {T.ACCENT}; color: {T.ACCENT_INK}; }}
-QPushButton[role="choice"]:checked:disabled {{ background: {T.HOVER}; color: {T.TEXT_2}; }}
 
 /* ---------- Number and choice boxes ---------- */
 QSpinBox, QComboBox {{
@@ -191,6 +190,16 @@ QSpinBox, QComboBox {{
 QSpinBox:hover, QComboBox:hover {{ background-color: {T.HOVER}; }}
 QSpinBox:focus, QComboBox:focus {{ border: 1px solid {T.ACCENT}; }}
 QSpinBox:disabled, QComboBox:disabled {{ color: {T.TEXT_OFF}; }}
+
+QComboBox QAbstractItemView {{
+    background-color: {T.RAISED};
+    border: 1px solid {T.HOVER};
+    padding: 4px;
+    outline: none;
+    selection-background-color: {T.HOVER};
+    selection-color: {T.TEXT};
+}}
+QComboBox QAbstractItemView::item {{ min-height: 30px; padding-left: 6px; }}
 
 /* ---------- Sliders: only their measures, ui.widgets.Slider paints them ---------- */
 QSlider {{ min-height: 24px; }}
