@@ -1,0 +1,190 @@
+"""Values set by hand: which steps run again, what is saved, and what a failure leaves behind."""
+
+import json
+import os
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from core import manual
+from core.image_io import WriteError
+from core.staged import StagedOutput
+from tests.test_honest_failures import FULL, RunTests as _RunTests
+from ui.main_window import MainWindow
+
+
+class ValueTests(unittest.TestCase):
+    def test_a_photo_without_manual_values_gets_the_shoots(self):
+        shoot = manual.defaults()
+        shoot["colour"]["clahe_clip"] = 2.0
+        self.assertEqual(manual.effective(shoot)["colour"]["clahe_clip"], 2.0)
+        own = manual.effective(shoot, {"colour": {**shoot["colour"], "clahe_clip": 1.2}})
+        self.assertEqual(own["colour"]["clahe_clip"], 1.2)
+        self.assertEqual(shoot["colour"]["clahe_clip"], 2.0)
+
+    def test_the_earliest_changed_step_decides(self):
+        old = manual.effective(manual.defaults())
+        self.assertIsNone(manual.first_change(old, manual.effective(manual.defaults())))
+        new = manual.copy(old)
+        new["colour"]["saturation"] = 1.5
+        self.assertEqual(manual.first_change(old, new), "colour")
+        new["straighten"]["angle"] = 2.0
+        self.assertEqual(manual.first_change(old, new), "straighten")
+
+    def test_saved_options_read_back(self):
+        shoot = manual.defaults()
+        shoot["colour"]["saturation"] = 1.4
+        self.assertEqual(manual.shoot_values(manual.shoot_options(shoot)), shoot)
+        self.assertEqual(manual.shoot_values({}), manual.defaults())
+
+
+class StagedOutputTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.out = self.dir / "a.jpg"
+        for name in ("a.jpg", "extras/a_nosky.jpg", "web/a_web.jpg"):
+            (self.dir / name).parent.mkdir(exist_ok=True)
+            (self.dir / name).write_text("old " + name)
+
+    def files(self):
+        return {p.relative_to(self.dir).as_posix(): p.read_text() for p in self.dir.rglob("*") if p.is_file()}
+
+    def test_commit_replaces_all_files_and_removes_what_is_out_of_date(self):
+        with StagedOutput(self.out) as stage:
+            stage.path.write_text("new")
+            (stage.folder / "web").mkdir()
+            (stage.folder / "web" / "a_web.jpg").write_text("new web")
+            stage.commit()
+        self.assertEqual(self.files(), {"a.jpg": "new", "web/a_web.jpg": "new web"})
+
+    def test_without_commit_nothing_changes(self):
+        before = self.files()
+        with self.assertRaises(ValueError), StagedOutput(self.out) as stage:
+            stage.path.write_text("new")
+            raise ValueError
+        self.assertEqual(self.files(), before)
+
+    def test_a_file_that_cannot_be_replaced_puts_the_others_back(self):
+        before, real = self.files(), os.replace
+
+        def locked(source, target):
+            if Path(target) == self.out and Path(source).name == "a.jpg":
+                raise PermissionError("in use")
+            real(source, target)
+        with StagedOutput(self.out) as stage:
+            stage.path.write_text("new")
+            (stage.folder / "web").mkdir()
+            (stage.folder / "web" / "a_web.jpg").write_text("new web")
+            with mock.patch("core.staged.os.replace", side_effect=locked), self.assertRaises(WriteError):
+                stage.commit()
+        self.assertEqual(self.files(), before)
+
+
+class ManualRunTests(_RunTests):
+    """In the window, on tiny photos, with the sky and web steps replaced by stand-ins."""
+
+    def change(self, index, control, value):
+        w = self.window
+        w.list.setCurrentItem(w.bracket_items[index])
+        control.setValue(value)
+        w._post_timer.stop()
+        w.reprocess_selected()
+        self.settle()
+
+    def reopen_same(self, choice=None):
+        self.window.close()
+        self.window = MainWindow()
+        self.addCleanup(self.window.close)
+        self.window.ask_resume = mock.Mock(return_value=choice)
+        self.window._ignore_clicks_until = 0.0
+        self.window.set_input(self.dir)
+        self.wait()
+        self.wait()
+        return self.window
+
+    def saved(self, i):
+        return json.loads(self.jobs()[i]["settings"])["manual"]
+
+    def test_only_the_changed_photo_and_only_its_later_steps_run_again(self):
+        self.scan(2)
+        self.process()
+        first, second = (self.window.results[i][1] for i in range(2))
+        before = first.read_bytes(), second.read_bytes()
+        with mock.patch("ui.main_window.fuse_to_image", side_effect=AssertionError("merged again")):
+            self.change(0, self.window.contrast, 300)
+        self.assertNotEqual(first.read_bytes(), before[0])
+        self.assertEqual(second.read_bytes(), before[1])
+        self.assertEqual(self.saved(0)["colour"]["clahe_clip"], 3.0)
+        self.assertEqual(self.saved(1), {})
+        self.assertNotIn("Updating", self.window.bracket_items[0].text())
+
+    def test_a_failed_later_step_keeps_the_old_file_and_values(self):
+        self.scan(1)
+        self.process()
+        w, out = self.window, self.window.results[0][1]
+        before, row = out.read_bytes(), w.bracket_items[0].text()
+        for cached in (True, False):
+            with self.subTest(cached=cached):
+                if not cached:
+                    w._fused_cache.clear()
+                self.web.side_effect = FULL
+                self.change(0, w.contrast, 300)
+                self.web.side_effect = None
+                self.assertEqual(out.read_bytes(), before)
+                self.assertEqual(w.post_settings(0), (1.5, 1.1))
+                self.assertIn(f"{row} · adjustment not applied", w.bracket_items[0].text())
+                self.assertEqual(self.saved(0), {})
+                self.assertEqual(list(out.parent.glob(".update_*")), [])
+
+    def test_a_finished_shoot_reopens_as_done_with_its_values(self):
+        self.scan(2)
+        self.process()
+        self.change(1, self.window.contrast, 300)
+        w = self.reopen_same()
+        w.ask_resume.assert_not_called()
+        self.assertEqual([self.state(i) for i in range(2)], ["done", "done"])
+        self.assertEqual(w.count_label.text(), "2 of 2 photos finished")
+        self.assertEqual([w.post_settings(i)[0] for i in range(2)], [1.5, 3.0])
+        out = w.results[0][1]
+        w.close()
+        out.unlink()                                    # one file is gone: that photo is not done
+        w = self.reopen_same()
+        w.ask_resume.assert_called_once()
+        self.assertEqual(self.state(0), "ready")
+
+    def test_start_over_and_process_keep_manual_values(self):
+        self.scan(2)
+        self.change(0, self.window.contrast, 250)       # before it is processed
+        self.assertEqual(self.window.results, {})
+        self.process()
+        self.assertEqual(self.saved(0)["colour"]["clahe_clip"], 2.5)
+        made = self.window.results[0][1].read_bytes()
+        self.assertEqual(self.process(), ["done", "done"])
+        self.assertEqual(self.window.results[0][1].read_bytes(), made)
+        self.assertEqual((self.saved(0)["colour"]["clahe_clip"], self.saved(1)), (2.5, {}))
+
+    def test_resume_uses_the_manual_value_of_a_waiting_photo(self):
+        self.cancel_after_one()
+        self.change(2, self.window.contrast, 300)       # still waiting: saved with its job
+        self.assertEqual(self.saved(2)["colour"]["clahe_clip"], 3.0)
+        used = []
+        from ui.main_window import enhance_and_save
+        self.patch("ui.main_window.enhance_and_save",
+                   side_effect=lambda image, out, *a: used.append(a) or enhance_and_save(image, out, *a))
+        self.reopen_same("resume")
+        self.assertEqual(used, [(2.1, 1.1), (3.0, 1.1)])
+
+
+for _name in dir(_RunTests):                            # the shared fixture's own tests run in their own file
+    if _name.startswith("test_") and _name not in vars(ManualRunTests):
+        setattr(ManualRunTests, _name, None)
+del _RunTests
+
+
+if __name__ == "__main__":
+    unittest.main()
