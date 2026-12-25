@@ -16,6 +16,7 @@ import numpy as np
 from core import manual, truevertical
 from core.image_io import WriteError
 from core.staged import StagedOutput
+from processing import datashield
 from processing.adjust import adjust
 from tests.test_honest_failures import FULL, RunTests as _RunTests
 from ui.main_window import MainWindow
@@ -291,6 +292,63 @@ class ManualRunTests(_RunTests):
             w.contrast.setSliderDown(False)
             learned.assert_called_once()
             self.assertEqual(learned.call_args.args[1:], ("clahe_clip", 1.5, 2.0))
+
+    def test_an_export_change_makes_only_the_web_copy(self):
+        self.scan(1)
+        self.process()
+        w, out = self.window, self.window.results[0][1]
+        self.assertEqual(self.web.call_args.kwargs, {})             # nothing changed: the usual web copy
+        before = out.read_bytes()
+        w._fused_cache.clear()                                      # as after reopening the shoot
+        w.list.setCurrentItem(w.bracket_items[0])
+        w.pick_step("export")
+        for press, wanted in (
+                (w.web_size.buttons[1600], {"max_long_edge": 1600, "quality": 85, "keep_gps": False}),
+                (w.web_size.buttons[0], {"max_long_edge": None, "quality": 85, "keep_gps": False}),
+                (w.keep_gps.switch, {"max_long_edge": None, "quality": 85, "keep_gps": True})):
+            self.web.reset_mock()
+            with mock.patch("ui.main_window.colour_and_save", side_effect=AssertionError("made again")), \
+                    mock.patch("ui.main_window.fuse_to_image", side_effect=AssertionError("merged again")):
+                press.click()
+                w._post_timer.stop()
+                w.reprocess_selected()
+                self.settle()
+            self.web.assert_called_once()
+            self.assertEqual(self.web.call_args.kwargs, wanted)
+        self.assertEqual(out.read_bytes(), before)
+        self.assertFalse(w.keep_gps.warning.isHidden())
+        self.assertEqual(w.keep_gps.warning.text(), "Location will stay in the photo")
+        self.assertIn("web ✓", w.bracket_items[0].text())
+        self.assertEqual(self.saved(0)["export"], {"web_size": 0, "web_quality": 85, "keep_gps": True})
+        self.change(0, w.contrast, 300)                             # a later change keeps the choice
+        self.assertEqual(self.web.call_args.kwargs, wanted)
+        w = self.reopen_same()
+        w.list.setCurrentItem(w.bracket_items[0])
+        self.assertEqual((w.web_size.value, w.keep_gps.value), (0, True))
+
+    def test_a_failed_export_keeps_the_old_web_copy(self):
+        self.scan(1)
+        self.process()
+        w, out = self.window, self.window.results[0][1]
+        web = datashield.web_path(out)
+        web.parent.mkdir(exist_ok=True)
+        web.write_bytes(b"the old copy")
+        self.web.side_effect = FULL
+        self.change(0, w.web_quality.slider, 70)
+        self.assertEqual(web.read_bytes(), b"the old copy")
+        self.assertEqual(w.values(0)["export"]["web_quality"], 85)
+        self.assertIn("adjustment not applied", w.bracket_items[0].text())
+
+    def test_no_web_copy_is_made_while_web_export_is_off(self):
+        self.scan(1)
+        self.window.web_export.setChecked(False)
+        self.process()
+        w = self.window
+        self.web.reset_mock()
+        self.assertFalse(w.web_quality.slider.isEnabled())
+        self.change(0, w.web_quality.slider, 70)
+        self.web.assert_not_called()
+        self.assertEqual(self.saved(0)["export"]["web_quality"], 70)
 
     def test_dragging_shows_a_quick_preview_and_writes_nothing(self):
         self.scan(1)

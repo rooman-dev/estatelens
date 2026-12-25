@@ -10,7 +10,7 @@ import json
 from core.prototype import CLAHE_CLIP, SATURATION
 
 COLOUR = {"clahe_clip": CLAHE_CLIP, "saturation": SATURATION, "brightness": 0, "warmth": 0, "shadows": 0}
-EXPORT = {}
+EXPORT = {"web_size": 2048, "web_quality": 85, "keep_gps": False}      # web_size 0: full size
 ORDER = ("straighten", "colour", "export")
 
 
@@ -35,6 +35,14 @@ def effective(shoot, by_hand=None):
     return {"straighten": {"angle": None, **by_hand.get("straighten", {})},
             "colour": {**shoot["colour"], **by_hand.get("colour", {})},
             "export": {**shoot["export"], **by_hand.get("export", {})}}
+
+
+def web_options(export):
+    """The Export values as datashield.web_step() takes them. Nothing at the defaults: they are its own."""
+    if export == EXPORT:
+        return {}
+    return {"max_long_edge": export["web_size"] or None, "quality": export["web_quality"],
+            "keep_gps": export["keep_gps"]}
 
 
 def first_change(old, new):

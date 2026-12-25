@@ -407,7 +407,8 @@ def scene_group(exterior, confidence):
 def tone_step(items, web_export=False, strength=DEFAULT_STRENGTH, db_path=None, quality=95):
     """Pipeline step after a whole shoot is processed: match tone within each group of outputs.
 
-    items: [{"name", "out_path", "source_path", "group"}], one per written output; the
+    items: [{"name", "out_path", "source_path", "group"}], one per written output, and "web" with
+           options for datashield.web_step() if they are not the usual ones; the
            group is "interior" / "exterior" (matched separately).
     Corrected outputs: the previous file moves to untoned_path(out) and out gets the
     corrected image; with web_export the web copy is re-exported from it. Others are
@@ -454,7 +455,7 @@ def tone_step(items, web_export=False, strength=DEFAULT_STRENGTH, db_path=None, 
                     if web_export:
                         corrected = imread_any(item["out_path"], cv2.IMREAD_COLOR)
                         datashield.web_step(cv2.cvtColor(corrected, cv2.COLOR_BGR2RGB),
-                                            item["source_path"], item["out_path"])
+                                            item["source_path"], item["out_path"], **item.get("web", {}))
         for item, report in zip(group_items, reports):
             if report.status != "corrected":
                 remove_untoned(item["out_path"])

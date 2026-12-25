@@ -414,13 +414,16 @@ def web_path(out_path):
     return out_path.parent / WEB_DIR / f"{out_path.stem}_web.jpg"
 
 
-def web_step(rgb, source_path, out_path):
+def web_step(rgb, source_path, out_path, max_long_edge=DEFAULT_MAX_LONG_EDGE, quality=DEFAULT_QUALITY,
+             keep_gps=False):
     """Last pipeline step: export the final RGB image as a web-ready JPEG next to `out_path`.
 
-    `source_path` is the frame whose camera metadata is copied (GPS removed); the
-    pipeline passes the bracket's normal exposure. Returns the ExportResult.
+    `source_path` is the frame whose camera metadata is copied (GPS removed unless `keep_gps`);
+    the pipeline passes the bracket's normal exposure. `max_long_edge` None keeps the full size.
+    Returns the ExportResult.
     """
-    return export_image(rgb, source_path, web_path(out_path))
+    return export_image(rgb, source_path, web_path(out_path), max_long_edge or max(rgb.shape[:2]), quality,
+                        keep_gps=keep_gps)
 
 
 def remove_web(out_path):

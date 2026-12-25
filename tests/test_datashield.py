@@ -42,6 +42,18 @@ class WebExportTests(unittest.TestCase):
             self.assertEqual(cv2.imread(str(D.web_path(Path(d) / "house_fused.jpg"))).shape[:2], (1365, 2048))
             self.assertEqual(result.quality, D.DEFAULT_QUALITY)
 
+    def test_size_and_quality_can_be_chosen(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, out = Path(d) / "src.jpg", Path(d) / "house_fused.jpg"
+            cv2.imwrite(str(src), photo())
+            image = np.random.default_rng(1).integers(0, 255, (2000, 3000, 3), np.uint8)
+            sizes = []
+            for edge, quality, expected in ((1600, 85, (1600, 1067)), (None, 85, (3000, 2000)), (1600, 60, (1600, 1067))):
+                result = D.web_step(image, src, out, max_long_edge=edge, quality=quality)
+                self.assertEqual((result.width, result.height, result.quality), (*expected, quality))
+                sizes.append(result.bytes)
+            self.assertLess(sizes[2], sizes[0])
+
     def test_small_image_is_never_enlarged(self):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d) / "src.jpg"

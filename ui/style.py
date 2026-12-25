@@ -134,6 +134,10 @@ QLabel#HelpText {{
     color: {T.TEXT_3};
     font-size: 12px;
 }}
+QLabel#WarningText {{
+    color: {T.WARNING};
+    font-size: 12px;
+}}
 QLabel#ValueLabel {{
     color: {T.ACCENT_TEXT};
     font-size: 12px;
@@ -213,6 +217,9 @@ QPushButton:disabled {{
     color: {T.TEXT_OFF};
     border: 1px solid {T.BORDER};
 }}
+QPushButton[role="choice"] {{ padding: 6px 4px; }}
+QPushButton[role="choice"]:checked {{ background: {T.TEXT}; color: {T.CANVAS}; border-color: {T.TEXT}; }}
+QPushButton[role="choice"]:checked:disabled {{ background: {T.BORDER}; color: {T.TEXT_2}; border-color: {T.BORDER}; }}
 QPushButton[role="tool"] {{
     text-align: left;
     padding: 7px 10px;

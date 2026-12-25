@@ -46,7 +46,7 @@ STEPS = (
          "Replaces dull skies", ("sky",), ai=True),
     Step("match", "Match", "ToneSync", "Evens out brightness and colour across the shoot.",
          "Evens out the whole shoot", ("tone",)),
-    Step("export", "Export", "DataShield", "Saves a web copy without the GPS location.",
+    Step("export", "Export", "DataShield", "Saves a copy for the web, with the size and quality you choose.",
          "Saves a copy for the web", ("web",)),
 )
 BY_ID = {step.id: step for step in STEPS}
@@ -73,6 +73,7 @@ class Photo:
     sizes: str = ""                                 # real pixel sizes of the first and the finished photo
     output: str = ""
     web: str = ""                                   # name of the web copy, if it is on disk
+    web_facts: list = field(default_factory=list)   # [(name, value)], read from the web copy itself
     row: str = ""                                   # what an earlier session saved about it
 
 
@@ -175,7 +176,7 @@ def tell(step_id, photo):
                                                                  ("Colour", f"{photo.sliders[1]:.2f}"), *photo.adjusted])
         facts = [("Saved result", photo.row)] if photo.row and step_id == "merge" else []
         if step_id == "export":
-            facts = [("Photo", photo.output)] + ([("Web copy", photo.web)] if photo.web else [])
+            facts = [("Photo", photo.output)] + ([("Web copy", photo.web)] if photo.web else []) + photo.web_facts
             return Told("earlier", "Web copy saved" if photo.web else NO_PREVIEW, facts)
         return Told("earlier", NO_PREVIEW, facts)
 
@@ -203,9 +204,11 @@ def tell(step_id, photo):
         facts = [("Scene", photo.scene or words),
                  ("For the sky", {True: "Outdoors", False: "Indoors", None: "Unsure, so left alone"}[photo.outdoors])]
     elif step_id == "export":
-        facts = [("Photo", photo.output)] + ([("Web copy", photo.web)] if photo.web else []) + [("Result", first_upper(note))]
+        facts = [("Photo", photo.output)] + ([("Web copy", photo.web)] if photo.web else []) + photo.web_facts
+        if not photo.web or "without" in note:
+            facts.append(("Result", first_upper(note)))
         if photo.sizes:
-            facts.append(("Size", photo.sizes))
+            facts.append(("Full photo", photo.sizes))
     else:
         facts = [("Result", words)]
         if step_id == "sky" and changed("sky", reports[0]) and not note.startswith("sky replaced"):

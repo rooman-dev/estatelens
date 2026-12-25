@@ -19,9 +19,10 @@ Apply button; nothing moves on its own. Releasing a slider logs the value agains
 global default. Brackets that aren't classified (not fused yet, or classification
 failed) get no suggestion and log nothing.
 
-The sliders edit one of two things. With a finished bracket selected they show and change
-that bracket's own values (_bracket_sliders). Otherwise they show and change the batch
-values (_batch_sliders), which the next Process uses for every bracket.
+The controls of Straighten, Colour and Export (self.controls) edit one of two things. With a
+photo selected they show and change that photo's own values (_manual). Otherwise they show and
+change the values of the shoot (_shoot), which the next Process uses for every photo without
+its own. A finished photo is made again from the first step whose value changed (PostWorker).
 
 AeroSwap sky replacement (processing/aeroswap.py) is part of Process when
 "Replace skies" is ticked (the default): after each output is written, a photo
@@ -47,6 +48,7 @@ from collections import OrderedDict
 from contextlib import closing
 from copy import deepcopy
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
@@ -81,7 +83,7 @@ from ui.compare import CompareDialog, line_up
 from ui.zoom import Zoom
 from ui.sky_gallery import SkyGallery
 from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
-from ui.manual_controls import Control
+from ui.manual_controls import Choice, Control, Removal
 from ui.motion import Toast, Tween, fade_window_in
 from ui.start_page import RecentSignals, RecentTask, StartPage, shoot_name
 from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_preview, to_array, to_qimage
@@ -496,9 +498,9 @@ class SceneCorrectionWorker(QObject):
     finished = Signal()
 
     def __init__(self, index, label, paths, replace_sky=True, web_export=True,
-                 sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH, previews=None):
+                 sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH, previews=None, web=None):
         super().__init__()
-        self.index, self.label = index, label
+        self.index, self.label, self.web = index, label, web or {}      # web: options for web_step()
         self.previews = previews
         self.source, self.output = paths
         self.replace_sky, self.web_export = replace_sky, web_export
@@ -523,7 +525,8 @@ class SceneCorrectionWorker(QObject):
         web = self.web_export or datashield.web_path(self.output).exists()
         errors = []
         note, _final = finish_output(read_rgb(self.output), self.output, self.source, True, web, self.report,
-                                     errors, self.sky_path, self.strength, exterior=True, preview=self.keep)
+                                     errors, self.sky_path, self.strength, exterior=True, preview=self.keep,
+                                     web=self.web)
         if untoned:     # finish_output drops that copy: it has no new sky
             self.report("tone", "done", "matched before the scene was corrected")
             if self.previews is not None:
@@ -547,7 +550,7 @@ class SceneCorrectionWorker(QObject):
                     # Restore the actual pre-sky bytes, including after a tone pass.
                     web = datashield.web_path(self.output).exists()
                     if web:
-                        datashield.web_step(read_rgb(original), self.source, self.output)
+                        datashield.web_step(read_rgb(original), self.source, self.output, **self.web)
                     tonesync.remove_untoned(self.output)
                     original.replace(self.output)
                     restored = True
@@ -770,6 +773,19 @@ def colour_and_save(image, path, colour):
     return enhance_and_save(image, path, colour["clahe_clip"], colour["saturation"])
 
 
+@lru_cache(maxsize=64)
+def web_copy_facts(path, _changed):
+    """[(name, value)] about a web copy, read from the file. `_changed`: its size and time, for the cache."""
+    size = QImageReader(str(path)).size()
+    try:
+        location = datashield.location_data(path)
+    except (OSError, ValueError):
+        return []
+    kb = Path(path).stat().st_size / 1024
+    return [("Web size", f"{size.width()} × {size.height()}, " + (f"{kb:.0f} KB" if kb < 1000 else f"{kb / 1024:.1f} MB")),
+            ("Location", "In the photo" if location else "Not in the photo")]
+
+
 def recognise(image, out_path):
     """SceneSense's answers for the straightened photo, or None for a photo it can't classify.
 
@@ -939,7 +955,7 @@ class FuseWorker(QObject):
                 out = self.destination(i)
                 tone_items.append({"name": out.stem, "out_path": out, "index": i,
                                    "source_path": Path(paths[len(paths)//2]),
-                                   "group": json.loads(row["settings"])["group"]})
+                                   "group": json.loads(row["settings"])["group"], "web": self.web_options(i)})
 
         for i in self.indices:
             bracket = self.brackets[i]
@@ -1056,7 +1072,8 @@ class FuseWorker(QObject):
                                              self.replace_sky, self.web_export, errors=errors,
                                              sky_path=self.sky_path, strength=self.strength, exterior=verdict,
                                              progress=lambda step, status, note, i=i: self.report(
-                                                 i, step, status, note), preview=preview)
+                                                 i, step, status, note), preview=preview,
+                                             web=self.web_options(i))
                 if stage:
                     try:
                         if errors:
@@ -1088,7 +1105,7 @@ class FuseWorker(QObject):
                                                confidence, bool(correction), turn.angle)
                 self.processed += 1
                 tone_items.append({"name": out_path.stem, "out_path": out_path, "source_path": middle_path,
-                                   "group": group, "index": i})
+                                   "group": group, "index": i, "web": self.web_options(i)})
                 self.bracket_done.emit(i, True, prefix + out_path.name + note, middle_path, out_path)
                 if errors:
                     self.problem_found.emit(i)
@@ -1129,13 +1146,17 @@ class FuseWorker(QObject):
         if stop:
             self.stopped.emit(stop)
 
+    def web_options(self, i):
+        return manual.web_options(manual.effective(self.shoot, self.by_hand.get(i))["export"])
+
     def space_needed(self):
         """Estimated bytes this run adds to the disk. Files from an earlier run are overwritten."""
         needed = 0
         for i in self.indices:
             bracket = self.brackets[i]
             out = self.destination(i)
-            needed += bracket_bytes(bracket, 1 + self.replace_sky + self.tone_sync, self.web_export,
+            full_web = self.web_export and self.web_options(i).get("max_long_edge", 1) is None
+            needed += bracket_bytes(bracket, 1 + self.replace_sky + self.tone_sync + full_web, self.web_export,
                                     self.settings.half_size)
             for old in (out, aeroswap.nosky_path(out), tonesync.untoned_path(out), datashield.web_path(out)):
                 if old.is_file():
@@ -1154,7 +1175,7 @@ class FuseWorker(QObject):
 
 class PostWorker(QObject):
     """Makes one finished photo again from `start` on: "straighten" from its cached merged image,
-    "colour" from the cached straightened one. The old files and previews are replaced only once
+    "colour" from the cached straightened one, "export" from the finished file. The old files and previews are replaced only once
     every step has worked."""
 
     done = Signal(int, object, float, str)  # index, after QImage (None: unchanged), seconds taken, error ("" if none)
@@ -1199,7 +1220,8 @@ class PostWorker(QObject):
         errors = []
         note, final = finish_output(enhanced, stage.path, self.source_path, self.replace_sky, self.web_export,
                                     errors=errors, sky_path=self.sky_path, strength=self.strength,
-                                    exterior=self.exterior, preview=self.keep, progress=self.report)
+                                    exterior=self.exterior, preview=self.keep, progress=self.report,
+                                    web=manual.web_options(self.values["export"]))
         if errors:
             raise errors[0]
         return note, final
@@ -1218,7 +1240,20 @@ class PostWorker(QObject):
             self.keep("straighten", image)
         return brighten_if_dark_room(image), straighten_note(note)
 
+    def export(self, stage):
+        """Only the web copy, from the finished photo as it is on disk."""
+        self.report("web", "running", "making the web copy")
+        exported = datashield.web_step(read_rgb(self.out_path), self.source_path, stage.path,
+                                       **manual.web_options(self.values["export"]))
+        self.keep("web", lambda: read_rgb(datashield.web_path(stage.path)))
+        stage.commit(web_only=True)
+        self.report("web", "done", web_words(exported))
+        self.show_previews("web")
+        self.redone.emit(self.index, web_row(exported), "")
+
     def make(self, stage):
+        if self.start == "export":
+            return self.export(stage)
         straight = found = kept = None
         if self.start == "straighten":
             image, straight = self.straighten()
@@ -1288,8 +1323,17 @@ def straighten_note(note):
     return "not straightened"
 
 
+def web_words(exported):
+    return "web copy saved" if exported.exif_copied else "web copy saved, without camera details"
+
+
+def web_row(exported):
+    return " · web ✓" if exported.exif_copied else " · web ✓ (saved without camera details)"
+
+
 def finish_output(enhanced, out_path, source_path, replace_sky, web_export, progress=None, errors=None,
-                  sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK, preview=None):
+                  sky_path=sky_presets.DEFAULT, strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK, preview=None,
+                  web=None):
     """The steps after the processed JPEG is written: AeroSwap sky step, then DataShield web export.
 
     Returns (short note for the list row, final RGB image). A failing step is
@@ -1298,6 +1342,7 @@ def finish_output(enhanced, out_path, source_path, replace_sky, web_export, prog
     `exterior` is SceneSense's verdict on the merged image (see aeroswap.sky_step).
     `progress`, if given, is told as each step starts and ends (see FuseWorker.step_changed).
     `preview`, if given, is called with (step, image or a function that reads it) when a step made a new image.
+    `web`: options for datashield.web_step(), if they are not the usual ones.
     """
     preview = preview or (lambda step, picture: None)
     report = progress or (lambda step, status, note="": None)
@@ -1338,12 +1383,11 @@ def finish_output(enhanced, out_path, source_path, replace_sky, web_export, prog
         clean(aeroswap.remove_stale_nosky)
         report("sky", "skipped", "off")
     if web_export:
-        report("web", "running", "resizing, removing GPS")
+        report("web", "running", "making the web copy")
         try:
-            exported = datashield.web_step(final, source_path, out_path)
-            notes.append("web ✓" if exported.exif_copied else "web ✓ (saved without camera details)")
-            report("web", "done", "web copy saved" if exported.exif_copied
-                   else "web copy saved, without camera details")
+            exported = datashield.web_step(final, source_path, out_path, **(web or {}))
+            notes.append(web_row(exported).removeprefix(" · "))
+            report("web", "done", web_words(exported))
             preview("web", lambda: read_rgb(datashield.web_path(out_path)))
         except Exception as e:
             reason = plain_error(e)
@@ -1543,8 +1587,8 @@ class MainWindow(QMainWindow):
                                       "The untouched version is kept as *_nosky.jpg.")
         self.web_export = ToggleSwitch("Web export")
         self.web_export.setChecked(True)
-        self.web_export.setToolTip("Also save a web-ready copy in a 'web' folder: at most 2048 px, "
-                                   "camera details copied, GPS location removed.")
+        self.web_export.setToolTip("Also save a web-ready copy of each photo in a 'web' folder, "
+                                   "with the camera details copied.")
         self.tone_sync = ToggleSwitch("Match tone")
         self.tone_sync.setChecked(False)
         self.tone_sync.setToolTip("After all photos are processed, nudge the photos of this shoot toward "
@@ -1564,8 +1608,18 @@ class MainWindow(QMainWindow):
                   ("brightness", "Brightness", "Lighter or darker middle tones. White and black stay as they are."),
                   ("warmth", "Warmth", "Right for warmer light, left for cooler."),
                   ("shadows", "Shadows", "Opens up or deepens only the dark parts."))),
+            Choice("export", "web_size", "Size of the long side",
+                   ((2048, "2048 px", "Good for most property websites."), (1600, "1600 px", "Smaller and quicker to load."),
+                    (0, "Full size", "As large as the finished photo."))),
+            Control("export", "web_quality", "JPEG quality", 60, 100, 1, str,
+                    tip="Higher looks cleaner and makes a larger file."),
+            Removal("export", "keep_gps", "Remove GPS", "Takes the place where the photo was taken out of the web copy.",
+                    "Location will stay in the photo"),
         ]
+        self.sliders = [control for control in self.controls if isinstance(control, Control)]
         by_name = {control.name: control for control in self.controls}
+        self.web_size, self.web_quality, self.keep_gps = (
+            by_name[name] for name in ("web_size", "web_quality", "keep_gps"))
         self.angle, self.contrast, self.saturation, self.brightness, self.warmth, self.shadows = (
             by_name[name].slider for name in ("angle", "clahe_clip", "saturation", "brightness", "warmth", "shadows"))
         # Which photos the sliders change, and the way back to the batch values.
@@ -1758,7 +1812,7 @@ class MainWindow(QMainWindow):
                                    ("straighten", self.straighten, "Skipped when the lines are unreliable."),
                                    ("sky", self.replace_skies, "Use the chosen sky where real sky shows."),
                                    ("match", self.tone_sync, "Runs after the whole shoot; needs 3 similar photos."),
-                                   ("export", self.web_export, "At most 2048 px, GPS removed.")):
+                                   ("export", self.web_export, "Saved in a folder named web, next to the finished photo.")):
             page[name].addWidget(toggle)
             page[name].addWidget(help_text(note))
         page["scene"].addWidget(self.scene_button)
@@ -1852,7 +1906,10 @@ class MainWindow(QMainWindow):
         self.list.itemDelegate().sceneClicked.connect(self.scene_menu)
         self.list.currentItemChanged.connect(self.on_list_selection)
         self.list.currentItemChanged.connect(self.on_pipeline_selection)
-        for control in self.controls:
+        self.web_export.toggled.connect(lambda _on: self.lock_controls())
+        for control in (self.web_size, self.keep_gps):
+            control.on_change = lambda c=control: self.on_choice_changed(c)
+        for control in self.sliders:
             control.slider.valueChanged.connect(lambda value, c=control: self.on_slider_changed(c, value))
             control.slider.sliderReleased.connect(self._post_timer.start)
             control.slider.sliderReleased.connect(lambda c=control: self.on_slider_released(c.slider))
@@ -2258,6 +2315,10 @@ class MainWindow(QMainWindow):
     def on_output_redone(self, i, notes, straight=""):
         """A change by hand made this photo's later steps again: put what they did on its row."""
         item = self.bracket_items[i]
+        if self._post_worker is not None and self._post_worker.start == "export":
+            parts = item.text().split(f" · {UPDATING}")[0].split(" · ")
+            item.setText(" · ".join(part for part in parts if not part.startswith("web ")) + notes)
+            return
         kept = [straight] if straight else [
             part for part in item.text().split(" · ") if part.startswith(STRAIGHTEN_WORDS)]
         if straight:
@@ -2450,7 +2511,8 @@ class MainWindow(QMainWindow):
         """The sliders are off while a run or a sky task works; an angle always belongs to one photo."""
         free = not self._busy and self._sky_thread is None
         for control in self.controls:
-            control.slider.setEnabled(free and (control.step != "straighten" or self._slider_target is not None))
+            control.enable(free and (control.step != "straighten" or self._slider_target is not None)
+                           and (control.step != "export" or self.web_export.isChecked()))
 
     def on_slider_changed(self, control, value):
         # A mouse drag lands on any integer; snap to the step. setValue re-enters this
@@ -2468,6 +2530,12 @@ class MainWindow(QMainWindow):
         # never press the handle, so they only arrive here; the timer merges bursts.
         if not slider.isSliderDown():
             self._post_timer.start()
+        self.update_sky_buttons()
+
+    def on_choice_changed(self, control):
+        """A size button or the GPS switch: there is nothing to drag, so the file is made right away."""
+        self.set_by_hand(self._slider_target, control.step, control.name, control.value)
+        self._post_timer.start()
         self.update_sky_buttons()
 
     def quick_preview(self, step):
@@ -2490,6 +2558,8 @@ class MainWindow(QMainWindow):
     def quick_source(self, index, step):
         if step == "colour":
             return self.step_previews.get(index, "base")
+        if step == "export":
+            return self.picture_after(index, "match") if self._pipeline.get(index) else None
         return self.step_previews.get(index, "merge") or self.step_previews.get(index, "read")
 
     def quick_result(self, index, step, image):
@@ -2497,6 +2567,10 @@ class MainWindow(QMainWindow):
             colour = self.values(index)["colour"]
             return enhance(adjust(image, colour["brightness"], colour["warmth"], colour["shadows"]),
                            colour["clahe_clip"], colour["saturation"])
+        if step == "export":
+            quality = self.values(index)["export"]["web_quality"]
+            return cv2.imdecode(cv2.imencode(".jpg", image[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, quality])[1],
+                                cv2.IMREAD_COLOR)[:, :, ::-1].copy()
         cached = self._fused_cache.get(index)
         turn = cached[1].turn if cached else Turn()
         return turn.by_hand(image, self.values(index)["straighten"]["angle"])
@@ -2538,7 +2612,8 @@ class MainWindow(QMainWindow):
     def correct_scene(self, index, label):
         worker = SceneCorrectionWorker(index, label, self.results[index], self.replace_skies.isChecked(),
                                        self.web_export.isChecked(), self.batch_gallery.path(),
-                                       self.lighting.value() / 100, previews=self.step_previews)
+                                       self.lighting.value() / 100, previews=self.step_previews,
+                                       web=manual.web_options(self.values(index)["export"]))
         worker.preview_ready.connect(self.on_step_preview)
         worker.step_changed.connect(self.on_correction_step)
         worker.redone.connect(self.on_correction_redone)
@@ -2663,6 +2738,9 @@ class MainWindow(QMainWindow):
         """Make photo `index` again with its current values: only from the first step that changed, if
         what that step starts from is still cached; otherwise the whole photo."""
         start = manual.first_change(self._applied[index][0], self.values(index)) if index in self._applied else "colour"
+        if start == "export" and not self.web_export.isChecked():       # no web copy is wanted: only remember
+            self._applied[index] = self.values(index), None
+            start = None
         if start is None:                       # the slider went back to where it was
             self.end_quick_preview()
             self._applied[index] = self._applied[index][0], manual.copy(self._manual.get(index))
@@ -2674,7 +2752,9 @@ class MainWindow(QMainWindow):
         self._before_adjustment = (index, item.text(), item.foreground(), record)
         item.setText(f"{item.text().split(f' · {NOT_APPLIED}')[0]} · {UPDATING}")
         cached = self._fused_cache.get(index)
-        if cached is None or cached[0] != self.fuse_settings() or (start == "straighten" and cached[1].merged is None):
+        if start == "export":                   # needs only the finished file
+            cached = None, None
+        elif cached is None or cached[0] != self.fuse_settings() or (start == "straighten" and cached[1].merged is None):
             reason = "no cached copy" if cached is None or cached[0] == self.fuse_settings() else "options changed since it was processed"
             self.status.setText(f"Processing photo {index + 1} again ({reason})…")
             self._refusing_one = True
@@ -2690,7 +2770,8 @@ class MainWindow(QMainWindow):
             return
         if record is not None:
             self._pipeline[index] = deepcopy(record)    # the old one comes back if this fails
-        self._fused_cache.move_to_end(index)
+        if start != "export":
+            self._fused_cache.move_to_end(index)
         worker = PostWorker(index, start, cached[1], self.values(index), self.results[index][1],
                             source_path=self.results[index][0],
                             replace_sky=self.replace_skies.isChecked(),
@@ -2733,7 +2814,7 @@ class MainWindow(QMainWindow):
         self.end_quick_preview()
         if self._post_worker.start == "straighten":     # cropped differently: read it again
             self._preview_cache.pop(index, None)
-        if index in self._preview_cache:
+        if index in self._preview_cache and after is not None:
             before, _old_after, sizes = self._preview_cache[index]
             self._preview_cache[index] = (before, after, sizes)  # same pixels size, so sizes still hold
         if index == self._preview_wanted:
@@ -3109,6 +3190,9 @@ class MainWindow(QMainWindow):
             output = Path(self.results[index][1])
             web = datashield.web_path(output)
             photo.output, photo.web = output.name, web.name if web.is_file() else ""
+            if photo.web:
+                stat = web.stat()
+                photo.web_facts = web_copy_facts(web, (stat.st_size, stat.st_mtime_ns))
             if index in self._preview_cache:
                 photo.sizes = self.size_caption(index, self._preview_cache[index][2]).partition(": ")[2]
         return photo
