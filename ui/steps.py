@@ -64,8 +64,9 @@ class Photo:
     quality: object = None                          # (verdict, [reasons in plain words]), or None while checking
     ev_spread: object = None
     check_secs: object = None                       # how long the quality check took
+    check_since: object = None                      # when the running check started
     steps: object = None                            # step reports of this session, or None
-    earlier: bool = False                           # finished in an earlier session
+    earlier: bool = False                           # finished in an earlier session; `steps` then has only what ran since
     warnings: list = field(default_factory=list)    # what the merge warned about
     sliders: object = None                          # (contrast, colour) its file was made with
     adjusted: list = field(default_factory=list)    # [(name, value)]: brightness, warmth, shadows, if not 0
@@ -118,6 +119,8 @@ def step_time(step, photo, running=False):
     if step.id == "check" and photo.check_secs is not None:
         times.append(photo.check_secs)
     since = next((r["t0"] for r in reports if r["status"] == "running"), None) if running else None
+    if step.id == "check" and photo.check_since is not None:
+        since = photo.check_since
     return sum(times) if times else None, since
 
 
@@ -203,7 +206,7 @@ def tell(step_id, photo):
         return Told("failed" if verdict == "reject" else "done",
                     f"{words}: {reasons[0]}" if reasons else words, facts)
 
-    if not photo.steps:
+    if not photo.steps or photo.earlier and status == "pending":
         if not photo.earlier:
             return Told("none", NOT_RUN)
         if step_id == "scene" and photo.scene:
@@ -478,6 +481,11 @@ class StepPanel(Panel):
         whole.addLayout(foot)
         self._facts = None
         self.show_step(STEPS[0].id, Told("none", NOT_RUN))
+
+    def set_buttons(self, step_id, *buttons):
+        """The buttons under a step's page. They share its width."""
+        for button in buttons:
+            self.feet[step_id].layout().addWidget(button, 1)
 
     def set_low(self, low):
         self.histogram.setFixedHeight(52 if low else 84)

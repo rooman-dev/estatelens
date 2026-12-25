@@ -137,15 +137,21 @@ class StepTools:
         self.reset = AnimatedButton("Reset")
         self.reset.setToolTip("Go back to automatic and forget the values set by hand for this photo. "
                               "The switch on this page goes back too.")
-        self.copy = AnimatedButton("Copy to all photos")
+        self.copy = AnimatedButton("Copy to all")
         self.copy.setToolTip("Give every other photo of this shoot these values. Asks first.")
         for button in (self.reset, self.copy):
             button.setProperty("role", "tool")
-            button.setFixedHeight(40)
+            button.setFixedHeight(40 if button is self.reset else 36)
             button.setCursor(Qt.PointingHandCursor)
             button.setFocusPolicy(Qt.TabFocus)
-            button.setAccessibleName(f"{name}: {button.text()}")
+        self.reset.setAccessibleName(f"{name}: Reset")
+        self.copy.setAccessibleName(f"{name}: Copy to all photos")
 
-    def add_buttons_to(self, layout):
-        layout.addWidget(self.reset, 1)
-        layout.addWidget(self.copy, 1)
+    def add_to(self, layout):
+        """Auto or Manual, and beside it the way to give this photo's manual values to the others."""
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        row.addWidget(self.auto, 1)
+        row.addWidget(self.copy)
+        layout.addLayout(row)
+

@@ -40,6 +40,7 @@ nor save modifies the original fused JPEG.
 
 import json
 import os
+import shutil
 import sys
 import tempfile
 import time
@@ -47,7 +48,7 @@ import weakref
 from collections import OrderedDict
 from contextlib import closing
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -114,6 +115,12 @@ PAUSED_FOR_MEMORY = "Not enough free memory: close other apps, then press Resume
 LOW_MEMORY = "low memory"
 MAX_SUBFOLDERS = 5          # folders offered when the chosen one has no photos itself
 NOT_APPLIED = "adjustment not applied"
+# "Run on this photo": where each step starts, and the reports of what then runs again. "photo": from the RAW files.
+RUN_FROM = {"exposures": "photo", "merge": "photo", "straighten": "straighten", "scene": "scene", "colour": "colour",
+            "sky": "sky", "match": "match", "export": "export"}
+RUN_ORDER = ("photo", "straighten", "scene", "colour", "sky", "match", "export")
+RUNS = {"straighten": ("straighten", "scene", "enhance", "sky", "web"), "scene": ("scene", "enhance", "sky", "web"),
+        "colour": ("enhance", "sky", "web"), "sky": ("sky", "web"), "match": ("tone", "web"), "export": ("web",)}
 ASK = aeroswap._ASK_SCENESENSE      # no verdict known: AeroSwap asks SceneSense itself
 RUN_CLICK_GUARD_S = 0.6     # Process turns into Cancel: ignore the second click of a double-click
 SCENE_NAMES = {"kitchen": "Kitchen", "bathroom": "Bathroom", "bedroom-living": "Bedroom / living",
@@ -1089,9 +1096,9 @@ class FuseWorker(QObject):
 
 
 class PostWorker(QObject):
-    """Makes one finished photo again from `start` on: "straighten" from its cached merged image,
-    "colour" from the cached straightened one, "export" from the finished file. The old files and previews are replaced only once
-    every step has worked."""
+    """Makes one finished photo again from `start` on: "straighten" from its cached merged image, "scene",
+    "colour" and "sky" from the cached straightened one, "match" and "export" from the finished file.
+    The old files and previews are replaced only once every step has worked."""
 
     done = Signal(int, object, float, str)  # index, after QImage (None: unchanged), seconds taken, error ("" if none)
     redone = Signal(int, str, str)          # index, notes for its row, straighten note or ""; before done
@@ -1103,8 +1110,9 @@ class PostWorker(QObject):
 
     def __init__(self, index, start, kept, values, out_path, source_path=None,
                  replace_sky=True, web_export=True, sky_path=sky_presets.DEFAULT,
-                 strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK, previews=None):
+                 strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK, previews=None, photos=None):
         super().__init__()
+        self.photos = photos            # only for "match": {index: (output path, ToneSync group)}
         self.index, self.start, self.kept, self.values = index, start, kept, values
         self.previews, self._held = previews, []
         self.sky_path, self.strength, self.exterior = sky_path, strength, exterior
@@ -1166,21 +1174,56 @@ class PostWorker(QObject):
         self.show_previews("web")
         self.redone.emit(self.index, web_row(exported), "")
 
+    def match(self, stage):
+        """Match this photo to the others, which are only measured, and make its web copy again."""
+        self.report("tone", "running", "this photo")
+        status, reason, moved, picture = tonesync.match_one(self.photos, self.index)
+        note = tonesync.short_note(status, reason, moved)
+        before = tonesync.before_matching(self.out_path)
+        if picture is None and before == self.out_path:     # it stays as it is
+            self.report("tone", "done", note)
+            self.redone.emit(self.index, f" · {note}", "")
+            return None
+        nosky, kept_sky = existing_extra(aeroswap.nosky_path(self.out_path)), aeroswap.nosky_path(stage.path)
+        kept_sky.parent.mkdir(exist_ok=True)
+        shutil.copy2(before, stage.path)
+        if nosky.is_file():
+            shutil.copy2(nosky, kept_sky)
+        if picture is not None:
+            tonesync.replace_output(stage.path, picture)
+        final = read_rgb(stage.path)
+        self.report("tone", "done", note)
+        self.keep("tone", final)
+        if self.web_export:
+            self.report("web", "running", "making the web copy")
+            exported = datashield.web_step(final, self.source_path, stage.path, **manual.web_options(self.values["export"]))
+            self.report("web", "done", web_words(exported))
+            self.keep("web", lambda: read_rgb(datashield.web_path(stage.path)))
+        else:
+            self.report("web", "skipped", "off")
+        stage.commit()
+        self.show_previews("tone", "web")
+        self.redone.emit(self.index, f" · {note}", "")
+        return to_qimage(downscale(final))
+
     def make(self, stage):
         if self.start == "export":
             return self.export(stage)
+        if self.start == "match":
+            return self.match(stage)
         straight = found = kept = None
         if self.start == "straighten":
             image, straight = self.straighten()
             kept = Kept(SliderCache(image), self.kept.merged, self.kept.turn)
+        else:
+            image = self.kept.fused.read()
+        if self.start in ("straighten", "scene"):
             self.report("scene", "running")
             found = recognise(image, self.out_path)
             if found:
                 self.exterior = found["verdict"]
             self.report("scene", *(("done", str(found["scene"]).replace("_", " ")) if found
                                    else ("skipped", "couldn't classify")))
-        else:
-            image = self.kept.fused.read()
         toned = existing_extra(tonesync.untoned_path(self.out_path)).is_file()
         if self.values["room"]["brighten_rooms"]:
             indoors = self.values["room"]["indoors"] = self.exterior is False
@@ -1188,9 +1231,12 @@ class PostWorker(QObject):
             self.keep("base", image)            # what the sliders' quick preview starts from
         elif kept:
             self.keep("base", image)
-        self.report("enhance", "running", "contrast, colour, writing the JPEG")
+        # Sky starts from the photo as Colour leaves it. That picture is not kept, so it is made once more, with
+        # the same values and result; Colour itself is not what runs, so it is not reported.
+        colour = self.report if self.start != "sky" else lambda *_: None
+        colour("enhance", "running", "contrast, colour, writing the JPEG")
         out = colour_and_save(image, stage.path, self.values["colour"])
-        self.report("enhance", "done", self.out_path.name)
+        colour("enhance", "done", self.out_path.name)
         self.keep("enhance", out)
         note, final = self.finish(out, stage)
         stage.commit()
@@ -1466,6 +1512,9 @@ class MainWindow(QMainWindow):
         self._recognised = None      # what SceneSense found in the photo that was just straightened again
         self._ignore_clicks_until = 0.0
         self._refusing_one = False   # the current FuseWorker re-makes one bracket after a slider move
+        self._run_one = None         # "Run on this photo": {"index", "new": it had no result, "room": its value before}
+        self._match_next = None      # photo to match to the shoot again once its other steps are done
+        self._check_started = {}     # photo index -> when its running quality check started
         self._post_timer = QTimer(self)
         self._post_timer.setSingleShot(True)
         self._post_timer.setInterval(SLIDER_SETTLE_MS)
@@ -1574,6 +1623,19 @@ class MainWindow(QMainWindow):
             button.setFixedHeight(40)
             button.setToolTip("Put the settings on this page back to how the app starts with them.")
             button.setAccessibleName(f"{BY_ID[step].name}: Reset")
+        self.run_buttons = {}
+        for step in STEPS:
+            button = self.run_buttons[step.id] = AnimatedButton("Run on this photo")
+            button.setProperty("role", "tool")
+            button.setFixedHeight(40)
+            button.setCursor(Qt.PointingHandCursor)
+            button.setFocusPolicy(Qt.TabFocus)
+            button.setAccessibleName(f"{step.name}: Run on this photo")
+            button.setToolTip(
+                "Check this photo's files again." if step.id == "check" else
+                f"Do {step.name} again for the selected photo only, with the settings on screen, and then the steps "
+                "after it that depend on it. The other photos stay as they are.")
+            button.clicked.connect(lambda _on=False, name=step.id: self.run_on_photo(name))
         self.sliders = [control for control in self.controls if isinstance(control, Control)]
         by_name = {control.name: control for control in self.controls}
         self.web_size, self.web_quality, self.keep_gps = (
@@ -1746,17 +1808,16 @@ class MainWindow(QMainWindow):
         page["colour"].addWidget(self.suggestion_box)
         for step, tools in self.tools.items():
             page[step].setSpacing(6 if step == "colour" else 11)      # one more row than the others, still no scrolling
-            page[step].addWidget(tools.auto)
+            tools.add_to(page[step])
             for control in self.controls:
                 if control.step == step and control is not self.keep_gps:
                     control.add_to(page[step])
-            tools.add_buttons_to(self.panel.feet[step].layout())
         page["straighten"].addWidget(self.straighten)
         page["colour"].addWidget(self.brighten_rooms)
         page["export"].addWidget(self.web_export)
         self.keep_gps.add_to(page["export"])
-        for step in ("merge", "sky", "match"):
-            self.panel.feet[step].layout().addWidget(self.resets[step])
+        for step, run in self.run_buttons.items():
+            self.panel.set_buttons(step, *((self.resets[step], run) if step in self.resets else (run,)))
         self.panel.scope.layout().addWidget(self.slider_scope)
         self.panel.scope.layout().addWidget(self.edit_all_button)
         sky = page["sky"]
@@ -1894,6 +1955,7 @@ class MainWindow(QMainWindow):
         file = bar.addMenu("File")
         self.open_action = add(file, "Open shoot folder…", self.choose_input, "Ctrl+O")
         self.output_action = add(file, "Choose output folder…", self.choose_output)
+        self.restart_action = add(file, "Process from the start", self.start_batch)
         file.addSeparator()
         self.explore_action = add(file, "Show the shoot in File Explorer", lambda: self.explore(self.input_dir))
         self.explore_output_action = add(file, "Show the finished photos", lambda: self.explore(self.output_dir))
@@ -1919,6 +1981,8 @@ class MainWindow(QMainWindow):
         shoot = self.input_dir is not None
         self.open_action.setEnabled(self.input_button.isEnabled())
         self.output_action.setEnabled(self.output_button.isEnabled())
+        # After a stop the main button says Resume; this does every photo again, with the settings in the window.
+        self.restart_action.setEnabled((self._cancelled_run or self._paused) and not self._busy and self.process_button.isEnabled())
         self.explore_action.setEnabled(shoot)
         self.explore_output_action.setEnabled(shoot and Path(self.output_dir).is_dir())
         self.close_action.setEnabled(shoot and self.can_leave())
@@ -1948,6 +2012,7 @@ class MainWindow(QMainWindow):
         self.brackets, self.bracket_items = [], []
         self._manual, self._recovery, self._resuming = {}, None, None
         self._cancelled_run = self._paused = False
+        self._run_one = self._match_next = None
         self.clear_previews()
         self.reset_quality()
         self.on_pipeline_reset()
@@ -2199,7 +2264,7 @@ class MainWindow(QMainWindow):
     def reset_quality(self):
         self._quality_pool.clear()                # drops checks that haven't started
         self._quality_generation += 1
-        self._quality = {}
+        self._quality, self._check_started = {}, {}
         self._checks_left = 0
         self.update_quality_summary()
 
@@ -2217,6 +2282,7 @@ class MainWindow(QMainWindow):
         self._quality[index] = flag_missing_exposure(result, len(self.brackets[index]),
                                                      [len(bracket) for bracket in self.brackets])
         self._checks_left -= 1
+        again = self._check_started.pop(index, None) is not None
         self.show_quality_row(index)
         if index == self._preview_wanted and index not in self.results:
             self.render_step()
@@ -2226,6 +2292,8 @@ class MainWindow(QMainWindow):
         if self._checks_left == 0:
             usable = len(self.processable())
             self.status.setText(f"{usable} photo{'' if usable == 1 else 's'} ready." if usable else "No photo can be processed.")
+            if again:
+                self.status.setText(f"Photo {index + 1} was checked again.")
             self.set_busy(self._busy)             # Process may be enabled now
             self.show_scan()
             self.offer_resume()
@@ -2244,6 +2312,8 @@ class MainWindow(QMainWindow):
         item.setData(QUALITY_ROLE, (result["verdict"], reasons))
         if self.rejected(index):
             item.setText(f"{item.text().split('  —')[0]}  — skipped: {reasons[0]}")
+        elif "  — skipped: " in item.text():                # checked again, and now it is fine
+            item.setText(item.text().split("  —")[0])
 
     def update_quality_summary(self):
         total, checked = len(self.brackets), len(self._quality)
@@ -2275,7 +2345,7 @@ class MainWindow(QMainWindow):
             for index in self._post_queue:              # waiting for an update: they stay as they were made
                 self._manual[index] = manual.copy(self._applied[index][1])
             self._post_queue = []
-            self.status.setText("Stopping after this photo. You can resume later.")
+            self.status.setText("Stopping after this photo." + ("" if self._refusing_one else " You can resume later."))
             return
         if self._paused or self._cancelled_run:
             self.resume_stopped()
@@ -2441,6 +2511,7 @@ class MainWindow(QMainWindow):
                 out = Path(row["output_path"])
                 self.results[i] = (Path(paths[len(paths)//2]), out)
                 self._auto[i] = manual.shoot_values(settings)
+                self._auto[i]["room"].update(settings.get("own_room") or {})
                 if settings.get("auto_angle") is not None:
                     self._turn[i] = settings["auto_angle"]
                 self._applied[i] = self.values(i), manual.copy(self._manual.get(i))
@@ -2468,8 +2539,7 @@ class MainWindow(QMainWindow):
 
     @Slot(int, object)
     def on_kept_ready(self, i, kept):
-        self._fused_cache[i] = (self.fuse_settings(), kept)
-
+        self._fused_cache[i] = (self._fused_cache[i][0], kept)      # merged as before
     @Slot(int, object)
     def on_recognised(self, i, found):
         """The newly straightened photo was looked at again; keep the answer with its job."""
@@ -2489,6 +2559,10 @@ class MainWindow(QMainWindow):
         if self._post_worker is not None and self._post_worker.start == "export":
             parts = item.text().split(f" · {UPDATING}")[0].split(" · ")
             item.setText(" · ".join(part for part in parts if not part.startswith("web ")) + notes)
+            return
+        if self._post_worker is not None and self._post_worker.start == "match":
+            parts = item.text().split(f" · {UPDATING}")[0].split(" · ")
+            item.setText(" · ".join(part for part in parts if not part.startswith("tone ")) + notes)
             return
         kept = [straight] if straight else [
             part for part in item.text().split(" · ") if part.startswith(STRAIGHTEN_WORDS)]
@@ -2633,6 +2707,8 @@ class MainWindow(QMainWindow):
             tools.copy.setEnabled(usable and by_hand and len(self.brackets) > 1)
         for step, button in self.resets.items():
             button.setEnabled(not self._busy and self._sky_thread is None and self.can_reset(step))
+        for step, button in self.run_buttons.items():
+            button.setEnabled(self.can_run(step))
 
     def save_values(self, index, **more):
         """Keep the photo's manual values with its job, so Resume and Start over find them."""
@@ -2644,7 +2720,7 @@ class MainWindow(QMainWindow):
     @Slot(int)
     def on_bracket_started(self, i):
         self.status.setText(f"Processing photo {i + 1} of {len(self.brackets)}…")
-        if self._refusing_one:
+        if self._refusing_one and not self.runs_new():
             return                          # its row keeps the finished result and says "Updating…"
         item = self.bracket_items[i]
         item.setText(f"{item.text().split('  —')[0]}  — working…")
@@ -2701,6 +2777,18 @@ class MainWindow(QMainWindow):
         """A slider change could not be applied: the photo is as it was, so its row stays as it was too."""
         i, text, colour, record = self._before_adjustment
         item = self.bracket_items[i]
+        one, self._run_one = self._run_one, None
+        if one and one["new"]:                  # nothing from before to go back to
+            stopped = reason == "cancelled"
+            item.setText(text if stopped else f"{text.split('  —')[0]}  — ✗ failed: {reason}")
+            item.setForeground(colour if stopped else FAIL_COLOR)
+            self.set_pipeline_row(i)
+            self.refresh_pipeline_view()
+            self.status.setText(f"Photo {i + 1}: {reason}.")
+            self.toast.show_message(f"Photo {i + 1}: {reason}", "warning")
+            return
+        if one:
+            self._auto[i]["room"] = one["room"]
         item.setText(text)
         item.setForeground(colour)
         if record is None:
@@ -2746,12 +2834,15 @@ class MainWindow(QMainWindow):
             self._saved_rows.pop(i, None)
             head = message.split(Path(after_path).name)[0]
             self._run_warnings[i] = [part.strip("⚠ ") for part in head.split(" · ") if part.strip("⚠ ")]
-            if not self._refusing_one:
+            if not self._refusing_one or i not in self._auto:
                 self._auto[i] = manual.copy(self._shoot)
             self._quick = None
             self._applied[i] = self.values(i), manual.copy(self._manual.get(i))    # what it was just made with
-            if self._refusing_one:
-                self.save_values(i, auto_angle=self._turn.get(i), **self.take_recognised())
+            if self._refusing_one and self.runs_new():
+                self.save_new(i, message)
+            elif self._refusing_one:
+                self.save_values(i, auto_angle=self._turn.get(i), actual_half=self._results_half_size.get(i, False),
+                                 **self.own_room(i), **self.take_recognised())
             record = self._pipeline.get(i)
             if record is not None:
                 self._straightened[i] = record["steps"]["straighten"]["note"].startswith("straightened")
@@ -3019,11 +3110,117 @@ class MainWindow(QMainWindow):
                 and self._sky_thread is None and not self._post_timer.isActive()):
             self.reprocess(self._post_queue.pop(0))
 
-    def reprocess(self, index):
-        """Make photo `index` again with its current values: only from the first step that changed, if
-        what that step starts from is still cached; otherwise the whole photo."""
-        start = manual.first_change(self._applied[index][0], self.values(index)) if index in self._applied else "colour"
-        if start == "export" and not self.web_export.isChecked():       # no web copy is wanted: only remember
+    # --- run on this photo -----------------------------------------------------------
+
+    def can_run(self, step):
+        """Whether "Run on this photo" can do something on this page now."""
+        index = self._slider_target
+        if (index is None or index >= len(self.brackets) or self._busy or self._checks_left or self._thread is not None
+                or self._sky_thread is not None or self._post_thread is not None):
+            return False
+        if step == "check":
+            return True
+        if self.rejected(index):
+            return False
+        if step == "match":
+            return index in self.results and self.tone_sync.isChecked()
+        if step == "export":
+            return index in self.results and self.web_export.isChecked()
+        return True
+
+    def run_on_photo(self, step):
+        """The button under each module: that step for the selected photo only, then what depends on it."""
+        if not self.can_run(step):
+            return
+        index = self._slider_target
+        if step == "check":
+            self.check_again(index)
+            return
+        if index in self._post_queue:               # its moved sliders are used now
+            self._post_queue.remove(index)
+        if not self._post_queue:
+            self._post_timer.stop()
+        start, new = RUN_FROM[step], index not in self.results
+        if new:
+            start = "photo"                         # there is nothing yet that a later step could start from
+        elif index in self._applied:
+            moved = manual.first_change(self._applied[index][0], self.values(index))
+            start = min((start, moved or start), key=RUN_ORDER.index)
+        self._run_one = {"index": index, "new": new, "room": None}
+        if not new:
+            self._run_one["room"] = dict(self._auto[index]["room"])
+            if start not in ("sky", "match", "export"):
+                self._auto[index]["room"] = dict(self._shoot["room"])       # the switch as it is on the page now
+        # Tone matching is undone by any earlier step. A stopped shoot is matched as a whole when it is resumed.
+        if start not in ("match", "export") and self.tone_sync.isChecked() and not (self._cancelled_run or self._paused):
+            self._match_next = index
+        self.reprocess(index, start)
+
+    def check_again(self, index):
+        self._quality.pop(index, None)
+        self._checks_left += 1
+        self._check_started[index] = time.perf_counter()
+        self._quality_pool.start(QualityTask(self._quality_generation, index, self.brackets[index], self._quality_signals))
+        self.status.setText(f"Checking photo {index + 1}…")
+        self.set_busy(self._busy)
+        self.refresh_pipeline_view()
+
+    def runs_new(self):
+        """The photo that runs on its own was not processed before."""
+        return self._run_one is not None and self._run_one["new"]
+
+    def own_room(self, index):
+        """The room values the photo was made with, if it ran on its own: the shoot's saved ones may differ."""
+        return {"own_room": self._auto[index]["room"]} if self._run_one is not None else {}
+
+    def save_new(self, index, message):
+        """A photo without a saved job was processed on its own: save it, so that it is there after a restart."""
+        name, found = self.results[index][1].name, self.take_recognised()
+        head, _, notes = message.partition(name)
+        options = {**self._worker.options, "tone_sync": self.tone_sync.isChecked()}
+        try:
+            desktop_jobs.record_one(
+                self.brackets, index, self.results[index][1], options, manual.copy(self._manual.get(index)),
+                dict(group=found.get("group", tonesync.UNSURE_GROUP), scene=found.get("scene"),
+                     actual_half=self._results_half_size.get(index, False), memory_note=None, warnings=head, error=None,
+                     confidence=found.get("confidence"), corrected=found.get("corrected", False),
+                     auto_angle=self._turn.get(index),
+                     kept=" · ".join(part for part in notes.split(" · ") if part.startswith(KEPT))),
+                **self.own_room(index))
+            if self._cancelled_run or self._paused:         # was this the last photo of a stopped run?
+                saved = desktop_jobs.match(desktop_jobs.lookup(self.input_dir), self.brackets)
+                if saved and saved.finished:
+                    self._cancelled_run = self._paused = False
+        except Exception as e:
+            self.status.setText(f"Photo {index + 1} is finished, but could not be saved as done: {plain_error(e)}")
+
+    def match_groups(self):
+        """{photo: (its finished file, its ToneSync group)} for every finished photo."""
+        names = {True: "exterior", False: "interior"}
+        return {i: (Path(paths[1]), names.get(self._verdicts.get(i), tonesync.UNSURE_GROUP)) for i, paths in self.results.items()}
+
+    def run_match_next(self):
+        """Match the photo that just ran on its own, as the shoot was. True if that has started."""
+        index, self._match_next = self._match_next, None
+        if index is None or index not in self.results or self._close_pending or self._post_thread is not None \
+                or not self.tone_sync.isChecked():
+            return False
+        self._run_one = {"index": index, "new": False, "room": dict(self._auto[index]["room"])}
+        self.reprocess(index, "match")
+        return True
+
+    def show_totals(self):
+        """The progress bar counts the shoot again after one photo had it for itself."""
+        self.progress.setMaximum(max(len(self.processable()), 1))
+        self.progress.setValue(len(self.results))
+
+    def reprocess(self, index, start=None):
+        """Make photo `index` again with its current values, from step `start` or else only from the first step
+        that changed, if what that step starts from is still cached; otherwise the whole photo."""
+        asked = start is not None
+        if not asked:
+            start = manual.first_change(self._applied[index][0], self.values(index)) if index in self._applied else "colour"
+        if not asked and start == "export" and not self.web_export.isChecked():       # no web copy is wanted: only remember
             self._applied[index] = self.values(index), None
             start = None
         if start is None:                       # the slider went back to where it was
@@ -3036,33 +3233,40 @@ class MainWindow(QMainWindow):
         record = self._pipeline.get(index)
         self._before_adjustment = (index, item.text(), item.foreground(), record)
         item.setText(f"{item.text().split(f' · {NOT_APPLIED}')[0]} · {UPDATING}")
-        cached = self._fused_cache.get(index)
-        if start == "export":                   # needs only the finished file
+        cached, settings = self._fused_cache.get(index), self.fuse_settings()
+        if asked and cached is not None:        # only this step's own switch matters: Merge was not asked to run
+            settings = replace(cached[0], straighten=settings.straighten if start == "straighten" else cached[0].straighten)
+        if start in ("match", "export"):        # they need only the finished files
             cached = None, None
-        elif cached is None or cached[0] != self.fuse_settings() or (start == "straighten" and cached[1].merged is None):
-            reason = "no cached copy" if cached is None or cached[0] == self.fuse_settings() else "options changed since it was processed"
-            self.status.setText(f"Processing photo {index + 1} again ({reason})…")
+        elif start == "photo" or cached is None or cached[0] != settings or (start == "straighten" and cached[1].merged is None):
+            reason = "no cached copy" if cached is None or cached[0] == settings else "options changed since it was processed"
+            self.status.setText(f"Processing photo {index + 1}…" if start == "photo" else f"Processing photo {index + 1} again ({reason})…")
+            made = index in self.results
             self._refusing_one = True
             self.progress.setMaximum(1)
             self.progress.setValue(0)
-            self.start_worker(FuseWorker(self.brackets, self.output_dir, self.fuse_settings(),
-                                         *self.post_settings(index), indices=[index],
+            self.start_worker(FuseWorker(self.brackets, Path(self.results[index][1]).parent if made else self.output_dir,
+                                         self.fuse_settings(), *self.post_settings(index), indices=[index],
                                          replace_sky=self.replace_skies.isChecked(),
                                          web_export=self.web_export.isChecked(), track=False,
                                          sky_path=self.sky_gallery.path(), strength=self.lighting.value()/100,
-                                         previews=self.step_previews, shoot=manual.copy(self._auto[index]),
+                                         frames_per_bracket=self.frames_per_bracket.value(),
+                                         previews=self.step_previews, shoot=manual.copy(self._auto[index] if made else self._shoot),
                                          by_hand={index: manual.copy(self._manual.get(index))}))
             return
-        if record is not None:
-            self._pipeline[index] = deepcopy(record)    # the old one comes back if this fails
-        if start != "export":
+        if record is None:                              # finished in an earlier session: only what runs now is known
+            record = {**new_pipeline_record(time.perf_counter()), "partial": True}
+        self._pipeline[index] = record = deepcopy(record)       # the old one comes back if this fails
+        for name in RUNS[start]:
+            record["steps"][name] = {"status": "pending", "note": "", "t0": None, "secs": None}
+        if start not in ("match", "export"):
             self._fused_cache.move_to_end(index)
         worker = PostWorker(index, start, cached[1], self.values(index), self.results[index][1],
                             source_path=self.results[index][0],
                             replace_sky=self.replace_skies.isChecked(),
                             web_export=self.web_export.isChecked(), exterior=self._verdicts.get(index, ASK),
                             sky_path=self.sky_gallery.path(), strength=self.lighting.value()/100,
-                            previews=self.step_previews)
+                            previews=self.step_previews, photos=self.match_groups() if start == "match" else None)
         worker.step_changed.connect(self.on_correction_step)
         worker.preview_ready.connect(self.on_step_preview)
         thread = QThread(self)
@@ -3077,6 +3281,8 @@ class MainWindow(QMainWindow):
         self._post_thread, self._post_worker = thread, worker
         self.process_button.setEnabled(False)
         self.update_sky_buttons()
+        self.update_tools()
+        self.refresh_pipeline_view()
         self.status.setText(f"Updating photo {index + 1}…")
         thread.start()
 
@@ -3088,12 +3294,13 @@ class MainWindow(QMainWindow):
             self._sky_display_index = None
             self._sky_display_mode = None
         if error:
+            self._match_next = None
             self.keep_adjusted_row(error)
             return
         made, found = self._post_worker.values, self.take_recognised()
         if self.values(index) == made:
             self._applied[index] = made, manual.copy(self._manual.get(index))
-            self.save_values(index, **found)
+            self.save_values(index, **self.own_room(index), **found)
         else:                                       # moved again meanwhile: still in the queue
             self._applied[index] = made, manual.difference(self._auto[index], made)
         self.end_quick_preview()
@@ -3104,6 +3311,7 @@ class MainWindow(QMainWindow):
             self._preview_cache[index] = (before, after, sizes)  # same pixels size, so sizes still hold
         if index == self._preview_wanted:
             self.show_preview(index)
+        self._run_one = None
         self.status.setText(f"Photo {index + 1} updated in {seconds:.1f} s.")
 
     @Slot()
@@ -3114,7 +3322,9 @@ class MainWindow(QMainWindow):
         if self._close_pending:
             self.close()
             return
-        self.run_post_queue()
+        self.refresh_pipeline_view()
+        if not self.run_match_next():
+            self.run_post_queue()
 
     # --- sky-mask review -------------------------------------------------------
 
@@ -3478,8 +3688,9 @@ class MainWindow(QMainWindow):
             photo.quality = quality["verdict"], plain_reasons(quality)
             photo.ev_spread = quality["metrics"].get("ev_spread")
             photo.check_secs = quality.get("secs")
+        photo.check_since = self._check_started.get(index)
         photo.steps = record["steps"] if record else None
-        photo.earlier = index in self.results and record is None
+        photo.earlier = index in self.results and (record is None or record.get("partial", False))
         photo.warnings = self._run_warnings.get(index, [])
         if index in self._applied:
             colour = self._applied[index][0]["colour"]
@@ -3735,7 +3946,8 @@ class MainWindow(QMainWindow):
             self.request_thumbnail(index)
         live = self._run_active and index is not None and index == self._live_index
         again = next((worker for worker in (self._post_worker, self._sky_worker) if worker is not None), None)
-        self.strip.show_photo(photo, live, live or index is not None and getattr(again, "index", None) == index)
+        live = live or index is not None and getattr(again, "index", None) == index
+        self.strip.show_photo(photo, live, live)
         self.panel.show_step(self._step, self.strip.cells[self._step].told)
         self.panel.set_note(self.warnings_about(index))
         self.follow_button.setVisible(self._run_active and not self._refusing_one)
@@ -3953,9 +4165,11 @@ class MainWindow(QMainWindow):
     def on_fuse_finished(self, fused, failed, cancelled):
         if self._refusing_one and not fused:
             reasons = self._fail_reasons + [self._stop_reason, "cancelled" if cancelled else "the run stopped"]
-            self._run_started = None
+            self._run_started = self._match_next = None
             self.keep_adjusted_row(next(reason for reason in reasons if reason))
+            self.show_totals()
             return
+        cancelled = cancelled and not self._refusing_one        # that one photo is finished
         skipped = 0 if self._refusing_one else len(self.brackets) - len(self.processable())
         problems, reason = len(self._problems), self._stop_reason
         left = len(self._run_indices) - fused - failed if reason else 0
@@ -3990,6 +4204,9 @@ class MainWindow(QMainWindow):
                     item.setText(f"{item.text()}  — not processed: the run stopped")
         if not self._refusing_one and self._preview_wanted in self.results:
             self.list.setCurrentItem(self.bracket_items[self._preview_wanted])
+        if self._refusing_one:
+            self.show_totals()
+            self._run_one = None
         self.update_count()
         self.show_run_toast(fused, failed, cancelled, skipped, problems, reason, left)
 
@@ -4058,7 +4275,9 @@ class MainWindow(QMainWindow):
             self.close_shoot()
             return
         self.offer_resume()
-        self.run_post_queue()
+        self.update_tools()
+        if not self.run_match_next():
+            self.run_post_queue()
 
     def update_count(self):
         total = len(self.brackets)

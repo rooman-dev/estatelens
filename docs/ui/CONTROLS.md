@@ -31,7 +31,9 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Use my own… | Sky: adds your photo to the grid and chooses it. It is found again when the shoot is reopened |
 | Match tone | Match: **Match photos in this shoot** |
 | Web export | Export: **Save a web copy** |
-| Copy to all photos | Bottom of the right panel in Straighten, Colour and Export |
+| Copy to all | Beside Auto and Manual in Straighten, Colour and Export |
+| Run on this photo (new) | Bottom of the right panel in every module |
+| Process from the start (new) | **File** menu, after a run was stopped: every photo again, with the settings in the window |
 | Reset | Bottom of the right panel in Merge, Straighten, Colour, Sky, Match and Export |
 
 ## Settings by hand
@@ -51,7 +53,11 @@ The app decides first; you have the final say, photo by photo.
 - **Auto** is on until you change something. Turn it back on to use the app's values; turn it off
   again and yours come back.
 - **Reset** goes back to automatic, forgets your values for that step and puts the switches on that page back.
-- **Copy to all photos** gives the step's values to every other photo. It asks first and says how many change.
+- **Run on this photo** does the module's step for the selected photo only, with the settings on screen, and then
+  the later steps that depend on it. Other photos and their files stay as they are. Exposures and Merge start from
+  the camera files. So does every step of a photo that is not processed yet, or was finished in an earlier session
+  (Match and Export need only the finished files). Check only looks at the camera files again.
+- **Copy to all** gives the step's values to every other photo. It asks first and says how many change.
 - Dragging shows a quick preview. The full file is made when you let go, starting at the step you
   changed. If that fails, the old file stays.
 - Your values are saved with the shoot. With no photo selected, Colour and Export change the values

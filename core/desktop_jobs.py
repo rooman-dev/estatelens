@@ -93,9 +93,9 @@ def save_values(bracket, **values):
                          (json.dumps(dict(json.loads(row["settings"]), **values)), row["job_id"]))
 
 
-def queue(conn, brackets, indices, out_dir, options, saved=None, manual=None):
+def queue(conn, brackets, indices, out_dir, options, saved=None, manual=None, batch=None):
     """Create or reset the whole batch atomically, before starting its first frame.
-    `manual`: {index: values set by hand}, saved with each job."""
+    `manual`: {index: values set by hand}, saved with each job. `batch`: add the photos to that run."""
     ids, manual = {}, manual or {}
     with conn:
         if saved:
@@ -109,7 +109,7 @@ def queue(conn, brackets, indices, out_dir, options, saved=None, manual=None):
             return ids
 
         stamp = scheduler.now()
-        batch = stamp + "-" + uuid4().hex
+        batch = batch or stamp + "-" + uuid4().hex
         for i in indices:
             bracket = brackets[i]
             key = files_key(bracket)
@@ -129,6 +129,25 @@ def queue(conn, brackets, indices, out_dir, options, saved=None, manual=None):
                 conn.execute("INSERT INTO runs (job_id, old_status, new_status, timestamp) "
                              "VALUES (?, NULL, 'pending', ?)", (ids[i], stamp))
     return ids
+
+
+def record_one(brackets, i, out_path, options, manual, result, **more):
+    """Photo `i` was processed on its own: save it as done, as part of the folder's last run if there is one.
+    `result`: what record_result() takes. The other photos' jobs stay as they are."""
+    saved = match(lookup(brackets[i][0]["path"].parent), brackets)
+    waits = saved is not None and not saved.finished        # Resume still matches the whole shoot
+    with closing(scheduler.connect(scheduler.DEFAULT_DB)) as conn:
+        if saved and i in saved.rows:
+            job = saved.rows[i]["job_id"]
+            scheduler.set_status(conn, job, "running", output_path=str(Path(out_path).resolve()), error=None)
+        else:
+            job = queue(conn, brackets, [i], Path(out_path).parent, options, manual={i: manual},
+                        batch=saved.settings["desktop_run"] if saved else None)[i]
+        record_result(conn, job, **result)
+        if not waits:
+            with conn:
+                conn.execute("UPDATE jobs SET tone_result = 'processed on its own' WHERE job_id = ?", (job,))
+    save_values(brackets[i], manual=manual, **more)
 
 
 def record_result(conn, job_id, group, scene, actual_half, memory_note, warnings, error,

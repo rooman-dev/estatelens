@@ -234,8 +234,12 @@ class WorkPageTests(unittest.TestCase):
             self.assertFalse(w.resets[step].isEnabled(), step)
         self.assertEqual(w._shoot, manual.defaults())
         self.assertEqual((w.brightness.value(), w.lighting.value(), w.sky_gallery.path()), (0, 40, sky_presets.DEFAULT))
-        self.assertEqual({step for step, feet in w.panel.feet.items() for b in feet.findChildren(QPushButton)
-                          if b.text().startswith("Copy")}, {"straighten", "colour", "export"})
+        def having(places, text):
+            return {step for step, place in places.items() for b in place.findChildren(QPushButton) if b.text() == text}
+
+        # "Copy to all" is beside Auto and Manual, and every footer has "Run on this photo".
+        self.assertEqual(having(w.panel.pages, "Copy to all"), {"straighten", "colour", "export"})
+        self.assertEqual(having(w.panel.feet, "Run on this photo"), {step.id for step in STEPS})
 
     def test_the_progress_shown_is_the_modules_that_really_ended(self):
         self.assertEqual([set(m) for m in MODULES], [set(s.reports) for s in STEPS])

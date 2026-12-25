@@ -412,7 +412,7 @@ class AutoSwitch(ToggleSwitch):
         return QSize(160, 36)
 
     def minimumSizeHint(self):
-        return self.sizeHint()
+        return QSize(136, 36)
 
     def hitButton(self, pos):
         """Only the half that is not chosen does something."""

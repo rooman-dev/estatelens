@@ -57,7 +57,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from core.image_io import extra_path, remove_extra, imread_any, write_image, writing
+from core.image_io import existing_extra, extra_path, remove_extra, imread_any, write_image, writing
 
 log = logging.getLogger(__name__)
 
@@ -451,7 +451,7 @@ def tone_step(items, web_export=False, strength=DEFAULT_STRENGTH, db_path=None, 
                                       strength, MAX_DL, MAX_DAB, result)
                 reports.append(report)
                 if report.status == "corrected":
-                    _replace_output(item["out_path"], result.corrected.pop(item["name"]), quality)
+                    replace_output(item["out_path"], result.corrected.pop(item["name"]), quality)
                     if web_export:
                         corrected = imread_any(item["out_path"], cv2.IMREAD_COLOR)
                         datashield.web_step(cv2.cvtColor(corrected, cv2.COLOR_BGR2RGB),
@@ -464,7 +464,43 @@ def tone_step(items, web_export=False, strength=DEFAULT_STRENGTH, db_path=None, 
     return outcome
 
 
-def _replace_output(out_path, corrected_bgr, quality):
+def match_one(photos, index, strength=DEFAULT_STRENGTH):
+    """Match only photo `index` to the photos of its group; no file is written, and no other photo changes.
+
+    photos: {index: (output path, group)}. Every photo is measured as it was before any matching, so
+    the target is the one tone_step() finds for the whole shoot.
+    Returns (status, reason or None, applied dL, corrected BGR image or None).
+    """
+    group = photos[index][1]
+    if group == UNSURE_GROUP:
+        return "skipped", "scene unsure: not matched with interiors or exteriors", 0.0, None
+    members = {i: path for i, (path, other) in photos.items() if other == group}
+    if len(members) < MIN_GROUP_SIZE:
+        return "skipped", f"group '{group}' has {len(members)} images, needs {MIN_GROUP_SIZE}", 0.0, None
+    stats, own = {}, None
+    for i, path in members.items():
+        path = before_matching(path)
+        image = imread_any(path, cv2.IMREAD_COLOR)
+        if image is None:
+            raise OSError(f"could not read {path}")
+        stats[i] = measure(image)
+        if i == index:
+            own = image
+    result = SyncResult()
+    # The stats go in as a generator, as in tone_step(). group_target() reads it three times, so only the
+    # brightness target is found and colour is left alone; both have to be corrected together.
+    target = group_target(stats[i] for i in members)
+    report = _correct_one(index, group, own, stats[index], target, strength, MAX_DL, MAX_DAB, result)
+    return report.status, report.reason, report.applied_dL, result.corrected.get(index)
+
+
+def before_matching(out_path):
+    """The photo as it was before tone matching: its _untoned copy, or the photo itself."""
+    untoned = existing_extra(untoned_path(out_path))
+    return untoned if untoned.is_file() else Path(out_path)
+
+
+def replace_output(out_path, corrected_bgr, quality=95):
     """Keep the current output as _untoned, then write the corrected one in its place."""
     out_path = Path(out_path)
     temporary = out_path.with_name(out_path.stem + ".tone.tmp" + out_path.suffix)
