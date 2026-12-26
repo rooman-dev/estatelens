@@ -1,10 +1,16 @@
 """Small copies of one photo after each processing step, for the step strip and the viewer.
 
 Display only: nothing in the pipeline reads them back. Every copy is written to a temporary
-folder as it arrives; the last KEEP photos also stay in memory. The folder is deleted when the
-window closes. The worker thread writes while the window reads, so every access takes the lock.
+folder as it arrives; the last KEEP photos also stay in memory. That folder is deleted when the
+window closes, so save() first copies a finished photo's pictures and step reports next to the database, and
+load() brings them back when the shoot is opened again. They are used only while the finished file
+is still the one they were made with. The worker thread writes while the window reads, so every
+access takes the lock.
 """
 
+import hashlib
+import json
+import shutil
 import tempfile
 import threading
 from collections import OrderedDict
@@ -14,8 +20,22 @@ import cv2
 import numpy as np
 from PySide6.QtGui import QImage
 
+from core import scheduler
+
 PREVIEW_LONG_EDGE = 1200
 KEEP = 10                   # photos whose previews stay in memory
+SAVED_PHOTOS = 300          # the oldest are deleted above this
+
+
+def saved_folder(output):
+    """One folder per finished photo, next to the database; data/ is never committed."""
+    return scheduler.DEFAULT_DB.with_name("step_previews") / hashlib.sha1(str(Path(output).resolve()).encode()).hexdigest()[:16]
+
+
+def stamp(output):
+    """Tells whether the finished file is still the same one."""
+    stat = Path(output).stat()
+    return [stat.st_size, stat.st_mtime_ns]
 
 
 def downscale(img, long_edge=PREVIEW_LONG_EDGE):
@@ -88,7 +108,9 @@ class StepPreviews:
         """Forget these steps of a photo, or all of them."""
         with self._lock:
             for key in [k for k in self._files if k[0] == photo and (not steps or k[1] in steps)]:
-                self._files.pop(key).unlink(missing_ok=True)
+                path = self._files.pop(key)
+                if path.parent == Path(self._folder.name):      # a saved one stays until it is saved again
+                    path.unlink(missing_ok=True)
                 self._memory.get(photo, {}).pop(key[1], None)
 
     def clear(self):
@@ -96,6 +118,43 @@ class StepPreviews:
             for photo in {k[0] for k in self._files}:
                 self.drop(photo)
             self._memory.clear()
+
+    def save(self, photo, output, steps):
+        """Keep the pictures and step reports of a finished photo for the next session."""
+        folder = saved_folder(output)
+        with self._lock:
+            files = {step: path for (index, step), path in self._files.items() if index == photo}
+            if not files:
+                return
+            new = folder.with_name(folder.name + "_new")
+            shutil.rmtree(new, ignore_errors=True)
+            new.mkdir(parents=True)
+            for step, path in files.items():
+                shutil.copyfile(path, new / f"{step}.jpg")
+            reports = {name: {**report, "t0": None} for name, report in steps.items()}
+            (new / "steps.json").write_text(json.dumps({"stamp": stamp(output), "steps": reports}), encoding="utf-8")
+            shutil.rmtree(folder, ignore_errors=True)
+            new.replace(folder)
+            for step, path in files.items():
+                if path.parent == folder:               # it was read from there; it still is
+                    self._files[photo, step] = folder / f"{step}.jpg"
+        others = sorted((p for p in folder.parent.iterdir() if p.is_dir()), key=lambda p: p.stat().st_mtime)
+        for old in others[:-SAVED_PHOTOS]:
+            shutil.rmtree(old, ignore_errors=True)
+
+    def load(self, photo, output):
+        """Bring back what save() kept. The step reports, or None if there is nothing for this finished file."""
+        folder = saved_folder(output)
+        try:
+            kept = json.loads((folder / "steps.json").read_text(encoding="utf-8"))
+            if kept["stamp"] != stamp(output):
+                return None
+            with self._lock:
+                for path in folder.glob("*.jpg"):
+                    self._files.setdefault((photo, path.stem), path)
+            return kept["steps"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
 
     def close(self):
         with self._lock:

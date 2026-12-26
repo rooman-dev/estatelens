@@ -92,7 +92,7 @@ from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_pr
 from ui.style import T, apply_theme, dark_title_bar
 from ui.viewer import ImagePane, Viewer
 from ui.work_page import BAR_HEIGHT, MARGIN, STAT_HEIGHT, PhotoCard, ToolButton, ToolColumn, WorkPage
-from ui.steps import NO_PREVIEW, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell
+from ui.steps import NO_PREVIEW, NOT_KEPT, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell
 from ui.widgets import (
     KEPT, MODULES, SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, THUMB_ROLE, UPDATING, WORK_WORDS, AnimatedButton, BracketList,
     ElidedLabel, FolderCard, PickBox, ProgressBar, Slider, ToggleSwitch, count_photos, modules_done, new_pipeline_record,
@@ -2202,6 +2202,8 @@ class MainWindow(QMainWindow):
         if all(i in self._frame_cache for i in first) or not self._checks_left:
             self.pages.setCurrentWidget(self.work)
             self.list.setFocus()
+            if self.bracket_items and self.list.currentItem() is None and self._preview_wanted is None:
+                self.show_preview(0)    # its exposures, not an empty page; not selected, so the settings stay for all
 
     def scan(self):
         """(Re)group the input folder; keeps the chosen output folder."""
@@ -2539,6 +2541,18 @@ class MainWindow(QMainWindow):
         self.status.setText(run_summary(n, self.look_count()))
         self.status.setToolTip(f"Saved in {self.output_dir}")
 
+    def save_previews(self, *indices):
+        """Keep the step pictures of finished photos, so their before and after are there when the shoot is reopened."""
+        for i in indices or list(self.results):
+            record = self._pipeline.get(i)
+            if i not in self.results or record is None or record.get("partial") \
+                    or any(r["status"] in ("running", "waiting") for r in record["steps"].values()):
+                continue
+            try:
+                self.step_previews.save(i, self.results[i][1], record["steps"])
+            except OSError:
+                pass                            # a full disk: the photo itself is finished
+
     def look_count(self):
         """How many finished photos the list marks with "Needs a look"."""
         rows = self.list.itemDelegate()
@@ -2564,6 +2578,10 @@ class MainWindow(QMainWindow):
                     self._turn[i] = settings["auto_angle"]
                 self._applied[i] = self.values(i), manual.copy(self._manual.get(i))
                 warnings = self._saved_rows[i] = plain_warning(row["warnings"] or "")
+                if i not in self._pipeline:
+                    steps, record = self.step_previews.load(i, out), new_pipeline_record(time.perf_counter())
+                    if steps is not None and steps.keys() == record["steps"].keys():
+                        self._pipeline[i] = {**record, "t1": record["t0"], "ok": True, "steps": steps}
                 kept = f" · {settings['kept']}" if settings.get("kept") and not settings.get("corrected") else ""
                 item = self.bracket_items[i]
                 item.setText(f"{item.text().split('  —')[0]}  — ✓ {warnings}{out.name}{kept}")
@@ -3076,6 +3094,7 @@ class MainWindow(QMainWindow):
         if index == self.selected_index():
             self._sky_display_index = self._sky_display_mode = None
             self.show_preview(index)
+        self.save_previews(index)
         self.status.setText(f"Scene corrected to {SCENE_NAMES[label]}.")
 
     def on_slider_released(self, slider):
@@ -3346,6 +3365,11 @@ class MainWindow(QMainWindow):
             self.keep_adjusted_row(error)
             return
         made, found = self._post_worker.values, self.take_recognised()
+        record, earlier = self._pipeline.get(index), (self._before_adjustment or (None,) * 4)[3]
+        if record is not None and earlier is not None:
+            for name, report in record["steps"].items():
+                if report["status"] == "pending" and earlier["steps"][name]["status"] != "pending":
+                    record["steps"][name] = earlier["steps"][name]      # not needed this time: as it was
         if self.values(index) == made:
             self._applied[index] = made, manual.copy(self._manual.get(index))
             self.save_values(index, **self.own_room(index), **found)
@@ -3357,10 +3381,12 @@ class MainWindow(QMainWindow):
         if index in self._preview_cache and after is not None:
             before, _old_after, sizes = self._preview_cache[index]
             self._preview_cache[index] = (before, after, sizes)  # same pixels size, so sizes still hold
+        self.save_previews(index)
         if index == self._preview_wanted:
             self.show_preview(index)
         self._run_one = None
-        self.status.setText(f"Photo {index + 1} updated in {seconds:.1f} s.")
+        self.status.setText(f"Photo {index + 1} is updated." if self._post_worker.start == "match" else
+                            f"Photo {index + 1} updated in {seconds:.1f} s.")
 
     @Slot()
     def on_post_thread_finished(self):
@@ -3464,17 +3490,19 @@ class MainWindow(QMainWindow):
             self.show_sky_composite(index)
             return
         if preview.overlay is not None:
-            self.zoom.reset(self.zoom.sizes)
-            self.after_pane.set_image(preview.overlay)
+            self.show_beside(preview.overlay)
             self.after_caption.setText("Detected sky")
             self._sky_display_index = index
             self._sky_display_mode = "mask"
         if preview.reason == aeroswap.TOO_DARK:
             self.preview_status.setText(f"{aeroswap.TOO_DARK}. Original output unchanged.")
+            self.say_not_done(f"{aeroswap.TOO_DARK}.")
             self.update_sky_buttons()
             return
         choice = " You can still choose a blue-hour sky and press Preview sky." if preview.night else ""
         self.preview_status.setText(f"Sky not replaced: {preview.reason}. Original output unchanged.{choice}")
+        self.say_not_done(f"Sky not replaced: {preview.reason}." + (" Set Scene to Exterior to replace it."
+                                                                   if preview.verdict is None else ""))
         self.update_sky_buttons()
 
     @Slot()
@@ -3495,16 +3523,30 @@ class MainWindow(QMainWindow):
             if self._sky_display_mode == "window":          # an older try with another sky
                 self.show_photo_selected()
             self.preview_status.setText(f"Window sky not changed: {problem}. Original output unchanged.")
+            self.say_not_done(f"Window sky not changed: {problem}.")
             return
         self.show_sky_step()
-        self.zoom.reset(self.zoom.sizes)
-        self.after_pane.set_image(image)
+        self.show_beside(image)
         self.after_caption.setText("Preview, not saved")
         self._sky_display_index, self._sky_display_mode, self._window_sky = index, "window", sky_path
+        self.status.setText("Window sky preview, not saved.")
         self.preview_status.setText(
             f"Sky behind the window glass ({share:.0%} of the photo) replaced with {sky_presets.name(sky_path)}. "
             "Check the window frames and trees. Save version writes a new file; the original remains unchanged.")
         self.update_sky_buttons()
+
+    def say_not_done(self, text):
+        """The answer to a pressed button, where it is seen: the panel's own note can be below its edge."""
+        self.status.setText(text)
+        self.toast.show_message(text, "warning")
+
+    def show_beside(self, image):
+        """A sky preview next to the photo, also where Sky changed nothing and one picture was on screen."""
+        self.zoom.reset(self.zoom.sizes)
+        if not self.after_column.isVisibleTo(self):
+            self.after_column.setVisible(True)
+            self.before_caption.setText("Before")
+        self.after_pane.set_image(image)
 
     def show_sky_step(self):
         """The manual sky preview is drawn in the Sky step: go there first."""
@@ -3578,11 +3620,11 @@ class MainWindow(QMainWindow):
             self.preview_preset(sky_path)
             return
         self.show_sky_step()
-        self.zoom.reset(self.zoom.sizes)
-        self.after_pane.set_image(image)
+        self.show_beside(image)
         self.after_caption.setText("Preview, not saved")
         self._sky_display_index = index
         self._sky_display_mode = "composite"
+        self.status.setText("Sky preview, not saved.")
         coverage = self._sky_cache[index].coverage
         sky_name = sky_presets.name(sky_path) if sky_path else "a clear blue sky"
         self.preview_status.setText(
@@ -3841,10 +3883,12 @@ class MainWindow(QMainWindow):
             self.render_frames(index)
             return
         after = self.picture_after(index, step.id) if told.status in ("done", "idle") else None
-        missing = {"none": NOT_RUN, "earlier": NO_PREVIEW, "failed": told.result, "running": "Working…",
+        missing = {"none": NOT_RUN, "earlier": NOT_KEPT, "failed": told.result, "running": "Working…",
                    "waiting": told.result}.get(told.status, NO_PREVIEW)
         if told.status == "earlier" and step.id == "export" and index in self._preview_cache:
             after = self._preview_cache[index][1]            # the finished photo itself is on disk
+        if told.status == "earlier" and step.id == "scene" and index in self._preview_cache:
+            after = self._preview_cache[index][1]            # what was recognised: any copy of the photo will do
         earlier = told.status == "earlier" and step.id in ("straighten", "colour")
         if earlier and index in self.results:                # no step pictures: the first and the finished photo
             missing = "Loading…"
@@ -3852,9 +3896,11 @@ class MainWindow(QMainWindow):
                 after = self._preview_cache[index][1]
         self.preview_status.setText("")                      # the facts above it say how the step went
         unmatched = step.id == "match" and told.status == "idle"
-        if step.id == "scene" or unmatched:                      # nothing to compare: one picture
+        same = step.id in ("straighten", "sky") and told.status == "idle"     # two equal photos would look like a fault
+        if step.id == "scene" or unmatched or same:              # nothing to compare: one picture
             self.after_column.setVisible(False)
             self.before_caption.setText(
+                f"Not changed: {told.result[0].lower()}{told.result[1:]}" if same else
                 "Not changed" + (", matching is off" if told.result == "Off" else "") if unmatched else
                 {True: "Recognised as outdoors", False: "Recognised as indoors"}.get(self._verdicts.get(index), "Not sure"))
             self.after_pane.clear_image()
@@ -4162,6 +4208,7 @@ class MainWindow(QMainWindow):
             if record["t0"] is None:                  # never started (cancelled): forget it
                 del self._pipeline[i]
                 self.set_pipeline_row(i)
+        self.save_previews(*self._run_indices)
         self.refresh_pipeline_view()
 
     @Slot()

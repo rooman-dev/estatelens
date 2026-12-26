@@ -52,6 +52,7 @@ STEPS = (
 BY_ID = {step.id: step for step in STEPS}
 NOT_RUN = "Not run"
 NO_PREVIEW = "No preview saved"
+NOT_KEPT = "Not kept from last time.\nPress Run on this photo to see it."
 # The preview each step leaves behind, in order (see StepPreviews); a step that changed nothing leaves none.
 PICTURES = (("merge", "merge"), ("straighten", "straighten"), ("colour", "enhance"), ("scene", None),
             ("sky", "sky"), ("match", "tone"), ("export", "web"))
@@ -326,7 +327,7 @@ class StepCell(QAbstractButton):
         p.setPen(QColor(T.SUCCESS if self.since is not None else "#D5D9E3" if chosen else "#8F95A4"))
         p.drawText(QRectF(0, 61, self.width(), 18), Qt.AlignCenter, self.time_text())
         if self.step.ai:
-            draw_ai_tag(p, QRectF(middle + 21, 3, 19, 17), self.font(), 1.0 if chosen else 0.9 if over else 0.8)
+            draw_ai_tag(p, QRectF(min(middle + 21, self.width() - 20), 3, 19, 17), self.font(), 1.0 if chosen else 0.9 if over else 0.8)
         if self.live:
             line = QRectF(14, 80, self.width() - 28, 3)
             p.setPen(Qt.NoPen)

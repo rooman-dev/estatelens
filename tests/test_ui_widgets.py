@@ -266,11 +266,11 @@ class StepTests(unittest.TestCase):
 
         def level(pane):
             return None if pane._image is None else round(pane._image.pixelColor(5, 5).red(), -1)
-        for step, before, after in (("straighten", 10, 10), ("colour", 10, 60), ("sky", 60, 120),
+        for step, before, after in (("colour", 10, 60), ("sky", 60, 120),
                                     ("export", 120, 180)):
             window.pick_step(step)
             self.assertEqual((step, level(window.before_pane), level(window.after_pane)), (step, before, after))
-        for step, only in (("scene", 60), ("match", 120)):   # nothing to compare: one picture
+        for step, only in (("straighten", 10), ("scene", 60), ("match", 120)):   # nothing to compare: one picture
             window.pick_step(step)
             self.assertEqual((step, level(window.before_pane)), (step, only))
             self.assertTrue(window.after_column.isHidden())

@@ -179,9 +179,11 @@ class RunTests(TempFolder):
         for step in ("straighten", "colour"):
             w.pick_step(step)
             self.assertIsNotNone(w.before_pane.frame())
-            self.assertIsNotNone(w.after_pane.frame())
-            self.assertEqual((w.before_caption.text(), w.after_caption.text()), ("From the camera", "Finished"))
+            self.assertEqual(w.after_column.isHidden(), step == "straighten")       # off in this run: one picture
             self.assertNotIn("No preview", w.strip.cells[step].told.result)
+        self.assertEqual((w.before_caption.text(), w.after_caption.text()), ("Before", "After"))
+        w.pick_step("merge")
+        self.assertIsNotNone(w.after_pane.frame())
 
     def test_resume_after_crash_retries_running_even_if_output_exists(self):
         rows = self.cancel_after_one()

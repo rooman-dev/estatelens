@@ -117,5 +117,39 @@ class CallbackTests(unittest.TestCase):
         self.assertFalse(store.has(0, "sky") or store.has(0, "straighten"))     # those changed nothing
 
 
+class SavedPreviewsTest(unittest.TestCase):
+    """The before and after pictures of a finished photo are there again when its shoot is reopened."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.output = Path(folder.name) / "photo_fused.jpg"
+        self.output.write_bytes(b"finished")
+        patcher = mock.patch("core.scheduler.DEFAULT_DB", Path(folder.name) / "test.db")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.steps = {"merge": {"status": "done", "note": "3 exposures merged", "t0": 5.0, "secs": 2.0}}
+        first = StepPreviews()
+        first.put(0, "merge", np.full((40, 60, 3), 120, np.uint8))
+        first.save(0, self.output, self.steps)
+        first.close()
+
+    def test_back_after_closing(self):
+        again = StepPreviews()
+        self.addCleanup(again.close)
+        self.assertEqual(again.load(3, self.output)["merge"]["note"], "3 exposures merged")
+        self.assertIsNotNone(again.get(3, "merge"))
+        again.save(3, self.output, self.steps)              # saved again from the place it was read from
+        self.assertIsNotNone(StepPreviews().load(0, self.output))
+        again.clear()                                       # a new scan forgets them, but keeps them on disk
+        self.assertIsNotNone(again.load(3, self.output))
+
+    def test_not_used_for_another_finished_file(self):
+        self.output.write_bytes(b"made again elsewhere")
+        store = StepPreviews()
+        self.addCleanup(store.close)
+        self.assertIsNone(store.load(0, self.output))
+        self.assertIsNone(store.get(0, "merge"))
+
 if __name__ == "__main__":
     unittest.main()
