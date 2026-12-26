@@ -14,7 +14,17 @@ location data removed.
 | Install, run the app or batch tool, run the tests | [SETUP_AND_RUN.md](SETUP_AND_RUN.md) |
 | Shoot new brackets for testing | [SHOOTING_GUIDE.md](SHOOTING_GUIDE.md) |
 | See how the modules are tested and the latest numbers | [TESTING.md](TESTING.md) |
+| Read the results on one page, in plain words | [RESULTS.md](RESULTS.md) |
 | See how the blur check and its thresholds were chosen | [blur_metric_evaluation.md](blur_metric_evaluation.md) |
+
+## Credits and licences
+
+- **Places365:** SceneSense uses the ResNet18 taught on Places365 by B. Zhou, A. Lapedriza, A. Khosla,
+  A. Oliva and A. Torralba (*Places: A 10 million Image Database for Scene Recognition*, TPAMI 2017), shared under
+  **CC BY** at [github.com/CSAILVision/places365](https://github.com/CSAILVision/places365). Changed by us: its
+  answer layer is replaced by our two small layers, and it is stored at half precision.
+- **Our training photos are for research use only** (ADE20K, Places365, MIT Indoor-67). That is fine for this
+  final year project; a commercial product would need other training photos.
 
 ## Older records (kept for history)
 

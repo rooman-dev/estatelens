@@ -60,7 +60,7 @@ Details and how each number was checked: [TESTING.md](TESTING.md).
 - **De-ghosting is new and lightly tested:** checked on one synthetic scene and our 17 brackets (no ground truth for those, judged by eye). Replaced areas are a little noisier (they come from one exposure), parts of a moving TV picture that by chance matched aren't caught, and near objects that shift against far ones (parallax) are only partly fixed.
 - **Skies behind trees, in haze, or in small patches between buildings** are often left unreplaced (safe, but missed): 2 of 7 skies on the public exterior test, which left the hardest cases out.
 - **SceneSense room type:** v4 (25 Dec, a network that learned places) leaves about 1 in 9 room photos as "other" (v3: about 1 in 4).
-- **Public datasets overlap:** 109 test photos turned up as copies of training photos across ADE20K, Places365 and Indoor-67. They are left out of all SceneSense scores, but any number from before 15 Dec that mixed these sets would have been too kind.
+- **Public datasets overlap** (checked again 26 Dec, also against the 1.8 million photos v4's network learned from: 131 more test photos left out, see [TESTING.md](TESTING.md)): 109 test photos turned up as copies of training photos across ADE20K, Places365 and Indoor-67. They are left out of all SceneSense scores, but any number from before 15 Dec that mixed these sets would have been too kind.
 - **Licence:** SceneSense (ADE20K, Places365, MIT Indoor-67) and AeroSwap v2 (ADE20K) were trained on data that allows research use only. Fine for the FYP; a commercial product would need other training data.
 - The desktop app cannot resume an interrupted batch; the batch tool (IronCore) can.
 

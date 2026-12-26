@@ -122,8 +122,8 @@ used, v3 answers instead.
   places2.csail.mit.edu), stored at half precision without its 365-way answer layer. Its makers (B. Zhou, A. Lapedriza,
   A. Khosla, A. Oliva, A. Torralba, "Places: A 10 million Image Database for Scene Recognition", TPAMI 2017) share the
   network under **CC BY**: name them wherever it is used.
-- **Two small layers:** made exactly as v3's, from the same photos (commands in `docs/SETUP_AND_RUN.md`). Those datasets
-  are for research / non-commercial use.
+- **Two small layers:** made with v3's recipe (commands in `docs/SETUP_AND_RUN.md`) from the same three datasets, with
+  2,839 ADE20K photos instead of v3's 2,236. Those datasets are for research / non-commercial use.
 - **Scores against v3**, about 20 ms a photo on the processor: see `docs/TESTING.md`.
 
 # SceneSense v3 (fallback)

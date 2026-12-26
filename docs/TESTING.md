@@ -11,7 +11,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 
 ## 1. Automated tests
 
-`python -m unittest discover -s tests`: **480 tests: 475 pass, 4 skipped, 1 expected failure** (25 December 2026, with ExifTool installed; about 2 minutes in six groups). The 4 skipped tests need local photos that were not on the machine.
+`python -m unittest discover -s tests`: **480 tests: 475 pass, 4 skipped, 1 expected failure** (26 December 2026, in one go with nothing else running, with ExifTool installed; about 3 minutes in six groups). The 4 skipped tests need local photos that were not on the machine.
 
 - The 2 GPS removal tests and 3 Urdu-path metadata tests need ExifTool; without it they are skipped.
 - 1 expected failure, deliberate: fusing in tiles is not byte-identical to fusing the whole image (tiling is off by default).
@@ -86,28 +86,75 @@ type, which v3's house-room layer won. On our own 17 brackets v1, v2 and v3 give
 answer for every photo. Places365's own labels have some mistakes (a kitchen labelled
 "office"), so its numbers carry some label noise.
 
-**SceneSense v3 and v4** (25 December 2026). v4 keeps v3's recipe and training photos, but its
-frozen network is a ResNet18 taught on Places365. Same test sets, scored once after the settings
-were chosen on training photos, copies of training photos left out. The original list of 335
-ADE20K photos was no longer on the machine, so all 864 ADE20K validation photos of those scene
-types were used (710 after leaving out copies); numbers are therefore not comparable with the
-tables above.
+**SceneSense v3 and v4** (25 December 2026, test photos checked again on 26 December). v4 uses v3's
+recipe, but its frozen network is a ResNet18 taught on Places365. Its small layers learned from 2,839
+ADE20K photos (v3: 2,236, a different selection, as v3's list was lost), and the same Places365 (4,480
+training photos) and Indoor-67 sources. The extra photos are not what made it better: v3's network
+trained on v4's photos scores the same as v3 (2,660 right against 2,663; rooms 337 against 338, first run).
+Settings were chosen on training photos only. The original list of 335 ADE20K test photos was lost
+too, so all 864 ADE20K validation photos of those scene types are used, and these numbers can't be
+compared with the tables above.
 
-Right / wrong / no answer:
+**Was any test photo used for training?** Yes, some were; all we found are now left out.
+
+| Check on the 3,037 test photos | Found |
+|---|---|
+| Same photo name in our 11,145 training photos | 0 |
+| Same file or same pixels | 5 (already left out in the first run) |
+| Copies by network features (cosine 0.95 or more, the first run's only check) | 201 left out, 2,836 stayed |
+| Of those 2,836: same picture or same place as one of our training photos (image hashes, features, detail matching; each pair looked at) | **36** left out |
+| Of the rest: same picture or same place in the ResNet18's own training photos, all 1,803,460 of Places365-Standard | **95** left out (59 are copies; 90 are Places365 test photos) |
+| Test photos left | **2,705, of which 457 rooms** |
+
+The 131 new ones are listed in `eval/scenesense_left_out.txt`. The Places365 photos came from a public
+copy (`ljnlonoljpiljm/places365-256px` on Hugging Face) with exactly the official number of photos;
+it has no original file names, so there only pictures could be compared. As a control, 304 test photos
+were shrunk and saved again: all 304 were found. A photo of the same place from a very different
+angle can still be missed. v3's network learned from ImageNet, which was not compared; a match there could
+only help v3. Our own 17 photos were taken in late 2026, years after these datasets.
+
+Right / wrong / no answer, on the photos left (`python -m eval.scenesense_eval`):
 
 | Test set | Inside/outside v3 | v4 | Room type v3 | v4 |
 |---|---|---|---|---|
-| ADE20K (710; 246 rooms) | 705 / 0 / 5 | 709 / 0 / 1 | 189 / 6 / 51 | 226 / 2 / 18 |
-| Places365 (1,916; 150 rooms) | 1756 / 34 / 126 | 1832 / 27 / 57 | 92 / 2 / 56 | 127 / 0 / 23 |
-| Indoor-67 (210; 82 rooms) | 202 / 0 / 8 | 209 / 0 / 1 | 57 / 2 / 23 | 72 / 0 / 10 |
-| All (2,836; 478 rooms) | 2663 / 34 / 139 | **2750 / 27 / 59** | 338 / 10 / 130 | **425 / 2 / 51** |
+| ADE20K (688; 240 rooms) | 683 / 0 / 5 | 687 / 0 / 1 | 183 / 6 / 51 | 220 / 2 / 18 |
+| Places365 (1,823; 142 rooms) | 1667 / 34 / 122 | 1742 / 27 / 54 | 87 / 1 / 54 | 120 / 0 / 22 |
+| Indoor-67 (194; 75 rooms) | 186 / 0 / 8 | 193 / 0 / 1 | 51 / 2 / 22 | 65 / 0 / 10 |
+| All (2,705; 457 rooms) | 2536 / 34 / 135 | **2622 / 27 / 56** | 321 / 9 / 127 | **405 / 2 / 50** |
 
-Photos right only for v3 / only for v4: inside/outside 20 / 107, room type 5 / 92 (both p < 0.0001).
-Wrong answers alone: rooms 10 to 2 (p = 0.04); inside/outside 34 to 27 (p = 0.19, not proven).
-Our 17 brackets: 11 right with v3, 14 with v4; neither calls an indoor photo outdoors, and the
-finished photos are byte-identical. House 1 photo 12 is a closer call with v4 (82%, limit 80%).
-A caveat: the ResNet18 learned from Places365's own training photos; a few ADE20K or Indoor-67
-test photos may have been among them, which can't be checked here.
+First run, before the new check (2,836; 478 rooms): 2663 / 34 / 139 and 2750 / 27 / 59; rooms
+338 / 10 / 130 and 425 / 2 / 51.
+
+- Photos right only for v3 / only for v4: inside/outside 18 / 104, room type 5 / 89 (both p < 0.0001, real).
+- Wrong answers alone: rooms 9 to 2 (p = 0.065) and inside/outside 34 to 27 (p = 0.19). **Neither is proven.**
+- "No answer" for rooms means the app says "other". In 19 of v4's 50 (v3: 25 of 127) the network itself
+  chose "other" with 60% or more, which can also be called wrong.
+
+**Our 17 photos with v4**, as the app answers (it judges the straightened photo before contrast and colour):
+
+| Photo | Correct | v4 says | Confidence | |
+|---|---|---|---|---|
+| House 1, photo 1 | bedroom-living | bedroom-living | 99% | right |
+| House 1, photo 2 | bedroom-living | bedroom-living | 90% | right |
+| House 1, photo 3 | bedroom-living | bedroom-living | 74% | right |
+| House 1, photo 4 | bedroom-living | bedroom-living | 99% | right |
+| House 1, photo 5 | bedroom-living | bedroom-living | 96% | right |
+| House 1, photo 6 | bedroom-living | bedroom-living | 69% | right |
+| House 1, photo 7 | bedroom-living | other | 85% | **wrong** |
+| House 1, photo 8 | bedroom-living | other (best guess bedroom-living, 51%; 60% needed) | not sure | **no answer** |
+| House 1, photo 9 | kitchen | kitchen | 95% | right |
+| House 1, photo 10 | exterior | exterior | 99% | right |
+| House 1, photo 11 | exterior | other (60% outside; 80% needed) | not sure | **no answer** |
+| House 1, photo 12 | exterior | exterior | 82% | right, close to the 80% limit |
+| Uni, photo 1 | other | other (21% outside; under 20% needed) | not sure | right, but only because "not sure" is shown as "other" |
+| Uni, photo 2 | other | other | 99% | right |
+| Uni, photo 3 | other | other | 78% | right |
+| Uni, photo 4 | exterior | exterior | 100% | right |
+| Uni, photo 5 | exterior | exterior | 97% | right |
+
+14 right, 1 wrong, 2 no answer (v3: 11 right). Neither version calls an indoor photo outdoors, and
+the finished photos are byte-identical with both. House 1 photos 6 and 8 are close calls: on the
+finished files, after contrast and colour, their answers swap.
 
 **Match** (25 December 2026): the colour target was always empty, because a list that can be
 read only once was read three times, so only brightness was matched. Fixed. Mean colour distance

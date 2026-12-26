@@ -14,7 +14,8 @@ bathroom, bedroom, living room and child's room photos as right / wrong / "other
 Leak check: ADE20K partly reused photos from the same sources as Places365, so a test photo
 may also sit in a training set. Every test photo is compared with every training photo
 (cosine similarity of the frozen network's 576 numbers); pairs at or above DUPLICATE_COS
-are listed and those test photos are left out of the scores.
+are listed and those test photos are left out of the scores. LEFT_OUT lists more photos to skip,
+found with image hashes and detail matching and confirmed by eye (docs/TESTING.md, 26 December 2026).
 """
 
 import argparse
@@ -35,6 +36,7 @@ INDOOR = ROOT / "data" / "datasets" / "indoor67" / "prepared"
 ROOM = {"kitchen": "kitchen", "bathroom": "bathroom", "bedroom": "bedroom-living",
         "living_room": "bedroom-living", "childs_room": "bedroom-living"}
 DUPLICATE_COS = 0.95
+LEFT_OUT = Path(__file__).resolve().parent / "scenesense_left_out.txt"     # "test photo, reason" per line
 
 
 def verdict(p_exterior):
@@ -69,6 +71,12 @@ def leaks(test_sets, train_sets):
             if sims[k, best[k]] >= DUPLICATE_COS:
                 found[image_id] = (train_ids[best[k]], float(sims[k, best[k]]))
     return found
+
+
+def left_out():
+    """-> ids of the test photos that show the same picture or place as a photo a network learned from."""
+    lines = LEFT_OUT.read_text(encoding="utf-8").splitlines()
+    return {line.split()[0] for line in lines if line.strip() and not line.startswith("#")}
 
 
 def score(checkpoint, folder, rows, skip):
@@ -106,6 +114,10 @@ def main():
     print(f"near-duplicates (cos >= {DUPLICATE_COS}) between test and training photos: {len(found)}")
     for test_id, (train_id, cos) in sorted(found.items()):
         print(f"  {test_id} ~ {train_id} ({cos:.3f})  left out")
+
+    listed = left_out()
+    print(f"left out by {LEFT_OUT.name}: {len(listed)}")
+    found.update(dict.fromkeys(listed))
 
     for name, folder, rows in test_sets:
         kept = [r for r in rows if r[0] not in found]

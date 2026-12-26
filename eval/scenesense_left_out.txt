@@ -1,0 +1,135 @@
+# Test photos left out of the SceneSense scores, besides the copies eval/scenesense_eval.py finds itself.
+# Found on 26 December 2026 with image hashes, network features and detail matching, confirmed by eye.
+# id, then: copy = the same picture; place = another photo of the same room, street or building;
+# training = our training photos; pretraining = the 1,803,460 Places365 photos the ResNet18 learned from.
+ADE_val_00000025 copy training ADE_train_00014425
+ADE_val_00000110 place training Indoor67_kitchen_0157
+ADE_val_00000314 place training ADE_train_00015707
+ADE_val_00000328 place training ADE_train_00019943
+ADE_val_00000517 place training ADE_train_00002939
+ADE_val_00000520 place training ADE_train_00006948
+ADE_val_00000536 copy training Indoor67_closet_0099
+ADE_val_00000586 place training ADE_train_00012634
+ADE_val_00000757 place training ADE_train_00001884
+ADE_val_00000866 place training ADE_train_00002939
+ADE_val_00000934 place training ADE_train_00011353
+ADE_val_00001044 place training Indoor67_bedroom_0128
+ADE_val_00001386 place training ADE_train_00013677
+ADE_val_00001551 copy training Indoor67_livingroom_0615
+ADE_val_00001616 place training ADE_train_00007852
+ADE_val_00001902 place training ADE_train_00018323
+ADE_val_00001924 place training ADE_train_00004451
+ADE_val_00001985 place training ADE_train_00013232
+Indoor67_bedroom_0151 place training Indoor67_bedroom_0152
+Indoor67_bedroom_0609 place training Indoor67_livingroom_0244
+Indoor67_closet_0040 place training ADE_train_00001872
+Indoor67_closet_0092 copy training Indoor67_closet_0074
+Indoor67_closet_0131 copy training Indoor67_closet_0099
+Indoor67_corridor_0151 place training Indoor67_corridor_0148
+Indoor67_corridor_0154 place training Indoor67_corridor_0297
+Indoor67_dining_room_0043 copy training Indoor67_dining_room_0080
+Indoor67_dining_room_0062 place training Indoor67_dining_room_0082
+Indoor67_kitchen_0210 place training ADE_train_00007591
+Indoor67_kitchen_0239 place training ADE_train_00013200
+Indoor67_kitchen_0245 place training ADE_train_00001293
+Indoor67_kitchen_0722 place training Indoor67_kitchen_0710
+Indoor67_livingroom_0452 copy training Indoor67_livingroom_0615
+Indoor67_pantry_0223 place training Indoor67_pantry_0315
+Places365_val_00001499 place training Places365_val_00009216
+Places365_val_00005205 copy training Indoor67_livingroom_0375
+Places365_val_00020524 place training Places365_val_00004955
+ADE_val_00000381 place pretraining
+ADE_val_00000532 copy pretraining
+ADE_val_00000672 copy pretraining
+ADE_val_00001474 copy pretraining
+Indoor67_pantry_0173 copy pretraining
+Places365_val_00000083 copy pretraining
+Places365_val_00002299 copy pretraining
+Places365_val_00002758 copy pretraining
+Places365_val_00003240 place pretraining
+Places365_val_00003691 copy pretraining
+Places365_val_00003855 place pretraining
+Places365_val_00004462 copy pretraining
+Places365_val_00006102 copy pretraining
+Places365_val_00006711 place pretraining
+Places365_val_00007064 place pretraining
+Places365_val_00007474 copy pretraining
+Places365_val_00008292 copy pretraining
+Places365_val_00009176 copy pretraining
+Places365_val_00009380 copy pretraining
+Places365_val_00011620 copy pretraining
+Places365_val_00011767 copy pretraining
+Places365_val_00012022 place pretraining
+Places365_val_00012079 copy pretraining
+Places365_val_00012244 place pretraining
+Places365_val_00013024 copy pretraining
+Places365_val_00013082 copy pretraining
+Places365_val_00013543 copy pretraining
+Places365_val_00013751 copy pretraining
+Places365_val_00014125 copy pretraining
+Places365_val_00014132 copy pretraining
+Places365_val_00015332 copy pretraining
+Places365_val_00015423 copy pretraining
+Places365_val_00015477 copy pretraining
+Places365_val_00016047 copy pretraining
+Places365_val_00016203 place pretraining
+Places365_val_00016903 place pretraining
+Places365_val_00017877 copy pretraining
+Places365_val_00018062 copy pretraining
+Places365_val_00018186 copy pretraining
+Places365_val_00018932 copy pretraining
+Places365_val_00019086 place pretraining
+Places365_val_00019724 copy pretraining
+Places365_val_00019875 place pretraining
+Places365_val_00019901 copy pretraining
+Places365_val_00020133 place pretraining
+Places365_val_00020216 copy pretraining
+Places365_val_00020226 place pretraining
+Places365_val_00021185 copy pretraining
+Places365_val_00021956 copy pretraining
+Places365_val_00023227 copy pretraining
+Places365_val_00023960 copy pretraining
+Places365_val_00024457 place pretraining
+Places365_val_00024837 copy pretraining
+Places365_val_00025394 copy pretraining
+Places365_val_00025743 copy pretraining
+Places365_val_00026039 copy pretraining
+Places365_val_00026079 copy pretraining
+Places365_val_00026316 place pretraining
+Places365_val_00026419 copy pretraining
+Places365_val_00026936 place pretraining
+Places365_val_00027158 copy pretraining
+Places365_val_00027212 copy pretraining
+Places365_val_00027419 copy pretraining
+Places365_val_00027532 place pretraining
+Places365_val_00027537 copy pretraining
+Places365_val_00027611 place pretraining
+Places365_val_00027802 copy pretraining
+Places365_val_00027964 copy pretraining
+Places365_val_00028105 copy pretraining
+Places365_val_00028106 copy pretraining
+Places365_val_00028482 copy pretraining
+Places365_val_00029456 place pretraining
+Places365_val_00029673 place pretraining
+Places365_val_00029950 place pretraining
+Places365_val_00030447 place pretraining
+Places365_val_00030617 place pretraining
+Places365_val_00030640 place pretraining
+Places365_val_00031150 copy pretraining
+Places365_val_00031340 place pretraining
+Places365_val_00031486 place pretraining
+Places365_val_00031519 place pretraining
+Places365_val_00031607 copy pretraining
+Places365_val_00031660 place pretraining
+Places365_val_00032057 place pretraining
+Places365_val_00032587 place pretraining
+Places365_val_00032673 place pretraining
+Places365_val_00033161 place pretraining
+Places365_val_00033631 copy pretraining
+Places365_val_00033655 copy pretraining
+Places365_val_00034410 copy pretraining
+Places365_val_00034604 place pretraining
+Places365_val_00034683 copy pretraining
+Places365_val_00034820 place pretraining
+Places365_val_00035688 place pretraining
+Places365_val_00036213 place pretraining

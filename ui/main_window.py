@@ -2041,7 +2041,10 @@ class MainWindow(QMainWindow):
     def show_about(self):
         QMessageBox.information(self, "About EstateLens", "EstateLens\n\nMerges exposures, straightens walls, sets "
                                 "colour and replaces skies for whole folders of property photos. "
-                                "Everything runs on this computer.")
+                                "Everything runs on this computer.\n\n"
+                                "Scene recognition uses the Places365 ResNet18 by B. Zhou, A. Lapedriza, A. Khosla, "
+                                "A. Oliva and A. Torralba (CC BY), changed: its answer layer is replaced by ours.\n\n"
+                                "The photos our models were trained on are for research use only.")
 
     def can_leave(self):
         """True if nothing is writing or reading files of this shoot."""
