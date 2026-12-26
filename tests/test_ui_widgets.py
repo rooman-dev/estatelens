@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, QThreadPool, QUrl  # noqa: E402
 from PySide6.QtGui import QDropEvent, QStandardItem, QStandardItemModel  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QApplication, QCheckBox, QPushButton, QStyleOptionViewItem  # noqa: E402
+from PySide6.QtWidgets import QAbstractButton, QApplication, QCheckBox, QPushButton, QStyleOptionViewItem  # noqa: E402
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -396,6 +396,48 @@ class MotionWidgetTests(unittest.TestCase):
         self.assertEqual(bar.value(), 3)
         bar.setValue(0)                       # a new run starts from empty at once
         self.assertEqual(bar._shown.value, 0.0)
+
+    def test_a_notice_is_visible_after_opening_and_gone_after_its_time(self):
+        with patch("ui.motion.motion_enabled", return_value=True):      # the slide-in starts at 0, where it is hidden
+            window = MainWindow()
+            self.addCleanup(window.close)
+            window.show()
+            toast = window.toast
+            for _opening in range(2):                                   # hidden before each one
+                self.assertFalse(toast.isVisible())
+                toast.show_message("No sky visible through the window.", "warning", hold_ms=600)
+                QTest.qWait(400)
+                self.assertTrue(toast.isVisible())
+                self.assertGreater(toast._opacity.opacity(), 0.9)
+                toast.show_message("Said again before it left", "warning", hold_ms=600)
+                QTest.qWait(300)
+                self.assertTrue(toast.isVisible())
+                deadline = time.time() + 5
+                while toast.isVisible() and time.time() < deadline:
+                    QTest.qWait(20)
+                self.assertFalse(toast.isVisible())
+
+    def test_a_long_notice_wraps_and_a_short_one_stays_on_one_line(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window.resize(1140, 640)                                        # the smallest window
+        window.show()
+        window.pages.setCurrentWidget(window.work)
+        app.processEvents()
+        toast = window.toast
+        toast.show_message("5 photos processed")
+        self.assertEqual(toast.height(), 44)
+        toast.show_message("Stopped: Photos can't be saved in the output folder: Windows refused access, or a photo there "
+                           "is open in another program. 2 finished, 2 need a look, 10 not processed", "danger")
+        needed = toast.fontMetrics().boundingRect(0, 0, toast.width() - 53, 1000, Qt.TextWordWrap, toast._text)
+        self.assertGreater(needed.height(), toast.fontMetrics().height() * 1.5)     # more than one line
+        self.assertGreaterEqual(toast.height(), needed.height() + 16)
+        QTest.qWait(400)
+        self.assertTrue(window.pages.rect().contains(toast.geometry()))
+        for button in window.pages.findChildren(QAbstractButton):
+            if button.isVisible() and not button.visibleRegion().isEmpty():
+                place = button.rect().translated(button.mapTo(window.pages, QPoint(0, 0)))
+                self.assertFalse(place.intersects(toast.geometry()), button.text())
 
     def test_run_toast_says_how_the_run_went(self):
         window = MainWindow()

@@ -172,7 +172,9 @@ class Toast(QWidget):
         font.setWeight(QFont.DemiBold)
         self.setFont(font)
         width = self.fontMetrics().horizontalAdvance(text) + 64
-        self.resize(min(width, max(200, self.parent().width() - self._right() - 24)), 44)
+        width = min(width, 540, max(200, self.parent().width() - self._right() - 24))   # not over the list and tools
+        text_height = self.fontMetrics().boundingRect(0, 0, width - 53, 1000, Qt.TextWordWrap, text).height()
+        self.resize(width, max(44, text_height + 22))       # a long one wraps, and the box grows upwards
         self.show()
         self.raise_()
         self._animate(1.0, 260)
@@ -195,6 +197,8 @@ class Toast(QWidget):
         self._slide.setEndValue(target)
         self._slide.setDuration(ms)
         self._slide.start()
+        if target:
+            self.show()                       # the first step is at 0, where _place hides it
 
     def _place(self, t):
         self._t = float(t)
@@ -219,5 +223,4 @@ class Toast(QWidget):
         p.setBrush(QColor(colour))
         p.drawEllipse(QPointF(24, r.center().y() + 0.5), 4, 4)
         p.setPen(QColor(T.TEXT))
-        p.drawText(r.adjusted(38, 0, -14, 0), Qt.AlignVCenter | Qt.AlignLeft,
-                   self.fontMetrics().elidedText(self._text, Qt.ElideRight, r.width() - 52))
+        p.drawText(r.adjusted(38, 0, -14, 0), Qt.AlignVCenter | Qt.AlignLeft | Qt.TextWordWrap, self._text)
