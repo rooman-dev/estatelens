@@ -20,8 +20,6 @@ import cv2
 import numpy as np
 from PySide6.QtGui import QImage
 
-from core import scheduler
-
 PREVIEW_LONG_EDGE = 1200
 KEEP = 10                   # photos whose previews stay in memory
 SAVED_PHOTOS = 300          # the oldest are deleted above this
@@ -29,6 +27,7 @@ SAVED_PHOTOS = 300          # the oldest are deleted above this
 
 def saved_folder(output):
     """One folder per finished photo, next to the database; data/ is never committed."""
+    from core import scheduler      # here, not at the top: the sky gallery uses this file without the database
     return scheduler.DEFAULT_DB.with_name("step_previews") / hashlib.sha1(str(Path(output).resolve()).encode()).hexdigest()[:16]
 
 
