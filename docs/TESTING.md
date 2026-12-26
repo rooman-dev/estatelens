@@ -11,7 +11,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 
 ## 1. Automated tests
 
-`python -m unittest discover -s tests`: **480 tests: 475 pass, 4 skipped, 1 expected failure** (26 December 2026, in one go with nothing else running, with ExifTool installed; about 3 minutes in six groups). The 4 skipped tests need local photos that were not on the machine.
+`python -m unittest discover -s tests`: **484 tests: 479 pass, 4 skipped, 1 expected failure** (26 December 2026, with ExifTool installed; each file on its own, three at a time, about 2 minutes). The 4 skipped tests need local photos that were not on the machine.
 
 - The 2 GPS removal tests and 3 Urdu-path metadata tests need ExifTool; without it they are skipped.
 - 1 expected failure, deliberate: fusing in tiles is not byte-identical to fusing the whole image (tiling is off by default).
