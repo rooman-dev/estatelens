@@ -3,11 +3,12 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 
-from processing import aeroswap as A
+from processing import aeroswap as A, sky_presets
 
 
 def scene(height=200, width=300, skyline=80):
@@ -279,6 +280,53 @@ class ReplaceSkyTests(unittest.TestCase):
         photo_sky = np.full((50, 50, 3), (10, 200, 30), np.uint8)
         result = A.replace_sky(img, exterior=True, sky_rgb=photo_sky, prob=sky_prob(), strength=0)
         self.assertTrue(np.array_equal(result.image[10, 10], [10, 200, 30]))
+
+
+class NightLookTests(unittest.TestCase):
+    dark_sky = next(p for p in sky_presets.PRESETS if p.name.startswith("11"))
+
+    def test_the_formula_and_its_two_ends(self):
+        img = np.random.default_rng(5).integers(0, 256, (40, 50, 3), np.uint8)
+        light = (img / 255) ** 2.2 * (0.10, 0.12, 0.20)
+        self.assertLessEqual(int(np.abs(A.darken(img, 1) - light ** (1 / 2.2) * 255).max()), 1)
+        np.testing.assert_array_equal(A.darken(img, 0), img)
+        steps = [A.darken(img, night).mean() for night in (0, .25, .5, .75, 1)]
+        self.assertEqual(steps, sorted(steps, reverse=True))
+
+    def test_the_sky_is_found_on_the_photo_as_it_is(self):
+        img, seen = scene(), []
+        before = img.copy()
+        def look(rgb, model=None):
+            seen.append(rgb.copy())
+            return sky_prob()
+        with patch.object(A, "sky_probability", look):
+            result = A.replace_sky(img, True, sky_path=self.dark_sky, chosen=True, night=1, strength=0)
+        self.assertTrue(result.applied, result.reason)
+        np.testing.assert_array_equal(seen[0], before)
+        np.testing.assert_array_equal(img, before)
+        self.assertEqual(result.night, 1)
+        np.testing.assert_array_equal(result.image[90:], A.darken(img, 1)[90:])
+        plain = A.replace_sky(img, True, prob=sky_prob(), sky_path=self.dark_sky, chosen=True, strength=0)
+        np.testing.assert_array_equal(result.alpha, plain.alpha)
+        np.testing.assert_array_equal(plain.image[90:], img[90:])
+
+    def test_a_night_photo_is_not_darkened(self):
+        img = np.full((200, 300, 3), 60, np.uint8)
+        img[:80] = (40, 45, 75)
+        options = dict(prob=sky_prob(), sky_path=self.dark_sky, chosen=True)
+        with_night, without = A.replace_sky(img, True, night=1, **options), A.replace_sky(img, True, **options)
+        self.assertTrue(with_night.applied, with_night.reason)
+        np.testing.assert_array_equal(with_night.image, without.image)
+        self.assertEqual((with_night.night, with_night.warning), (0, A.ALREADY_NIGHT))
+
+    def test_no_bright_line_along_the_roof(self):
+        img = scene()
+        img[80:82] = (190, 190, 195)                         # a trace of the old sky on the roof's edge
+        result = A.replace_sky(img, True, prob=sky_prob(), sky_path=self.dark_sky, chosen=True, night=1)
+        self.assertTrue(result.applied, result.reason)
+        rows = result.image.mean(axis=(1, 2))
+        self.assertLess(rows[80:90].max(), rows[78] + 10)
+        self.assertGreater(A.darken(img, 1)[81].mean(), rows[78] + 30)       # it was one
 
 
 class SaveTests(unittest.TestCase):

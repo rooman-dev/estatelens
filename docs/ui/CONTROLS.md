@@ -29,6 +29,8 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Sky for the next run and the preview's sky gallery | Sky: one grid. Clicking a sky chooses it for the next run; **Preview sky** tries it on this photo |
 | Replace skies, Match lighting (now **Match the light**), Preview sky, Back to photo, Save version (was Save sky version) | Sky |
 | Try window sky | Sky: for indoor photos, and for a photo set to Exterior that looks like a room (the network is less than 50% sure it is outside). Such a photo never gets a new sky by itself; **Preview sky** still works |
+| Night look, Darkness | Sky: shown only for an evening or night sky (Blue Hour, Evening Glow, Starry Night, Dark Night). Darkens a daytime photo before the new sky goes in. On by itself for Starry Night and Dark Night. A photo that is already a night or dusk photo is not darkened |
+| Evening Glow, Starry Night, Dark Night | Only for **Preview sky** and **Save version**. **Process all**, **Process again** and **Run on this photo** use Morning Cirrus instead, without Night look, and say so |
 | **Result** in Sky | "Saved photo" is about the file on disk; text that starts with "Preview:" is about the picture you are trying |
 | Use my own… | Sky: adds your photo to the grid and chooses it. It is found again when the shoot is reopened |
 | Match tone | Match: **Match photos in this shoot** |
@@ -49,6 +51,7 @@ The app decides first; you have the final say, photo by photo.
 | Colour | Contrast, Colour strength | 1.0 to 3.0, 1.0 to 2.0 | 1.5, 1.10 |
 | Colour | Brightness, Shadows, Warmth | -50 to +50 | 0 (no change) |
 | Colour | Brighten dark rooms (whole shoot, next Process) | on or off | Off |
+| Sky | Darkness (with Night look) | 0 to 100%; 0% leaves the photo as it is | 100% |
 | Export | Web size (long side) | 2048 px, 1600 px, full size | 2048 px |
 | Export | JPEG quality | 60 to 100 | 85 |
 | Export | Remove GPS location | On or off | On |

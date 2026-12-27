@@ -315,6 +315,70 @@ class WindowSkyButtonTests(unittest.TestCase):
             w.on_preview_ready(0, None, None, None, "The file is gone.")
             self.assertTrue(w.toast._text.startswith("Preview failed."))
 
+    def test_night_look_is_only_for_preview_and_save(self):
+        skies = {p.name[:2]: p for p in sky_presets.PRESETS}
+        used = []
+        with self.full_sky() as _:
+            quick = aeroswap.replace_sky
+
+            def replace(rgb, exterior, **options):
+                used.append((Path(options["sky_path"]).name[:2], options.get("night", 0)))
+                return quick(rgb, exterior, **options)
+            with patch.object(aeroswap, "replace_sky", replace):
+                w = self.open(outdoors=0.98)
+                for number, shown, on in (("07", False, False), ("05", True, False), ("09", True, False),
+                                          ("10", True, True), ("11", True, True), ("04", False, False)):
+                    w.sky_gallery.select_path(skies[number])
+                    self.assertEqual((w.night_box.isVisible(), w.night_look.isChecked(), w.darkness_box.isVisible()),
+                                     (shown, on, shown and on), number)
+                self.assertEqual(w.darkness.value(), 100)
+                w.sky_gallery.select_path(skies["11"])
+                used.clear()
+                w.preview_sky_selected()
+                self.wait(w)
+                self.assertEqual(set(used), {("11", 1.0)})
+                w.darkness.setValue(40)
+                self.assertFalse(w.save_sky_button.isEnabled())          # the picture on screen is out of date
+                used.clear()
+                w._lighting_timer.stop()
+                w.refresh_lighting()
+                self.wait(w)
+                self.assertEqual(used, [("11", 0.4)])
+                before, new = self.files(), self.root / "night.jpg"
+                used.clear()
+                with patch("ui.main_window.QFileDialog.getSaveFileName", return_value=(str(new), "")):
+                    w.save_sky_selected()
+                    self.wait(w)
+                self.assertEqual(used, [("11", 0.4)])
+                after = self.files()
+                self.assertTrue(after.pop(new))
+                self.assertEqual(after, before)
+                for run in (lambda: w.run_on_photo("sky"), w.process_or_cancel):
+                    used.clear()
+                    w._ignore_clicks_until = 0
+                    with patch.object(scenesense, "_probabilities", return_value=(0.98, {"kitchen": 0.0})), \
+                         patch("ui.main_window.check_bracket", return_value={"verdict": "ok", "reasons": [], "metrics": {}}), \
+                         patch.object(w.toast, "show_message") as said:
+                        run()
+                        self.wait(w)
+                    self.assertEqual(set(used), {("07", 0)})
+                    self.assertIn("Dark Night is only for Preview sky and Save version. Morning Cirrus is used here instead.",
+                                  [call.args[0] for call in said.call_args_list])
+
+    def test_eleven_skies_fit_a_small_window(self):
+        from ui.main_window import MainWindow
+        w = MainWindow()
+        self.addCleanup(w.close)
+        w.show()
+        w.resize(w.minimumSizeHint())
+        w.pick_step("sky")
+        self.app.processEvents()
+        gallery = w.sky_gallery
+        self.assertGreaterEqual(gallery.count(), 11)
+        area = gallery.viewport().rect()
+        for row in range(11):
+            self.assertTrue(area.contains(gallery.visualItemRect(gallery.item(row))), row)
+
 
 class PlainWordTests(unittest.TestCase):
     def test_no_pop_up_says_mask(self):

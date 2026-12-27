@@ -11,7 +11,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 
 ## 1. Automated tests
 
-`python -m unittest discover -s tests`: **511 tests: 506 pass, 4 skipped, 1 expected failure** (27 December 2026, with ExifTool installed; each file on its own, four at a time, about 2.5 minutes). The 4 skipped tests need local photos that were not on the machine.
+`python -m unittest discover -s tests`: **517 tests: 512 pass, 4 skipped, 1 expected failure** (27 December 2026, with ExifTool installed; each file on its own, four at a time, about 2.5 minutes). The 4 skipped tests need local photos that were not on the machine.
 
 - The 2 GPS removal tests and 3 Urdu-path metadata tests need ExifTool; without it they are skipped.
 - 1 expected failure, deliberate: fusing in tiles is not byte-identical to fusing the whole image (tiling is off by default).
@@ -211,6 +211,23 @@ Made-up covers are blurred ovals in 2 widths, 3 depths and 2 colours, with a blu
   6 console windows appeared with demo-4, 0 now.
 - **Finished photos unchanged:** house 1 photo 10 and uni photo 5, one processor thread and the same free memory
   reported: all 6 files byte-identical to demo-4.
+
+### Night look and three evening and night skies (27 Dec, demo-6)
+
+Each sky previewed in the app at full strength and saved full size. Night look is off for Evening Glow unless you turn it on.
+
+| Photo | Evening Glow | Starry Night | Dark Night |
+|---|---|---|---|
+| House 1 photo 11 (set to Exterior) | works | works | works |
+| House 1 photo 12 | works | works | works |
+| Uni photo 4 (trees) | refused; works with Night look on | works; refused at 50% Darkness | works |
+| Uni photo 5 | works | works | works |
+
+- **Roof edges:** looked at in full size. Dark Night first left a thin pale line on uni photo 5's metal roof, a trace of the old
+  bright sky. Night look now evens out the last pixels of the house beside the new sky, and the line is gone. Edge pixels
+  clearly brighter than both sides (over 35 grey levels): 4.4% before, 0.3% after.
+- **Compared with the reference picture** (house 1): same darkness and colour by eye, and the sky levels are close.
+- **Old eight skies unchanged:** 4 photos x 8 skies at full size give the same picture, byte for byte, or the same refusal as demo-5.
 
 ## 3. Our own shoots
 

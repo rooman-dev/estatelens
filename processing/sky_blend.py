@@ -59,6 +59,7 @@ TILE = 256                         # px: tiles of clear sky or solid building ar
 HORIZON_LIFT = 0.10                # how far the sky moves toward white at the horizon
 SHARP = 0.8                        # px: the edge blur of a sharp photo, which needs no blur in the sky
 RIM = 3                            # px at 1800: how close to the new sky a pale rim is looked for
+NIGHT_RIM = 1.5                     # width of the strip that Night look evens out, on the small copy
 RIM_LIGHT = 18                     # grey levels brighter than the new sky ...
 RIM_DARK = 45                      # ... and than the dark detail beside it
 
@@ -237,6 +238,14 @@ class Edges:
                      "floor": floor.astype(np.float32), "foliage": (foliage * allowed).astype(np.float32),
                      "wall": wall, "allowed": allowed.astype(np.float32)}
 
+    def darken(self, factors):
+        """Night look: the colours of the old sky and of the house as they are in the darkened photo.
+        `factors`: what its R, G and B values are multiplied by (sRGB values, not light)."""
+        for name in ("old", "front"):
+            light = np.clip(self.maps[name], 0, 1)
+            value = np.where(light <= 0.0031308, light * 12.92, 1.055 * np.maximum(light, 1e-6) ** (1 / 2.4) - 0.055) * factors
+            self.maps[name] = np.where(value <= 0.04045, value / 12.92, ((value + 0.055) / 1.055) ** 2.4).astype(np.float32)
+
     def strip(self, name, top, bottom, left=0, right=None):
         small = self.maps[name]
         height, width = self.shape
@@ -377,6 +386,25 @@ def recolour(rgb, lit, sky, cover, edges):
 
     each(blend, _tiles((cover > 0) & ~whole))
     return out
+
+
+def dim_rim(image, sky, cover, edges):
+    """Night look: take the light off the last pixels of the house beside the new sky, in place.
+
+    They hold a trace of the bright old sky. By day nobody sees it; against a black sky it is a white line.
+    Such a pixel gets no brighter than the solid thing next to it, or than the new sky if that is brighter.
+    """
+    reach = 2 * round(NIGHT_RIM * max(1.0, max(cover.shape) / WORK_EDGE)) + 1
+    beside = cv2.dilate((cover > 0.5).astype(np.uint8), np.ones((reach, reach), np.uint8)).astype(bool) & (cover < 1)
+
+    def dim(y, end, x, stop):
+        box = np.s_[y:end, x:stop]
+        light = to_linear(image[box])
+        limit = np.maximum(edges.strip("front", y, end, x, stop).mean(axis=2), to_linear(sky[box]).mean(axis=2))
+        share = limit / np.maximum(light.mean(axis=2), 1e-6)
+        np.copyto(image[box], to_srgb(light * np.minimum(share, 1)[:, :, None]), where=(beside[box] & (share < 1))[:, :, None])
+
+    each(dim, _tiles(beside))
 
 
 def edge_blur(rgb):

@@ -189,20 +189,20 @@ class WorkPageTests(unittest.TestCase):
             grid = w.sky_gallery
             last = grid.visualItemRect(grid.item(grid.count() - 1))
             self.assertTrue(grid.viewport().rect().contains(last))
-            self.assertEqual(len({grid.visualItemRect(grid.item(i)).y() for i in range(grid.count())}), 2)   # two rows of four
+            self.assertEqual(len({grid.visualItemRect(grid.item(i)).y() for i in range(grid.count())}), 3)   # rows of four
         own = Path(self.folder.name) / "my garden sky.png"
         picture(300, 200, 90).save(str(own))
         with patch("ui.main_window.QFileDialog.getOpenFileName", return_value=(str(own), "")):
             w.choose_sky_button.click()
             w.choose_sky_button.click()                     # the same photo again: still one tile
         app.processEvents()
-        self.assertEqual((grid.count(), grid.path(), w.sky_name.text()), (9, own, "my garden sky"))
-        self.assertTrue(grid.viewport().rect().contains(grid.visualItemRect(grid.item(8))))
+        self.assertEqual((grid.count(), grid.path(), w.sky_name.text()), (12, own, "my garden sky"))
+        self.assertTrue(grid.viewport().rect().contains(grid.visualItemRect(grid.item(11))))
         broken = Path(self.folder.name) / "broken.jpg"
         broken.write_bytes(b"no picture")
         with patch("ui.main_window.QFileDialog.getOpenFileName", return_value=(str(broken), "")):
             w.choose_sky_button.click()
-        self.assertEqual((grid.count(), grid.path()), (9, own))
+        self.assertEqual((grid.count(), grid.path()), (12, own))
         self.assertIn("can't be read", w.preview_status.text())
 
     def test_an_own_sky_is_found_again_when_the_shoot_is_reopened(self):
@@ -362,7 +362,7 @@ class WorkPageTests(unittest.TestCase):
         for name, image in {**skies, "all white": picture(90, 60, 255)}.items():
             made = to_array(Backdrops().get(name, QSize(1437, 869), lambda image=image: image).toImage())
             self.assertGreaterEqual((grey + 0.05) / (light(made).max() + 0.05), 4.5, name)
-            self.assertGreater(made.max(), 25, name)                # dark, but not simply black
+            self.assertGreater(made.max(), 15 if name.startswith("11") else 25, name)     # dark, but not simply black
         lamp = np.full((160, 90, 3), 90, np.uint8)                  # Scene: a grey room with a white lamp
         lamp[20:50, 30:60] = 255
         for name, image in {**skies, "all white": picture(90, 60, 255), "lamp": to_qimage(lamp)}.items():

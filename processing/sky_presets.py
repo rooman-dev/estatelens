@@ -15,9 +15,13 @@ WORDS = (("blue-hour", "blue-hour"), ("night", "blue-hour"), ("dusk", "blue-hour
          ("cloudy", "overcast"), ("grey", "overcast"), ("gray", "overcast"))
 STRONG_LIGHT = ("clear", "sunny", "scattered")               # day skies with hard sunlight
 TYPES = {"01": "day", "02": "day", "03": "golden", "04": "sunset",
-         "05": "blue-hour", "06": "overcast", "07": "day", "08": "golden"}
+         "05": "blue-hour", "06": "overcast", "07": "day", "08": "golden",
+         "09": "blue-hour", "10": "blue-hour", "11": "blue-hour"}
 PRESETS = tuple(sorted(p for p in FOLDER.glob("*") if p.suffix.lower() in (".jpg", ".jpeg", ".png")))
 DEFAULT = next((p for p in PRESETS if p.stem == "07-Morning-Cirrus"), None)
+
+BY_HAND = ("09", "10", "11")       # evening and night skies: only for Preview sky and Save version
+NIGHT_LOOK = ("10", "11")          # chosen with Night look on
 
 STRAY = 0.002                      # share of the sky's pixels that may lie outside the fitted sky
 
@@ -41,6 +45,20 @@ def type_of(path):
 
 def kind(path):
     return type_of(path) if path in PRESETS else None
+
+
+def _is_one_of(path, numbers):
+    return path in PRESETS and Path(path).stem.partition("-")[0] in numbers
+
+
+def by_hand_only(path):
+    """True for the skies that Process and Run on this photo never use."""
+    return _is_one_of(path, BY_HAND)
+
+
+def night_look(path):
+    """Whether Night look starts switched on for this sky."""
+    return _is_one_of(path, NIGHT_LOOK)
 
 
 def strong_light(path):

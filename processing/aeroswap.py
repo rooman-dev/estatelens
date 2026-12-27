@@ -20,6 +20,8 @@ Steps, one function each so every step can be tested and tuned on its own:
   6. sky_blend        exchange the old sky's light for the new sky's, pixel by pixel
 
 A night or dusk photo keeps its real sky; only a blue-hour sky can be chosen for it, by hand.
+Night look (`night`, by hand only): a daytime photo is darkened and turned bluer before a night sky goes
+in, after the sky was found on the photo as it is.
 A photo the model is unsure about because of trees is tried, and kept only if the result
 has no pale rims and the house is untouched.
 
@@ -80,6 +82,7 @@ NIGHT = "night or dusk photo"      # in the reason of both rules; the interface 
 
 # A grey sky (median LAB chroma: 3 on the overcast photos, 8-16 under open skies) means soft, flat light.
 FLAT_CHROMA = 6.0
+ALREADY_NIGHT = "Night look was not used: this is already a night or dusk photo"
 LIGHT_WARNING = "This sky may not match the light in this photo"
 
 # Trial for a photo with an unsure mask around trees (see sky_blend.halo_share and spill_share).
@@ -116,6 +119,8 @@ FRINGE_ROUGH = 0.45                # the neighbourhood is above this: a hazy hil
 SKY_TOP_RGB = (70, 130, 200)       # deep blue at the top of the frame
 SKY_HORIZON_RGB = (185, 215, 240)  # pale blue at the skyline
 LIGHTING_STRENGTH = 0.40           # fraction of the sky's colour change applied to the house
+NIGHT_GAMMA = 2.2
+NIGHT_LIGHT = (0.10, 0.12, 0.20)   # Night look at 100%: share of the R, G and B light that is left
 STRIP_ROWS = 512                   # composite in strips to keep float copies small
 
 _models = {}
@@ -129,6 +134,7 @@ class SkyResult:
     sky_fraction: float | None    # share of pixels the model called sky (> 0.5)
     alpha: np.ndarray | None = None  # 0-1 share of each pixel that was exchanged
     warning: str | None = None    # shown with the result, never blocks it
+    night: float = 0.0            # how far Night look darkened the photo, 0-1
 
 
 def _check_rgb(rgb):
@@ -532,6 +538,22 @@ def match_lighting(rgb, alpha, sky_rgb, strength=LIGHTING_STRENGTH, kind=None):
     return out
 
 
+def night_factors(night):
+    """What Night look multiplies the R, G and B values by, for `night` from 0 (no change) to 1.
+
+    ((v ** 2.2) * light) ** (1 / 2.2) is v * light ** (1 / 2.2). In between, the exponent grows evenly, so
+    every step of the slider darkens by the same ratio.
+    """
+    return np.float32(NIGHT_LIGHT) ** (float(np.clip(night, 0, 1)) / NIGHT_GAMMA)
+
+
+def darken(rgb, night):
+    """The photo as if taken at night: linear = (rgb/255)^2.2, less light in each colour, then ^(1/2.2)."""
+    values = np.arange(256, dtype=np.float32)
+    return cv2.merge([cv2.LUT(channel, np.rint(values * factor).astype(np.uint8))
+                      for channel, factor in zip(cv2.split(rgb), night_factors(night))])
+
+
 # ---------------------------------------------------------------- 6. blend
 
 def composite(rgb, sky_rgb, alpha):
@@ -557,7 +579,7 @@ def overlay_mask(rgb, prob, colour=(255, 0, 255)):
 # ---------------------------------------------------------------- entry point
 
 def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIGHTING_STRENGTH, sky_path=None,
-                chosen=False):
+                chosen=False, night=0.0):
     """Replace the sky, or explain why not.
 
     rgb:      fused photo, RGB uint8. Never modified.
@@ -567,6 +589,7 @@ def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIG
     prob:     precomputed sky_probability() map, to reuse one model run.
     chosen:   the user picked this sky for this photo. Only then may a night or dusk photo
               get a new sky, and only a blue-hour one.
+    night:    Night look, 0-1: darken a daytime photo this far. A night or dusk photo is left as bright as it is.
     """
     _check_rgb(rgb)
     if exterior is not True:
@@ -578,9 +601,13 @@ def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIG
     fraction = float((prob > 0.5).mean())
     path = Path(sky_path) if sky_path else None
     reason = check_safe(prob, exterior, rgb)
+    wanted, photo = night, rgb
     trees = reason if (reason or "").startswith("mask is unsure around trees") else None
     if trees:
         reason = night_reason(rgb, prob > 0.5)
+    already = is_night(reason)
+    if already:
+        night = 0.0
     if is_night(reason) and chosen and sky_rgb is None and path and sky_presets.type_of(path) == "blue-hour":
         reason = None
     if reason:
@@ -598,6 +625,9 @@ def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIG
     if not (cover > .5).any():
         return SkyResult(None, False, "No visible sky after edge refinement", fraction)
     del alpha, strength_map
+    if night:                               # the sky was found on the photo as it is; from here on it is dark
+        rgb = darken(rgb, night)
+        edges.darken(night_factors(night))
     height, width = rgb.shape[:2]
     horizon = horizon_row(cover)
     kind = sky_presets.kind(path)
@@ -614,11 +644,13 @@ def replace_sky(rgb, exterior, sky_rgb=None, prob=None, model=None, strength=LIG
     sky = sky_blend.match_photo(sky, rgb, cover, horizon, lift)
     base = match_lighting(rgb, cover, sky, strength, kind) if strength else rgb
     image = sky_blend.recolour(rgb, base, sky, cover, edges)
+    if night:
+        sky_blend.dim_rim(image, sky, cover, edges)
     if trees and (sky_blend.halo_share(image, sky, cover) > MAX_HALO
                   or sky_blend.spill_share(prob, cover, faint) > MAX_SPILL):
         return SkyResult(None, False, trees, fraction)
-    warning = light_warning(rgb, prob, path) if sky_rgb is None else None
-    return SkyResult(image, True, None, fraction, cover, warning)
+    warning = ALREADY_NIGHT if already and wanted else light_warning(photo, prob, path) if sky_rgb is None else None
+    return SkyResult(image, True, None, fraction, cover, warning, night)
 
 
 # ---------------------------------------------------------------- saving
@@ -630,7 +662,8 @@ def _read_rgb(path):
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
 
-def save_sky_version(fused_path, output_path, exterior, sky_path=None, prob=None, model=None, strength=LIGHTING_STRENGTH):
+def save_sky_version(fused_path, output_path, exterior, sky_path=None, prob=None, model=None, strength=LIGHTING_STRENGTH,
+                     night=0.0):
     """Replace the sky at full resolution and write it to a NEW file. Returns the SkyResult.
 
     Refuses to overwrite the fused photo or the sky photo, and writes through a
@@ -649,7 +682,7 @@ def save_sky_version(fused_path, output_path, exterior, sky_path=None, prob=None
 
     rgb = _read_rgb(fused_path)
     result = replace_sky(rgb, exterior, sky_path=sky_path, prob=prob, model=model, strength=strength,
-                         chosen=True)
+                         chosen=True, night=night)
     if not result.applied:
         raise ValueError(f"sky not replaced: {result.reason}")
     write_version(result.image, output_path)

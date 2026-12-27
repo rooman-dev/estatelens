@@ -520,9 +520,9 @@ class SkyPreviewWorker(QObject):
     finished = Signal()
 
     def __init__(self, index, after_path, sky_path=sky_presets.DEFAULT,
-                 strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK):
+                 strength=aeroswap.LIGHTING_STRENGTH, exterior=ASK, night=0.0):
         super().__init__()
-        self.index = index
+        self.index, self.night = index, night
         self.after_path = after_path
         self.sky_path, self.strength, self.exterior = sky_path, strength, exterior
 
@@ -538,7 +538,7 @@ class SkyPreviewWorker(QObject):
             # A confident interior is skipped before the model runs.
             probability = None if verdict is False else aeroswap.sky_probability(rgb)
             result = aeroswap.replace_sky(rgb, verdict, prob=probability,
-                                          sky_path=self.sky_path, strength=self.strength)
+                                          sky_path=self.sky_path, strength=self.strength, night=self.night)
             overlay = (to_qimage(aeroswap.overlay_mask(rgb, probability))
                        if probability is not None else None)
             preview = to_qimage(result.image) if result.applied else None
@@ -557,9 +557,9 @@ class SkyCompositeWorker(QObject):
     ready = Signal(int, object, object, str, str)  # index, QImage, sky path, light warning, error
     finished = Signal()
 
-    def __init__(self, index, fused_path, sky_path, verdict, probability, strength):
+    def __init__(self, index, fused_path, sky_path, verdict, probability, strength, night=0.0):
         super().__init__()
-        self.index = index
+        self.index, self.night = index, night
         self.fused_path = fused_path
         self.sky_path = sky_path
         self.verdict = verdict
@@ -571,7 +571,7 @@ class SkyCompositeWorker(QObject):
         try:
             fused = downscale(read_rgb(self.fused_path))
             result = aeroswap.replace_sky(fused, self.verdict, sky_path=self.sky_path,
-                                          prob=self.probability, strength=self.strength, chosen=True)
+                                          prob=self.probability, strength=self.strength, chosen=True, night=self.night)
             if not result.applied:
                 raise ValueError(result.reason)
             self.ready.emit(self.index, to_qimage(result.image), self.sky_path, result.warning or "", "")
@@ -587,9 +587,9 @@ class SkySaveWorker(QObject):
     done = Signal(int, object, str)  # index, output path, error
     finished = Signal()
 
-    def __init__(self, index, fused_path, sky_path, verdict, output_path, strength):
+    def __init__(self, index, fused_path, sky_path, verdict, output_path, strength, night=0.0):
         super().__init__()
-        self.index = index
+        self.index, self.night = index, night
         self.fused_path = fused_path
         self.sky_path = sky_path          # None: the generated clear blue sky
         self.verdict = verdict
@@ -600,7 +600,7 @@ class SkySaveWorker(QObject):
     def run(self):
         try:
             aeroswap.save_sky_version(self.fused_path, self.output_path, self.verdict,
-                                      sky_path=self.sky_path, strength=self.strength)
+                                      sky_path=self.sky_path, strength=self.strength, night=self.night)
             self.done.emit(self.index, self.output_path, "")
         except Exception as e:
             self.done.emit(self.index, self.output_path, plain_error(e))
@@ -1858,6 +1858,18 @@ class MainWindow(QMainWindow):
         self._lighting_timer.setSingleShot(True)
         self._lighting_timer.timeout.connect(self.refresh_lighting)
         self.lighting.valueChanged.connect(self.lighting_changed)
+        self.night_look = ToggleSwitch("Night look")
+        self.night_look.setToolTip("Darken a daytime photo to go with an evening or night sky. "
+                                   "Only for Preview sky and Save version.")
+        self.darkness = Slider()
+        self.darkness.setRange(0, 100)
+        self.darkness.setValue(100)
+        self.darkness.setAccessibleName("Darkness")
+        self.darkness.setToolTip("How far Night look darkens the photo. 0% leaves it as it is.")
+        self.darkness_value = QLabel("100%")
+        self.darkness_value.setObjectName("ValueLabel")
+        self.night_look.toggled.connect(self.night_changed)
+        self.darkness.valueChanged.connect(self.night_changed)
         self.scene_box = PickBox()                  # corrects the scene
         self.scene_box.setPlaceholderText("Not recognised yet")
         self.scene_box.setAccessibleName("Change the result")
@@ -1947,7 +1959,7 @@ class MainWindow(QMainWindow):
         sky = page["sky"]
         sky.setSpacing(8)
         sky.addWidget(self.sky_gallery)
-        made = QLabel("The eight library skies are AI-made.")
+        made = QLabel("The eleven library skies are AI-made.")
         made.setObjectName("FactName")
         made.setWordWrap(True)
         sky.addWidget(made)
@@ -1971,6 +1983,22 @@ class MainWindow(QMainWindow):
         light.addWidget(self.lighting_value)
         sky.addLayout(light)
         sky.addWidget(self.lighting)
+        self.night_box, self.darkness_box = QWidget(), QWidget()        # for evening and night skies only
+        night, dark = QVBoxLayout(self.night_box), QVBoxLayout(self.darkness_box)
+        for box in (night, dark):
+            box.setContentsMargins(0, 0, 0, 0)
+            box.setSpacing(8)
+        head = QHBoxLayout()
+        head.addWidget(field_label("Darkness"))
+        head.addStretch(1)
+        head.addWidget(self.darkness_value)
+        dark.addLayout(head)
+        dark.addWidget(self.darkness)
+        night.addWidget(self.night_look)
+        night.addWidget(self.darkness_box)
+        self.night_box.hide()
+        self.darkness_box.hide()
+        sky.addWidget(self.night_box)
         sky.addWidget(self.replace_skies)
 
         self.work = WorkPage(self.tool_column, self.photo_card, self.viewer, stat, self.strip, self.panel)
@@ -2587,6 +2615,7 @@ class MainWindow(QMainWindow):
         if not indices and not saved:
             return
         self._refusing_one = False
+        sky_path = self.batch_sky()
         self.status.setText("Checking the output folder…")
         self.progress.setMaximum(len(saved.rows) if saved else len(indices))
         self.progress.setValue(0)
@@ -2595,7 +2624,7 @@ class MainWindow(QMainWindow):
                                      replace_sky=self.replace_skies.isChecked(),
                                      web_export=self.web_export.isChecked(),
                                      tone_sync=self.tone_sync.isChecked(), saved=saved,
-                                     sky_path=self.sky_gallery.path(), strength=self.lighting.value()/100,
+                                     sky_path=sky_path, strength=self.lighting.value()/100,
                                      frames_per_bracket=self.frames_per_bracket.value(),
                                      previews=self.step_previews, shoot=manual.copy(self._shoot),
                                      by_hand=manual.copy_all(self._manual)))
@@ -2797,6 +2826,7 @@ class MainWindow(QMainWindow):
         if step == "sky":
             self.sky_gallery.select_path(sky_presets.DEFAULT)
             self.lighting.setValue(LIGHTING)
+            self.darkness.setValue(100)
         if self.own_values(step):
             index = self._slider_target
             if index is None:
@@ -3166,7 +3196,8 @@ class MainWindow(QMainWindow):
 
     def correct_scene(self, index, label):
         worker = SceneCorrectionWorker(index, label, self.results[index], self.replace_skies.isChecked(),
-                                       self.web_export.isChecked(), self.sky_gallery.path(),
+                                       self.web_export.isChecked(),
+                                       self.batch_sky() if label == "exterior" else self.sky_gallery.path(),
                                        self.lighting.value() / 100, previews=self.step_previews,
                                        web=manual.web_options(self.values(index)["export"]))
         worker.preview_ready.connect(self.on_step_preview)
@@ -3441,7 +3472,7 @@ class MainWindow(QMainWindow):
                                          self.fuse_settings(), *self.post_settings(index), indices=[index],
                                          replace_sky=self.replace_skies.isChecked(),
                                          web_export=self.web_export.isChecked(), track=False,
-                                         sky_path=self.sky_gallery.path(), strength=self.lighting.value()/100,
+                                         sky_path=self.batch_sky(), strength=self.lighting.value()/100,
                                          frames_per_bracket=self.frames_per_bracket.value(),
                                          previews=self.step_previews, shoot=manual.copy(self._auto[index] if made else self._shoot),
                                          by_hand={index: manual.copy(self._manual.get(index))}))
@@ -3457,7 +3488,8 @@ class MainWindow(QMainWindow):
                             source_path=self.results[index][0],
                             replace_sky=self.replace_skies.isChecked(),
                             web_export=self.web_export.isChecked(), exterior=self._verdicts.get(index, ASK),
-                            sky_path=self.sky_gallery.path(), strength=self.lighting.value()/100,
+                            sky_path=self.sky_gallery.path() if start in ("match", "export") else self.batch_sky(),
+                            strength=self.lighting.value()/100,
                             previews=self.step_previews, photos=self.match_groups() if start == "match" else None)
         worker.step_changed.connect(self.on_correction_step)
         worker.preview_ready.connect(self.on_step_preview)
@@ -3533,6 +3565,30 @@ class MainWindow(QMainWindow):
         nosky = existing_extra(aeroswap.nosky_path(output))
         return nosky if nosky.exists() else output
 
+    def batch_sky(self):
+        """The sky for photos the app finishes by itself: never an evening or night one, and never with Night look."""
+        path = self.sky_gallery.path()
+        if not sky_presets.by_hand_only(path):
+            return path
+        if self.replace_skies.isChecked():
+            self.toast.show_message(f"{sky_presets.name(path)} is only for Preview sky and Save version. "
+                                    f"{sky_presets.name(sky_presets.DEFAULT)} is used here instead.", "warning", hold_ms=9000)
+        return sky_presets.DEFAULT
+
+    def night_of(self, path):
+        """How far Night look darkens the photo under this sky, 0-1."""
+        if path != self.sky_gallery.path():         # another sky was chosen since: as it was previewed
+            made = self._sky_composite_cache.get(self.selected_index())
+            return made[4] if made and made[1] == path else 0.0
+        usable = path is not None and sky_presets.type_of(path) == "blue-hour" and self.night_look.isChecked()
+        return self.darkness.value() / 100 if usable else 0.0
+
+    def night_changed(self, _value=None):
+        self.darkness_value.setText(f"{self.darkness.value()}%")
+        self.darkness_box.setVisible(self.night_look.isChecked())
+        self._lighting_timer.start(220)
+        self.update_sky_buttons()
+
     def update_sky_buttons(self):
         index = self.selected_index()
         ready = (index in self.results and index in self._preview_cache
@@ -3550,6 +3606,7 @@ class MainWindow(QMainWindow):
         self.save_sky_button.setEnabled(
             window_shown or ready and sky_found and index in self._sky_composite_cache
             and self._sky_composite_cache[index][2] == self.lighting.value()
+            and self._sky_composite_cache[index][4] == self.night_of(self._sky_composite_cache[index][1])
             and self._sky_display_index == index and self._sky_display_mode == "composite")
         self.photo_button.setEnabled(index is not None and self._sky_display_index == index)
         self.compare_button.setEnabled(self._shown in self.results)    # look only: the compare popup
@@ -3579,7 +3636,8 @@ class MainWindow(QMainWindow):
         found = self._sky_cache.get(index)
         if found is not None:
             made = self._sky_composite_cache.get(index)
-            if found.can_choose and not (made and made[1:3] == (self.sky_gallery.path(), self.lighting.value())):
+            path = self.sky_gallery.path()
+            if found.can_choose and not (made and (*made[1:3], made[4]) == (path, self.lighting.value(), self.night_of(path))):
                 self.preview_preset(self.sky_gallery.path())
             elif made:
                 self.show_sky_composite(index)
@@ -3588,7 +3646,8 @@ class MainWindow(QMainWindow):
             return
         worker = SkyPreviewWorker(index, self.sky_source(index), self.sky_gallery.path(),
                                   self.lighting.value()/100,
-                                  True if self.looks_like_room(index) else self._verdicts.get(index, ASK))
+                                  True if self.looks_like_room(index) else self._verdicts.get(index, ASK),
+                                  self.night_of(self.sky_gallery.path()))
         self.start_sky_task(worker, worker.ready, self.on_sky_ready,
                             f"Checking for sky in photo {index + 1}… original photo unchanged.")
 
@@ -3603,7 +3662,7 @@ class MainWindow(QMainWindow):
         self._sky_cache[index] = preview
         if preview.applied:
             self._sky_composite_cache[index] = (preview.preview, preview.sky_path, self.lighting.value(),
-                                                 preview.warning)
+                                                 preview.warning, self._sky_worker.night)
         if index == self.selected_index():
             self.show_sky_result(index)
             path = self.sky_gallery.path()
@@ -3693,6 +3752,8 @@ class MainWindow(QMainWindow):
     def on_sky_chosen(self, _row):
         path = self.sky_gallery.path()
         self.sky_name.setText(sky_presets.name(path) if path else "")
+        self.night_box.setVisible(path is not None and sky_presets.type_of(path) == "blue-hour")
+        self.night_look.setChecked(sky_presets.night_look(path))
         self.update_backdrop()
         self.update_tools()
 
@@ -3721,7 +3782,11 @@ class MainWindow(QMainWindow):
     def refresh_lighting(self):
         index = self.selected_index()
         if index in self._sky_composite_cache and self._sky_display_index == index:
-            self.preview_preset(self._sky_composite_cache[index][1])
+            _image, path, lighting, _warning, night = self._sky_composite_cache[index]
+            if (lighting, night) == (self.lighting.value(), self.night_of(path)):
+                self.update_sky_buttons()           # back to how it was previewed
+            else:
+                self.preview_preset(path)
 
     def preview_preset(self, path):
         index = self.selected_index()
@@ -3740,7 +3805,7 @@ class MainWindow(QMainWindow):
                               "photo. Choose a blue-hour sky.")
             return
         worker = SkyCompositeWorker(index, self.sky_source(index), path,
-                                    preview.verdict, preview.probability, self.lighting.value()/100)
+                                    preview.verdict, preview.probability, self.lighting.value()/100, self.night_of(path))
         self.start_sky_task(worker, worker.ready, self.on_sky_composite_ready,
                             "Building sky version preview… original photo unchanged.")
 
@@ -3753,13 +3818,13 @@ class MainWindow(QMainWindow):
                 self.preview_status.setText(f"Preview: {name} was not used. {error} {SAVED_AS_IT_WAS}")
                 self.say_not_done(sky_refusal(error, sky_path))
             return
-        self._sky_composite_cache[index] = (preview, sky_path, self.lighting.value(), warning)
+        self._sky_composite_cache[index] = (preview, sky_path, self.lighting.value(), warning, self._sky_worker.night)
         if index == self.selected_index():
             self.show_sky_composite(index)
 
     def show_sky_composite(self, index):
-        image, sky_path, strength, warning = self._sky_composite_cache[index]
-        if strength != self.lighting.value():
+        image, sky_path, strength, warning, night = self._sky_composite_cache[index]
+        if strength != self.lighting.value() or night != self.night_of(sky_path):
             self.preview_preset(sky_path)
             return
         self.show_sky_step()
@@ -3772,6 +3837,7 @@ class MainWindow(QMainWindow):
         sky_name = sky_presets.name(sky_path) if sky_path else "a clear blue sky"
         self.preview_status.setText(
             (f"⚠ {warning}. " if warning else "") + f"Preview: AeroSwap found sky in {coverage:.0%} of the photo and replaced it with {sky_name}. "
+            + (f"Night look darkened the photo ({night:.0%}). " if night and warning != aeroswap.ALREADY_NIGHT else "") +
             "Review the roofline and buildings carefully. Save version writes a new file; "
             "the original remains unchanged.")
         self.update_sky_buttons()
@@ -3812,7 +3878,7 @@ class MainWindow(QMainWindow):
                                 f"Saving window sky version for photo {index + 1}…")
             return
         worker = SkySaveWorker(index, source, sky_path, self._sky_cache[index].verdict, output_path,
-                               self.lighting.value()/100)
+                               self.lighting.value()/100, self._sky_composite_cache[index][4])
         self.start_sky_task(worker, worker.done, self.on_sky_saved,
                             f"Saving sky version for photo {index + 1}…")
 
@@ -4601,6 +4667,8 @@ class MainWindow(QMainWindow):
         self.replace_skies.setEnabled(not locked)
         self.sky_gallery.setEnabled(not locked)
         self.lighting.setEnabled(not locked)
+        self.night_look.setEnabled(not locked)
+        self.darkness.setEnabled(not locked)
         self.web_export.setEnabled(not locked)
         self.tone_sync.setEnabled(not locked)
         self.lock_controls()

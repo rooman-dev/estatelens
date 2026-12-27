@@ -200,7 +200,7 @@ class NightAndLightTests(unittest.TestCase):
                     self.assertTrue(A.is_night(by_itself.reason))
                     self.assertEqual(A.short_reason(by_itself.reason), "night or dusk")
                     by_hand = A.replace_sky(photo, True, prob=prob, sky_path=path, chosen=True)
-                    self.assertEqual(by_hand.applied, path == BLUE_HOUR)
+                    self.assertEqual(by_hand.applied, P.type_of(path) == "blue-hour")
 
     def test_nearly_black_photo_is_offered_no_sky_at_all(self):
         photo, prob = self.photo((25, 25, 40))

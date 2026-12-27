@@ -31,20 +31,26 @@ def mask():
 
 
 class LibraryTests(unittest.TestCase):
-    def test_eight_skies_keep_their_names_types_and_default(self):
+    def test_eleven_skies_keep_their_names_types_and_default(self):
         self.assertEqual([(p.name, presets.type_of(p)) for p in presets.PRESETS],
                          [("01-Clear-Midday.png", "day"), ("02-Scattered-Cumulus.png", "day"),
                           ("03-Golden-Hour.png", "golden"), ("04-Dramatic-Sunset.png", "sunset"),
                           ("05-Blue-Hour.png", "blue-hour"), ("06-Overcast.png", "overcast"),
-                          ("07-Morning-Cirrus.png", "day"), ("08-Pastel-Dawn.png", "golden")])
+                          ("07-Morning-Cirrus.png", "day"), ("08-Pastel-Dawn.png", "golden"),
+                          ("09-Evening-Glow.png", "blue-hour"), ("10-Starry-Night.png", "blue-hour"),
+                          ("11-Dark-Night.png", "blue-hour")])
         self.assertEqual(presets.DEFAULT.name, "07-Morning-Cirrus.png")
+        self.assertEqual([p.name[:2] for p in presets.PRESETS if presets.by_hand_only(p)], ["09", "10", "11"])
+        self.assertEqual([p.name[:2] for p in presets.PRESETS if presets.night_look(p)], ["10", "11"])
+        for own in (None, Path("C:/my skies/10-night.jpg")):         # only the library's own numbers count
+            self.assertFalse(presets.by_hand_only(own) or presets.night_look(own))
 
     def test_the_sky_page_says_the_skies_are_ai_made(self):
         _app = QApplication.instance() or QApplication([])
         window = MainWindow()
         self.addCleanup(window.close)
         said = [label.text() for label in window.findChildren(QLabel)]
-        self.assertIn("The eight library skies are AI-made.", said)
+        self.assertIn("The eleven library skies are AI-made.", said)
 
 
 class LightingTests(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""The skies to choose from: the presets and the user's own sky photos, in one grid."""
+"""The skies to choose from: the eleven presets and the user's own sky photos, in one grid."""
 
 from functools import lru_cache
 from pathlib import Path
