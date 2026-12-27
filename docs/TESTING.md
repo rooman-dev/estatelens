@@ -11,7 +11,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 
 ## 1. Automated tests
 
-`python -m unittest discover -s tests`: **522 tests: 517 pass, 4 skipped, 1 expected failure** (27 December 2026, with ExifTool installed; each file on its own, four at a time, about 2.5 minutes). The 4 skipped tests need local photos that were not on the machine.
+`python -m unittest discover -s tests`: **549 tests: 544 pass, 4 skipped, 1 expected failure** (28 December 2026, with ExifTool installed and `PYTHONUTF8=1`; each test class on its own, three at a time, about 7 minutes with another job running). The 4 skipped tests need local photos that were not on the machine.
 
 - The 2 GPS removal tests and 3 Urdu-path metadata tests need ExifTool; without it they are skipped.
 - 1 expected failure, deliberate: fusing in tiles is not byte-identical to fusing the whole image (tiling is off by default).
@@ -29,6 +29,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 | IronCore | Queue: sky, web and tone results recorded per job, older databases gain the new columns; same output as the app. **Resume after a crash has no automated test**: it was tested by hand on 28 Nov (hard kill mid-job and restart, several times, database inspected; see [test_report_2026-11-28.md](test_report_2026-11-28.md)) |
 | DataShield | Size, quality, allowed tags only, location-data scan |
 | Manual settings | A photo without values of its own gets the shoot's; only the changed photo and only its later steps run again (merging again would fail the test); an angle set by hand works where the automatic step declined, and the automatic angle set by hand gives the automatic picture; neutral Brightness, Warmth and Shadows return the very same image; an Export change remakes only the web copy; Auto on, Reset and going back to 0 give the automatic file byte for byte; Copy to all asks with the number of photos that change and leaves other steps alone; a failed update keeps the old files and values; values survive Resume, Start over and reopening; a finished shoot reopens as Done; EchoLearn learns only from contrast and colour strength |
+| Room Light | The light formula against numbers worked out by hand; no bulbs and Darken room at 0 give the same photo, bit for bit; surfaces facing away get no light; the total gain stays under 4; nothing lit goes above 238 of 255 unless it already was, and nothing gets darker; Darken room equals Night look; no light leaks over the edge of a near thing (made-up scene); a new file every time, without location, and nothing left after a failed save; the depth network works with the internet blocked and moves to the processor if the graphics card fails; dragging, three bulbs with their own settings, the original while held, no handles in the saved file; a missing model or photo closes the window with a plain message; the menu opens it only for a finished photo |
 | Desktop window | The window builds with the theme; the on/off switches still act as checkboxes with the same defaults; bracket rows are read correctly (Ready, Working, Done, Failed, file, warning); folder cards count only photo files, accept a dropped folder or a dropped photo (its folder is used), and the open-in-Explorer button is not a click on the card; the pipeline view follows a run fed the same signals the worker sends (step strip, current step, cancelled brackets forgotten); every text colour reaches WCAG AA 4.5:1 on its background; the animated buttons are still QPushButtons and leave room for their whole label; the tab pill follows the checked tab; the progress bar's animation doesn't change its value; the end-of-run notice gives the right counts; the now-processing picture is small, keeps portrait photos upright, shows the middle frame of the bracket that started and goes away on a new folder; the Process arrow shows only when idle; in the compare popup the divider follows a mouse move with no button held and stops at the edges, before is drawn left of it and after right of it (checked on the pixels), Home/End move it, Compare appears only on finished rows, the popup opens only for a processed bracket, says it is lining up first, falls back with a note when it can't, and Esc closes it; lining up recovers a known 2° rotation, 8% crop and brightness change on a made-up scene (pixel difference under 6 levels, from over 30), refuses a blank photo and two different scenes, and the canvas never zooms a photo of a different shape; both fonts ship with their licence and load; a slider move on an uncached photo says "Updating…" on its row and leaves the tab alone; a portrait RAW reports its upright size; the perspective crop is named only when the photo was straightened; the Compare button never overlaps the line above it; a parent folder offers the subfolders that have photos |
 | Step strip and previews | Nine steps in the real order; results only from real reports ("Not run", "No preview saved" otherwise); Before is the previous step's true output; every control is on its step; previews are at most 1200 px, 10 photos in memory, never change the output file and never stop a run |
 | Work page | Nothing overlaps or is cut off at 1440x900 and 1366x700 (all nine modules); Both, Slide and Result; small exposures beside a large merge; zoom buttons; histogram counts; dropping a folder; Close shoot is refused during a run; the hover card; Follow live off and on; short list state against the full warnings |
@@ -294,6 +295,30 @@ per Places365 category, so the types have 100 to 800. Tested as the app shows it
 
 **Finished photos unchanged:** the app made all 17 photos with demo-6 and with this version, on one processor thread and with the
 same free memory reported: all 38 files are byte-identical.
+
+### Room Light (28 Dec, demo-8)
+
+The real app without a visible screen, on six photos it had just finished (about 2200 x 3950 px). One bulb was dragged to four places in
+each with mouse events, then saved. Laptop with an RTX 5060.
+
+| Photo | Finding the depth | One frame: median / 95% / slowest | Saving at full size | By eye, full size |
+|---|---|---|---|---|
+| House 1, photo 1 | 5.3 s (first use loads the graphics card) | 22 / 26 / 31 ms | 1.0 s | good |
+| House 1, photo 2 | 0.6 s | 24 / 28 / 36 ms | 0.6 s | good; the window beside the bulb is a little paler |
+| House 1, photo 4 | 0.8 s | 23 / 29 / 32 ms | 1.2 s | good |
+| House 1, photo 8 | 0.9 s | 23 / 30 / 57 ms | 0.7 s | good |
+| Uni, photo 2 | 0.8 s | 23 / 40 / 132 ms | 0.6 s | good; the far end, already bright, is a little paler |
+| Uni, photo 3 | 1.0 s | 28 / 31 / 87 ms | 0.7 s | good |
+
+- **Settings:** Strength 25 to 38%, Size 25 to 30%. Without a graphics card the depth took 2.1 s.
+- **Looked for:** glow over furniture edges, blocks, stripes, strong noise, burnt areas; none found. The share of pixels at 250 or more in all
+  three colours did not grow in any photo.
+- **Too strong:** at 38 to 62% the window view in house 1 photo 2 and the far end of uni photo 2 turned pale and lost detail.
+- **Darken room 80% with a warm bulb on the lamp** (house 1 photo 4): a believable evening room, no stripes. The lamp's glass, burnt
+  white in the photo, becomes a flat greyish pink instead of glowing.
+- **Internet blocked for the app:** opens, finds the depth and saves as before.
+- **Finished photos unchanged:** all 17 photos made with demo-7 and with this version, one processor thread and the same free memory
+  reported: all 38 files are byte-identical.
 
 ## 3. Our own shoots
 

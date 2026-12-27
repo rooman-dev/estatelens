@@ -82,6 +82,7 @@ from processing.quality_gate import check_bracket, flag_missing_exposure, plain_
 from processing.scenesense import classify_scene, is_exterior
 from processing.sky_replace import read_rgb
 from ui.compare import CompareDialog, line_up
+from ui.room_light import RoomLightDialog
 from ui.zoom import Zoom
 from ui.sky_gallery import SkyGallery
 from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
@@ -2126,6 +2127,8 @@ class MainWindow(QMainWindow):
         self.module_menu = bar.addMenu("Modules")
         for step in STEPS:
             add(self.module_menu, step.name, lambda name=step.id: self.pick_step(name))
+        self.module_menu.addSeparator()
+        add(self.module_menu, "Room Light (AI)", self.open_room_light)
         self.view_menu = view = bar.addMenu("View")
         add(view, "Zoom in", self.zoom_in_button.click, "Ctrl++")
         add(view, "Zoom out", self.zoom_out_button.click, "Ctrl+-")
@@ -4280,6 +4283,19 @@ class MainWindow(QMainWindow):
         if not self.feed_compare(index):
             if index not in self._preview_cache and self._preview_wanted != index:
                 self.show_preview(index)
+        dialog.open()
+
+    def open_room_light(self):
+        """Light bulbs to drag around the selected finished photo, in a window of their own."""
+        index = self.selected_index()
+        if index not in self.results:
+            self.say_not_done("Room Light works on a finished photo. Choose one, or process this photo first.")
+            return
+        if not self.can_leave():
+            self.say_not_done("Room Light can be opened when the app has finished working on the photos.")
+            return
+        dialog = RoomLightDialog(self, self.results[index][1], f"Photo {index + 1}")
+        dialog.failed.connect(lambda why: self.say_not_done(why, "danger", hold_ms=9000))
         dialog.open()
 
     def feed_compare(self, index):

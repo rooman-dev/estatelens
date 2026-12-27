@@ -31,7 +31,7 @@ them with all our training photos and with the 1.8 million its network learned f
 "Before" is the version before each improvement; for scene recognition, version 3 against version 4.
 No indoor photo of ours is called outdoors. Scene recognition takes about 0.02 seconds per photo.
 
-**Automated tests:** 522, all run on 27 December 2026: 517 pass, 4 are skipped because their local photos are not on
+**Automated tests:** 549, all run on 28 December 2026: 544 pass, 4 are skipped because their local photos are not on
 this computer, and 1 fails on purpose (a known, documented difference).
 
 ## Known limits
@@ -49,5 +49,7 @@ this computer, and 1 fails on purpose (a known, documented difference).
 - **Merging:** 2 of our 17 photos carry a "may not line up" warning. Things seen through window bars are only partly fixed.
 - **Covered lens:** the warning finds dark shapes (86%) better than skin-coloured ones (55%), and it misses a hand
   against something equally dark. We have only one real example, the hand in house 1 photo 5, and it is found.
+- **Room Light** adds light by software, without shadows or reflections. It looked good on the 6 rooms we tried, but a strong
+  bulb beside a window, a screen or a white wall makes it pale. Checked by eye only.
 - **Library skies are AI-made**, and the app says so.
 - **For study use only:** our training photos are for research use, so a commercial product would need others.

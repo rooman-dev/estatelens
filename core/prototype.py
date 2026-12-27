@@ -29,7 +29,7 @@ TIFF_EXTS = {".tif", ".tiff"}  # synthetic test brackets; rawpy cannot read thes
 JPEG_EXTS = {".jpg", ".jpeg"}  # already-developed frames; read with OpenCV, not rawpy
 UNSUPPORTED_EXTS = {".cr3", ".raf", ".rw2", ".heic"}   # camera photos EstateLens can't use yet
 # Endings of the JPEGs EstateLens writes itself. They are results, never source frames.
-OWN_OUTPUT_ENDINGS = ("_fused", "_web", "_nosky", "_untoned")
+OWN_OUTPUT_ENDINGS = ("_fused", "_web", "_nosky", "_untoned", "_light")
 BRACKET_SIZE = 3
 # Frames this close together belong to one bracket. Commercial HDR systems allow
 # up to 90s; 3s used to split tripod brackets shot at a slower pace.

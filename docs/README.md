@@ -24,6 +24,12 @@ location data removed.
   **CC BY** at [github.com/CSAILVision/places365](https://github.com/CSAILVision/places365). Changed by us: its
   answer layer is replaced by our two small layers, and it is stored at half precision. A third small layer
   (`scenesense_detail_v1.pt`, the specific scene type) was taught by us on Places365 photos.
+- **Depth Anything V2 (Small):** Room Light uses this network by L. Yang, B. Kang, Z. Huang, Z. Zhao, X. Xu, J. Feng and
+  H. Zhao (*Depth Anything V2*, NeurIPS 2024), with the DINOv2 encoder of Meta Platforms, Inc., from
+  [github.com/DepthAnything/Depth-Anything-V2](https://github.com/DepthAnything/Depth-Anything-V2). Code and Small weights
+  are under the **Apache License 2.0** ([licence text](../models/depth_anything/LICENSE)). Changed by us: only the code that
+  runs the Small model is kept, and its weights are stored at half precision. The Base and Large models are for
+  non-commercial use only and must not be used here.
 - **Our training photos are for research use only** (ADE20K, Places365, MIT Indoor-67). That is fine for this
   final year project; a commercial product would need other training photos.
 

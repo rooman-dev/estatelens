@@ -69,6 +69,16 @@ outputs are always kept (`*_nosky.jpg`, `*_untoned.jpg`).
 - **Try window sky** (`processing/window_sky.py`, a button on the Sky page for indoor photos): a preview, never run by itself; only *Save version* writes a (new) file. The darkest RAW exposure shows where daylight comes in, AeroSwap must agree that it is sky, and only that glass changes. It refuses when less than 3% of the photo is sky, or without a dark RAW. A thin pale rim can stay around trees seen through dusty glass.
 - **Limits:** skies behind trees or in haze are often missed (left alone).
 
+### Extra tool: Room Light
+**Code:** `processing/room_light.py` (the light), `models/depth_net.py` and `models/depth_anything/` (the depth), `ui/room_light.py` (the window), weights `models/checkpoints/depth_anything_v2_small.pt`
+
+- Not one of the nine modules and never run by itself: **Modules > Room Light (AI)** opens it for one finished photo. The user drags up to three light bulbs around; only **Save version** writes a (new) file.
+- **Depth:** the network Depth Anything V2 Small estimates how near each part of the photo is, once per photo, on the GPU if there is one. It needs no internet. From the depth comes the direction each surface faces, smoothed without crossing edges in the photo.
+- **Light:** each bulb adds photo colour × bulb colour × strength × facing × falloff, in linear light. The total gain stays under 4 times, and bright parts roll off softly below white.
+- **Darken room** uses the factors of Night look (`aeroswap.night_factors`), without rounding to whole values in between, which would show as steps after the bulbs brighten them.
+- Without bulbs and with Darken room at 0 the output equals the input exactly.
+- **Limits:** no shadows, no reflections, and the depth is an estimate. Light also falls on windows and screens, which a real lamp would hardly change; a strong bulb makes them pale. A lamp that was burnt white in the photo turns into a flat greyish patch when the room is darkened.
+
 ## 6. ToneSync: same look across a shoot
 **Code:** `processing/tonesync.py`
 

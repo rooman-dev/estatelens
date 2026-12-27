@@ -37,6 +37,7 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Match tone | Match: **Match photos in this shoot** |
 | Web export | Export: **Save a web copy** |
 | Copy to all | Beside Auto and Manual in Straighten, Colour and Export |
+| Room Light (new) | **Modules > Room Light (AI)**, for a finished photo. See [Room Light](#room-light) below |
 | Run on this photo (new) | Bottom of the right panel in every module |
 | Process from the start (new) | **File** menu, after a run was stopped: every photo again, with the settings in the window |
 | Reset | Bottom of the right panel in Merge, Straighten, Colour, Sky, Match and Export |
@@ -74,6 +75,27 @@ The app decides first; you have the final say, photo by photo.
   back. It does not change Auto or the wall tilt, and works with **Straighten photos** off. If **Match photos in
   this shoot** is on, the photo is matched again.
 - Wall tilt fixes walls that lean in or out. It does not level a photo taken with the camera held sideways.
+
+## Room Light
+
+A window of its own, opened with **Modules > Room Light (AI)** for the selected finished photo. It starts with one bulb.
+
+| Control | What it does | Range | At the start |
+|---|---|---|---|
+| Round handles in the photo | Drag a bulb with the mouse, or move the chosen one with the arrow keys (Shift: larger steps) | anywhere in the photo | one bulb |
+| Add light, Remove | Up to three bulbs; Remove takes the chosen one away | 0 to 3 | 1 |
+| Strength | How bright the chosen bulb is | 0 to 100% | 38% |
+| Size | How far its light reaches | 5 to 60% of the photo's long side | 25% |
+| Near / Far | How deep in the room it hangs | 0 to 100% away | 60% |
+| Warm / Cool | The colour of its light | 2700 K to 6500 K | 3500 K |
+| Darken room | Darkens the photo before the bulbs light it | 0 to 100% | 0% |
+| Reset | One bulb and the first settings again | | |
+| Hold to see the original | The finished photo without the light, while you hold it | | |
+| Save version | Writes a new full-size file beside the finished photo, `..._light.jpg`, without location. A second one is `..._2_light.jpg`; nothing is ever overwritten | | |
+
+- The handles are never in the saved photo, and the finished photo and its web copy stay as they are.
+- The light is added by software. It has no real shadows or reflections.
+- A strong bulb beside a window, a screen or a white wall makes it pale. Lower Strength, or move the bulb.
 
 Clicking a module shows the photo before and after it. The pictures are small copies (at most
 1200 px) made while processing. The last 10 photos stay in memory, the rest in a temporary folder

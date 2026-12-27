@@ -113,6 +113,19 @@ reviewed carefully. The current dataset of 15 real property brackets contains
 interiors only; an exterior property example is still needed to evaluate the
 feature for its intended use.
 
+# Depth Anything V2 Small (Room Light)
+
+`depth_anything_v2_small.pt` (49.6 MB, SHA-256 `36e5f0f9f0e769bd9892413daaf1204637cbd6c61f7f53ddc730cc2e0f04b33a`): a state_dict
+of 16-bit numbers, loaded by `models/depth_net.py` with `weights_only=True`. Used only by Room Light.
+
+- **From** `depth_anything_v2_vits.pth` (99.2 MB, SHA-256 `715fade13be8f229f8a70cc02066f656f2423a59effd0579197bbf57860e1378`) at
+  [huggingface.co/depth-anything/Depth-Anything-V2-Small](https://huggingface.co/depth-anything/Depth-Anything-V2-Small),
+  downloaded on 28 December 2026. Changed by us only by storing every number at half precision.
+- **Credit and licence:** L. Yang, B. Kang, Z. Huang, Z. Zhao, X. Xu, J. Feng and H. Zhao, *Depth Anything V2*, NeurIPS 2024.
+  **Apache License 2.0**, text in `models/depth_anything/LICENSE`. The Base and Large weights are non-commercial: don't use them.
+- **Checked** on house 1 photo 4: with the same 32-bit weights our shortened code gives the original code's depth (largest
+  difference 0.00004 on a range of 0.3 to 7.1); with the 16-bit weights the largest difference is 0.009.
+
 # SceneSense detail v1 (the specific scene type, only shown)
 
 `scenesense_detail_v1.pt` (36 kB, SHA-256 `9cc28f358c54ae004ea20f970523d5d153c921f517bd8451e76806072a008aea`): one layer on

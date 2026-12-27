@@ -145,7 +145,7 @@ class WorkPageTests(unittest.TestCase):
         w = self.w
         w.update_menus()
         actions = w.module_menu.actions()
-        self.assertEqual([a.text() for a in actions], [s.name for s in STEPS])
+        self.assertEqual([a.text() for a in actions], [*(s.name for s in STEPS), "", "Room Light (AI)"])   # "": the line
         actions[6].trigger()
         self.assertEqual(w._step, "sky")
         w._busy = True
