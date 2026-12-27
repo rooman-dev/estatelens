@@ -137,6 +137,7 @@ class GateRuleTests(TempFolder):
                        "a.jpg: exposure: 40% of pixels are clipped dark",
                        "a.jpg: exposure: 40% of pixels are clipped bright",
                        "a.jpg: missing region: 9% of the frame is one solid block of colour (1, 1, 1)",
+                       "a.jpg: lens: something may be covering it at the left",
                        "a.jpg: corrupt: file could not be decoded (x)"):
             with self.subTest(reason=reason):
                 text = gate.plain_reasons({"reasons": [reason]})[0]
@@ -209,6 +210,106 @@ class BlurTests(TempFolder):
         found = self.bracket(self.sharp // 2, np.clip(self.sharp * 1.4, 0, 255).astype(np.uint8), self.heavy)
         self.assertEqual(len(found), 1)
         self.assertTrue(found[0].startswith("2.tif"))
+
+
+class LensTests(TempFolder):
+    """A finger or hand over the lens: dark, smooth, soft outline, at the edge of a sharp photo."""
+
+    DARK, SKIN = (14, 15, 17), (38, 48, 72)          # BGR
+
+    @staticmethod
+    def room():
+        """A light, sharp room, 1024 x 768."""
+        rows, cols = np.mgrid[:768, :1024] // 48
+        return cv2.merge([np.where((rows + cols) % 2, 190, 140).astype(np.uint8)] * 3)
+
+    @classmethod
+    def covered(cls, edge="bottom", depth=0.18, colour=DARK, blur=7.0):
+        """The room with a rounded shape reaching `depth` into it from one edge. Blur 0: a crisp outline."""
+        turns = ("bottom", "left", "top", "right").index(edge)
+        room = np.rot90(cls.room(), turns).astype(np.float32)
+        h, w = room.shape[:2]
+        cover = np.zeros((h + 300, w), np.float32)           # drawn past the edge, so blurring does not lift it
+        cv2.ellipse(cover, (w // 2, h + 100), (w // 3, round(depth * h) + 100), 0, 0, 360, 1.0, -1)
+        if blur:
+            cover = cv2.GaussianBlur(cover, (0, 0), blur)
+        cover = cover[:h, :, None]
+        mixed = room * (1 - cover) + np.float32(colour) * cover
+        return np.rot90(np.rint(mixed).astype(np.uint8), -turns).copy()
+
+    def edge(self, image):
+        return gate.covered_edge(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY))
+
+    def bracket(self, *images):
+        paths = [self.dir / f"{n}.tif" for n in range(len(images))]
+        for path, image in zip(paths, images):
+            imwrite_any(path, image)
+        return gate.check_bracket(paths)
+
+    def test_cover_is_found_and_the_right_edge_named(self):
+        for edge in ("top", "bottom", "left", "right"):
+            for depth in (0.1, 0.18, 0.3):
+                for colour in (self.DARK, self.SKIN):
+                    with self.subTest(edge=edge, depth=depth, colour=colour):
+                        self.assertEqual(self.edge(self.covered(edge, depth, colour)), edge)
+
+    def test_crisp_dark_furniture_is_not_a_cover(self):
+        for depth in (0.1, 0.18, 0.3):
+            with self.subTest(depth=depth):
+                self.assertIsNone(self.edge(self.covered(depth=depth, blur=0)))
+
+    def test_ordinary_dark_areas_are_not_covers(self):
+        room = self.room()
+        curtain = room.copy()
+        curtain[:, :220] = np.where(np.arange(220) // 11 % 2, 34, 18)[None, :, None]
+        ceiling = (room * np.clip(np.linspace(0.08, 1.6, 768), 0, 1)[:, None, None]).astype(np.uint8)
+        shade = np.zeros((768, 1024), np.float32)
+        cv2.ellipse(shade, (512, 768), (340, 140), 0, 0, 360, 1.0, -1)
+        shadow = room.copy()
+        shadow[384:] = 190                                   # a plain floor with a soft shadow: only a little darker
+        shadow = (shadow * (1 - 0.35 * cv2.GaussianBlur(shade, (0, 0), 7))[..., None]).astype(np.uint8)
+        blob = np.full((768, 1024), 200, np.uint8)
+        cv2.circle(blob, (512, 384), 120, 15, -1)            # soft and dark, but not at an edge
+        pictures = {"plain room": room, "curtain": curtain, "dark ceiling": ceiling, "shadow": shadow,
+                    "night": (room * 0.06).astype(np.uint8), "plain wall": np.full_like(room, 170),
+                    "black": np.zeros_like(room), "middle": cv2.merge([cv2.GaussianBlur(blob, (0, 0), 7)] * 3)}
+        for name, image in pictures.items():
+            with self.subTest(name):
+                self.assertIsNone(self.edge(image))
+
+    def test_it_warns_in_plain_words_and_never_rejects(self):
+        for edge, where in (("bottom", "at the bottom"), ("top", "at the top"),
+                            ("left", "on the left"), ("right", "on the right")):
+            imwrite_any(self.dir / "a.tif", self.covered(edge))
+            result = gate.check_image(self.dir / "a.tif")
+            with self.subTest(edge=edge):
+                self.assertEqual((result["verdict"], result["metrics"]["covered_edge"]), ("warn", edge))
+                self.assertEqual(gate.plain_reasons({"reasons": [f"a.tif: {r}" for r in result["reasons"]]}),
+                                 [f"Something may be covering the lens {where}. "
+                                  "Check that edge, or crop it on the Straighten page."])
+
+    def test_only_the_middle_exposure_counts(self):
+        room, hand = self.room(), self.covered()
+        dark, bright = (lambda im: im // 2), (lambda im: np.clip(im * 1.3, 0, 255).astype(np.uint8))
+        self.assertFalse([r for r in self.bracket(dark(hand), room, bright(hand))["reasons"] if "lens" in r])
+        result = self.bracket(bright(room), hand, dark(room))
+        self.assertEqual([r for r in result["reasons"] if "lens" in r],
+                         ["1.tif: lens: something may be covering it at the bottom"])
+        self.assertEqual(result["verdict"], "warn")
+
+    def test_photo_blurred_all_over_gets_the_blur_reason_only(self):
+        imwrite_any(self.dir / "a.tif", cv2.GaussianBlur(self.covered(), (0, 0), 3))
+        reasons = gate.check_image(self.dir / "a.tif")["reasons"]
+        self.assertEqual([r.split(":")[0] for r in reasons], ["blur"])
+
+    def test_rejected_bracket_gives_the_real_reason_first(self):
+        lost = np.clip(self.room() * 1.3, 0, 255).astype(np.uint8)
+        lost[:200] = 128
+        result = self.bracket(self.room() // 2, self.covered(), lost)
+        self.assertEqual(result["verdict"], "reject")
+        reasons = [r for r in result["reasons"] if not r.startswith("incomplete")]
+        self.assertTrue(reasons[0].startswith("2.tif: missing region"))
+        self.assertIn("lens", reasons[-1])
 
 
 class WindowTests(TempFolder):

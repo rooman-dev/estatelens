@@ -11,6 +11,7 @@ In a bracket the dark frame is meant to be dark and the bright one bright, so
 check_bracket() counts dark clipping only in the brightest frame and bright
 clipping only in the darkest. Solid black or white blocks follow the same rule.
 Blur counts only in the middle exposure: the score was tuned on middle frames only.
+So does a covered lens (a finger or hand at the edge), which is only ever a warning.
 """
 
 import math
@@ -49,6 +50,25 @@ MISSING_REJECT_FRACTION = 0.05  # block larger than this share of the frame
 # solid bands or rectangles; blown windows and crushed shadows are also constant
 # (255 or 0) but irregular, and those belong to the exposure check.
 MISSING_MIN_BOX_FILL = 0.90
+
+# Covered lens: a dark, smooth area at the edge of a sharp photo with a soft outline. A
+# finger is far too close to be in focus; furniture has a crisp outline, a shadow or a dark
+# ceiling fades slowly or is only a little darker. Lengths are pixels of a small copy.
+# How these were chosen and what they miss: docs/TESTING.md
+COVER_LONG_SIDE = 512
+COVER_LEVELS = 22               # brightness cut-offs tried, dark to light...
+COVER_MIN_LEVELS = 2            # ...and how many must find a cover at the same edge
+COVER_AREA = (0.015, 0.40)      # share of the frame
+COVER_MIN_CONTACT = 0.12        # share of an edge of the frame that it touches
+COVER_MIN_OUTLINE = 40          # px of outline inside the frame needed to judge it
+COVER_REACH = 14                # px on each side of the outline that are compared
+COVER_SOFT_QUARTILE = 1.4       # outline blur (sigma): three quarters of it is at least this...
+COVER_SOFT_MEDIAN = (2.0, 9.0)  # ...and the median lies here
+COVER_CONTRAST_QUARTILE = 1.7   # outside / inside brightness: three quarters at least this...
+COVER_CONTRAST_TENTH = 1.4      # ...and nine tenths at least this
+COVER_MAX_SPREAD = 0.4          # brightness range inside, as a share of the step at the outline
+COVER_MAX_TEXTURE = 0.05        # fine detail inside, as a share of its brightness
+COVER_MIN_SOLIDITY = 0.75       # area / area of its convex hull: a finger has no holes or arms
 
 # Bracket completeness.
 MIN_BRACKET_FRAMES = 3
@@ -125,6 +145,77 @@ def edge_width(gray):
     return best
 
 
+def _looks_like_cover(gray, slopes, detail, mask, area):
+    """Is this dark area smooth, much darker than its surroundings and softly outlined?"""
+    h, w = gray.shape
+    outlines, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    outline = max(outlines, key=len)[:, 0]
+    if area < COVER_MIN_SOLIDITY * cv2.contourArea(cv2.convexHull(outline)):
+        return False
+    x, y = outline.T
+    inside_frame = (x > 2) & (x < w - 3) & (y > 2) & (y < h - 3)
+    x, y = x[inside_frame], y[inside_frame]
+    if len(x) < COVER_MIN_OUTLINE:
+        return False
+
+    # Brightness along a line across the outline, dark side first, at every outline pixel.
+    across = np.stack([slope[y, x] for slope in slopes], axis=1)
+    across /= np.linalg.norm(across, axis=1, keepdims=True) + 1e-6
+    offsets = np.arange(-COVER_REACH, COVER_REACH + 1, dtype=np.float32)
+    lines = cv2.remap(gray, x[:, None].astype(np.float32) + across[:, :1] * offsets,
+                      y[:, None].astype(np.float32) + across[:, 1:] * offsets,
+                      cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    lines = cv2.blur(lines, (1, 9))         # average neighbours along the outline
+    dark = lines[:, :COVER_REACH].min(axis=1)
+    light = lines[:, COVER_REACH + 1:].max(axis=1)
+    contrast = (light + 1) / (dark + 1)
+    if (np.percentile(contrast, 25) < COVER_CONTRAST_QUARTILE
+            or np.percentile(contrast, 10) < COVER_CONTRAST_TENTH):
+        return False
+    steepest = np.abs(np.diff(lines, axis=1)).max(axis=1)
+    softness = (light - dark) / np.maximum(steepest, 1e-3) / math.sqrt(2 * math.pi)     # as in edge_width()
+    if (np.percentile(softness, 25) < COVER_SOFT_QUARTILE
+            or not COVER_SOFT_MEDIAN[0] <= np.median(softness) <= COVER_SOFT_MEDIAN[1]):
+        return False
+
+    core = cv2.erode(mask, np.ones((13, 13), np.uint8), borderValue=1) > 0      # away from the outline
+    if core.sum() < 100:
+        return False
+    low, middle, high = np.percentile(gray[core], (5, 50, 95))
+    return bool(high - low <= COVER_MAX_SPREAD * (np.median(light - dark) + 1)
+                and detail[core].mean() <= COVER_MAX_TEXTURE * (middle + 3))
+
+
+def covered_edge(gray):
+    """The edge where something seems to cover the lens: "top", "bottom", "left", "right" or None."""
+    scale = COVER_LONG_SIDE / max(gray.shape)
+    gray = cv2.resize(gray.astype(np.float32), (max(1, round(gray.shape[1] * scale)), max(1, round(gray.shape[0] * scale))),
+                      interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR)
+    h, w = gray.shape
+    smooth = cv2.GaussianBlur(gray, (0, 0), 1.0)
+    wide = cv2.GaussianBlur(gray, (0, 0), 3)
+    slopes = cv2.Sobel(wide, cv2.CV_32F, 1, 0), cv2.Sobel(wide, cv2.CV_32F, 0, 1)
+    detail = np.abs(gray - cv2.GaussianBlur(gray, (0, 0), 1.5))
+    darkest, light = np.percentile(smooth, (1, 75))
+    found = Counter()
+    for level in np.unique(np.geomspace(max(2.0, darkest), max(4.0, light), COVER_LEVELS).round(1)):
+        n, labels, stats, _ = cv2.connectedComponentsWithStats((smooth < level).astype(np.uint8), connectivity=4)
+        edges_here = set()
+        for label in range(1, n):  # label 0 is the background
+            area = stats[label, cv2.CC_STAT_AREA]
+            if not COVER_AREA[0] <= area / (h * w) <= COVER_AREA[1]:
+                continue
+            mask = (labels == label).astype(np.uint8)
+            contact = {"bottom": mask[-1].mean(), "top": mask[0].mean(),
+                       "left": mask[:, 0].mean(), "right": mask[:, -1].mean()}
+            edge = max(contact, key=contact.get)
+            if contact[edge] >= COVER_MIN_CONTACT and _looks_like_cover(gray, slopes, detail, mask, area):
+                edges_here.add(edge)
+        found.update(edges_here)
+    edge, count = max(found.items(), key=lambda item: item[1], default=(None, 0))
+    return edge if count >= COVER_MIN_LEVELS else None
+
+
 def _largest_constant_block(rgb8):
     """Largest connected block of one exact colour that looks like lost data.
 
@@ -165,8 +256,8 @@ def check_image(path):
 
 def _inspect(path):
     """-> ([(verdict, kind, reason)], metrics). Kind "dark" or "bright" marks what is
-    normal in the dark or bright frame of a bracket, "blur" what counts only in the middle
-    one; every other kind is None."""
+    normal in the dark or bright frame of a bracket, "blur" and "lens" what counts only in the
+    middle one; every other kind is None."""
     path = Path(path)
     findings, metrics = [], {}
 
@@ -214,6 +305,12 @@ def _inspect(path):
         kind = "dark" if max(colour) <= DARK_LEVEL else "bright" if min(colour) >= BRIGHT_LEVEL else None
         findings.append(("reject", kind, f"missing region: {block:.0%} of the frame is one "
                                          f"solid block of colour {colour}"))
+
+    # 5. Something over the lens. A photo that is blurred all over can't show it.
+    edge = covered_edge(gray) if width is not None and width <= BLUR_WARN_ABOVE else None
+    metrics["covered_edge"] = edge
+    if edge:
+        findings.append(("warn", "lens", f"lens: something may be covering it at the {edge}"))
 
     return findings, metrics
 
@@ -279,13 +376,18 @@ def check_bracket(paths):
              for i, found in enumerate(inspected)]
     ranked = sorted(range(len(paths)), key=order.__getitem__)
     # The one frame in which each kind counts.
-    counts_in = {"dark": ranked[-1], "bright": ranked[0], "blur": ranked[len(ranked) // 2]} if ranked else {}
+    counts_in = {}
+    if ranked:
+        middle = ranked[len(ranked) // 2]
+        counts_in = {"dark": ranked[-1], "bright": ranked[0], "blur": middle, "lens": middle}
     for i, (path, (findings, frame_metrics)) in enumerate(zip(paths, inspected)):
         counted = [f for f in findings if counts_in.get(f[1], i) == i]
         result = _result(counted, frame_metrics)
         metrics["frames"][path.name] = result["metrics"]
         verdict = _worst(verdict, result["verdict"])
         reasons.extend(f"{path.name}: {reason}" for reason in result["reasons"])
+    # Last, because the row of a rejected bracket shows only the first reason.
+    reasons.sort(key=lambda reason: ": lens: " in reason)
 
     return {"verdict": verdict, "reasons": reasons, "metrics": metrics}
 
@@ -326,6 +428,10 @@ def _plain(reason):
         return f"Even the brightest photo ({name}) is very dark: {share} of it is black"
     if detail.endswith("clipped bright"):
         return f"Even the darkest photo ({name}) is overexposed: {share} of it is white"
+    if detail.startswith("lens"):
+        edge = detail.split()[-1]
+        where = f"on the {edge}" if edge in ("left", "right") else f"at the {edge}"
+        return f"Something may be covering the lens {where}. Check that edge, or crop it on the Straighten page."
     if detail.startswith("missing region"):
         return f"Part of {name} looks lost: {share} of it is one flat block of colour"
     return reason

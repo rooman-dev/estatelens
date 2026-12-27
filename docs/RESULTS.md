@@ -23,11 +23,13 @@ them with all our training photos and with the 1.8 million its network learned f
 | Real sky found and replaced | 80 public outdoor photos | not measured | 66 (83%) |
 | Match: colour difference between photos | 9 rooms of our house | 3.80 | **1.16** |
 | Location tags left in the web copy | 1 real photo | 16 | **0** |
+| Covered lens: photos warned about by mistake | 1,294 public photos | no such check | **4** (0.3%) |
+| Covered lens: made-up fingers and hands found | 475 public photos with one added | no such check | 334 (70%) |
 
 "Before" is the version before each improvement; for scene recognition, version 3 against version 4.
 No indoor photo of ours is called outdoors. Scene recognition takes about 0.02 seconds per photo.
 
-**Automated tests:** 484, all run on 26 December 2026: 479 pass, 4 are skipped because their local photos are not on
+**Automated tests:** 504, all run on 27 December 2026: 499 pass, 4 are skipped because their local photos are not on
 this computer, and 1 fails on purpose (a known, documented difference).
 
 ## Known limits
@@ -41,5 +43,7 @@ this computer, and 1 fails on purpose (a known, documented difference).
 - **Straightening** can still change its mind on photos with few straight lines (3 of 68 small changes),
   and it leaves some tilted photos alone.
 - **Merging:** 2 of our 17 photos carry a "may not line up" warning. Things seen through window bars are only partly fixed.
+- **Covered lens:** the warning finds dark shapes (86%) better than skin-coloured ones (55%), and it misses a hand
+  against something equally dark. We have only one real example, the hand in house 1 photo 5, and it is found.
 - **Library skies are AI-made**, and the app says so.
 - **For study use only:** our training photos are for research use, so a commercial product would need others.

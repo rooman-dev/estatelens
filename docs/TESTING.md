@@ -11,7 +11,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 
 ## 1. Automated tests
 
-`python -m unittest discover -s tests`: **484 tests: 479 pass, 4 skipped, 1 expected failure** (26 December 2026, with ExifTool installed; each file on its own, three at a time, about 2 minutes). The 4 skipped tests need local photos that were not on the machine.
+`python -m unittest discover -s tests`: **504 tests: 499 pass, 4 skipped, 1 expected failure** (27 December 2026, with ExifTool installed; each file on its own, four at a time, about 2.5 minutes). The 4 skipped tests need local photos that were not on the machine.
 
 - The 2 GPS removal tests and 3 Urdu-path metadata tests need ExifTool; without it they are skipped.
 - 1 expected failure, deliberate: fusing in tiles is not byte-identical to fusing the whole image (tiling is off by default).
@@ -177,6 +177,25 @@ are ready for masking in `data\exteriors\`).
 
 Caution: these are public photos, not merged real-estate brackets. They show the method
 works; they don't prove the same accuracy on house photos.
+
+### Covered lens (27 Dec)
+
+Check warns when a large, smooth, dark area with a soft outline touches the edge of a sharp photo. It only warns; the photo is still processed.
+
+**Tuned on** 600 public photos (ADE20K, Indoor-67 and HDRsoft, 650 px or larger), 384 others with a made-up cover added, and our 17. **Scored on** the 1,294 public photos kept aside:
+
+| Test | Result |
+|---|---|
+| Public photos with nothing over the lens | 4 of 1,294 warn (0.31%): a dark bedside cabinet and bed frame, a dark table edge, a tree shadow on a road, a bed frame. All four looked at: nothing covers the lens |
+| The same photos darkened to a fifth, as a stand-in for night | 8 of 1,294 warn (0.62%) |
+| Made-up covers, right edge named | 334 of 475 (70%): dark 204 of 237 (86%), skin-coloured 130 of 238 (55%) |
+| By edge | top 88%, left 65%, right 65%, bottom 63% |
+| By depth into the photo | 10%: 72%, 18%: 70%, 30%: 69% |
+| Our 17 photos, middle exposure | only house 1 photo 5 warns ("bottom"), and a hand really is there |
+
+Made-up covers are blurred ovals in 2 widths, 3 depths and 2 colours, with a blur of 4 to 14 px at 1024 px. They are not real fingers, and photo 5 was also used for tuning, so the fair test is new photos with a real finger in them.
+
+**Finished photos unchanged:** the app made all 17 photos with and without the check, and all 38 files are byte-identical. For this both ran on one processor thread with the same free memory reported: in normal use the app's output differs very slightly from run to run (tile size follows the free memory, and threads add up in a different order), with or without this check.
 
 ## 3. Our own shoots
 
