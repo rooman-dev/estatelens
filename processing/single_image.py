@@ -4,11 +4,12 @@ import numpy as np
 import rawpy
 
 from core.prototype import RAW_EXTS, focal_px, load_image, read_focal_35mm
-from core.truevertical import correct_perspective_with_diagnostics, straighten as straighten_step
+from core.truevertical import correct_perspective_with_diagnostics, crop_photo, cut_words, straighten as straighten_step
 
 
-def prepare_single(path, half_size, straighten=True, progress=None, preview=None, *, angle=None, info=None):
-    """`progress`, `preview`, `angle` and `info` are as in prototype.fuse_to_image(); a single photo has no merge,
+def prepare_single(path, half_size, straighten=True, progress=None, preview=None, *, angle=None, info=None,
+                   crop=None):
+    """`progress`, `preview`, `angle`, `info` and `crop` are as in prototype.fuse_to_image(); a single photo has no merge,
     so its first preview is the photo as it was read."""
     def report(step, status, note=""):
         if progress:
@@ -28,13 +29,15 @@ def prepare_single(path, half_size, straighten=True, progress=None, preview=None
     for step in ("align", "merge"):
         report(step, "skipped", "Single photo")
     note = None
-    if straighten or angle is not None:
+    if straighten or angle is not None or cut_words(crop):
         report("straighten", "running")
-        focal = focal_px(read_focal_35mm(path), width, height)
-        image, note = straighten_step(image, focal, angle=angle, info=info,
-                                      correct=correct_perspective_with_diagnostics)
+        if straighten or angle is not None:
+            focal = focal_px(read_focal_35mm(path), width, height)
+            image, note = straighten_step(image, focal, angle=angle, info=info,
+                                          correct=correct_perspective_with_diagnostics)
+        image, note = crop_photo(image, note, crop)
         report("straighten", "done", note)
-        if preview and note.startswith("perspective"):
+        if preview and (note.startswith("perspective") or cut_words(crop)):
             preview("straighten", image)
     else:
         report("straighten", "skipped", "off")

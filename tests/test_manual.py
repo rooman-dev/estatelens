@@ -15,12 +15,16 @@ import numpy as np
 
 from core import manual, truevertical
 from core.image_io import WriteError
+from core.prototype import fuse_to_image
+from core.scheduler import frame_from_path, fuse_tiled_to_image
 from core.staged import StagedOutput
 from processing import datashield
 from processing import scenesense
 from processing.adjust import adjust
+from processing.single_image import prepare_single
 from tests.test_honest_failures import FULL, RunTests as _RunTests
-from ui.main_window import MainWindow
+from ui.main_window import MainWindow, straighten_note
+from ui.steps import tell
 
 
 class ValueTests(unittest.TestCase):
@@ -79,6 +83,65 @@ class TurnTests(unittest.TestCase):
         self.assertLess(out.shape[1], 400)
         self.assertEqual(note, "perspective -10.0 deg by hand")
         self.assertEqual(info["turn"].angle, 0)
+
+
+class CropTests(unittest.TestCase):
+    """A crop cuts whole pixels off the straightened photo and nothing else."""
+    image = np.arange(200 * 300 * 3, dtype=np.uint32).reshape(200, 300, 3).astype(np.uint8)
+
+    def test_nothing_to_cut_gives_the_same_photo_and_note(self):
+        for crop in (None, {}, manual.CROP, {"left": 0.0, "bottom": 0.0}):
+            out, note = truevertical.crop_photo(self.image, None, crop)
+            self.assertIs(out, self.image)
+            self.assertIsNone(note)
+
+    def test_each_side_is_cut_by_its_share(self):
+        out, note = truevertical.crop_photo(self.image, "perspective 2.0 deg", {"left": 10, "right": 0, "top": 2.5, "bottom": 8})
+        np.testing.assert_array_equal(out, self.image[5:184, 30:])
+        self.assertEqual(note, "perspective 2.0 deg, cropped: left 10%, top 2.5%, bottom 8%")
+        self.assertEqual(straighten_note(note), "straightened 2.0°, cropped: left 10%, top 2.5%, bottom 8%")
+
+    def test_thirty_percent_always_stays(self):
+        for size in (201, 1005, 3024):
+            image = np.zeros((size, size, 3), np.uint8)
+            out, _note = truevertical.crop_photo(image, None, dict.fromkeys(truevertical.SIDES, 40))
+            self.assertGreaterEqual(min(out.shape[:2]), 0.3 * size)
+
+    def test_values_saved_before_there_was_a_crop(self):
+        old = {"straighten": {"angle": 2.0}}
+        values = manual.effective(manual.defaults(), old)
+        self.assertEqual(values["crop"], {"left": 0, "right": 0, "top": 0, "bottom": 0})
+        cropped = manual.effective(manual.defaults(), {**old, "crop": {"bottom": 8.0}})
+        self.assertEqual(manual.first_change(values, cropped), "straighten")
+        self.assertEqual(manual.difference(manual.defaults(), cropped)["crop"]["bottom"], 8.0)
+
+    def test_every_way_of_making_the_photo_crops_it_after_straightening(self):
+        threads = cv2.getNumThreads()
+        self.addCleanup(cv2.setNumThreads, threads)
+        cv2.setNumThreads(1)                    # with more, merging the same tiles twice can differ by one level
+        with tempfile.TemporaryDirectory() as folder:
+            for n, level in enumerate((60, 120, 180)):
+                cv2.imwrite(f"{folder}/{n}.png", np.full((160, 240, 3), level, np.uint8))
+                cv2.imwrite(f"{folder}/{n}.jpg", TurnTests().corridor() // (3 - n))
+            frames = [frame_from_path(Path(folder) / f"{n}.jpg") for n in range(3)]
+            crop = {"left": 5.0, "right": 0, "top": 0, "bottom": 8.0}
+            ways = {"whole": lambda **k: fuse_to_image(frames, False, False, **k)[:2],
+                    "tiled": lambda **k: fuse_tiled_to_image(frames, False, False, 256, 64, **k)[:2],
+                    "single": lambda do_perspective, **k: prepare_single(frames[1]["path"], False, do_perspective, **k)}
+            for name, make in ways.items():
+                for on in (True, False):
+                    with self.subTest(name=name, straighten=on):
+                        plain, first, info, seen = make(do_perspective=on), {}, {}, []
+                        make(do_perspective=on, info=first)
+                        out, note = make(do_perspective=on, crop=crop, info=info,
+                                         preview=lambda step, image: seen.append((step, image.shape)))
+                        h, w = plain[0].shape[:2]
+                        np.testing.assert_array_equal(out, plain[0][:h - int(h * .08), int(w * .05):])
+                        self.assertEqual(note, f"{plain[1] or 'no perspective (off)'}, cropped: left 5%, bottom 8%")
+                        self.assertEqual(seen[-1], ("straighten", out.shape))
+                        self.assertEqual("turn" in info, on)            # off stays off
+                        if on:
+                            self.assertEqual(info["turn"].angle, first["turn"].angle)
 
 
 class AdjustTests(unittest.TestCase):
@@ -272,6 +335,154 @@ class ManualRunTests(_RunTests):
         self.assertIn("set to 0 by hand", w.bracket_items[0].text())
         w = self.reopen_same()
         self.assertEqual(w.values(0)["straighten"]["angle"], 0)
+
+    # --- crop ---
+
+    def size(self, i=0):
+        return self.window.results[i][1], cv2.imdecode(np.fromfile(self.window.results[i][1], np.uint8), 1).shape[:2]
+
+    def press_and_settle(self, button):
+        button.click()
+        self.window._post_timer.stop()
+        self.window.reprocess_selected()
+        self.settle()
+
+    def test_a_crop_keeps_the_automatic_angle_and_reset_brings_the_same_file_back(self):
+        for on in (True, False):
+            with self.subTest(straighten=on):
+                self.scan(1)
+                self.window.straighten.setChecked(on)
+                self.process()
+                w, (out, (h, wide)) = self.window, self.size()
+                automatic, turned = out.read_bytes(), w._turn.get(0)
+                w.pick_step("straighten")
+                with mock.patch("ui.main_window.fuse_to_image", side_effect=AssertionError("merged again")):
+                    self.change(0, w.crop["bottom"].slider, 80)
+                    self.assertEqual(self.size()[1], (h - int(h * .08), wide))
+                    self.assertEqual(self.saved(0), {"crop": {"left": 0, "right": 0, "top": 0, "bottom": 8.0}})
+                    self.assertIsNone(w.values(0)["straighten"]["angle"])
+                    self.assertEqual(w._turn.get(0), turned)
+                    self.assertTrue(w.tools["straighten"].auto.isChecked())
+                    self.assertFalse(w.tools["straighten"].copy.isEnabled())
+                    self.assertFalse(w.own_values("straighten"))
+                    self.assertIn("cropped: bottom 8%", w.bracket_items[0].text())
+                    told = tell("straighten", w.photo_facts(0))
+                    self.assertEqual((told.status, told.result), ("done", "Cropped"))
+                    self.assertIn(("Cut off", "Bottom 8%"), told.facts)
+                    self.assertFalse(w.after_column.isHidden())         # before in full, after cropped
+                    self.assertEqual(w.before_pane._image.height(), h)
+                    self.assertEqual(w.after_pane._image.height(), h - int(h * .08))
+                    self.press_and_settle(w.reset_crop_button)
+                self.assertEqual((out.read_bytes(), self.saved(0)), (automatic, {}))
+                self.assertFalse(w.reset_crop_button.isEnabled())
+                self.assertNotIn("cropped", w.bracket_items[0].text())
+                self.assertIsNone(w.step_previews.get(0, "straighten"))
+
+    def test_reset_crop_and_the_pages_reset_leave_each_other_alone(self):
+        self.scan(1)
+        w = self.window
+        self.change(0, w.crop["left"].slider, 50)
+        self.change(0, w.angle, 30)
+        w.reset_step("straighten")
+        self.assertEqual(w._manual[0], {"crop": {"left": 5.0, "right": 0, "top": 0, "bottom": 0}})
+        self.change(0, w.angle, 30)
+        w.reset_crop_button.click()
+        self.assertEqual(w._manual[0], {"straighten": {"angle": 3.0}})
+        w._post_timer.stop()
+
+    def test_both_sides_together_leave_thirty_percent(self):
+        self.scan(1)
+        w = self.window
+        self.assertFalse(w.crop["top"].slider.isEnabled() and w.selected_index() is None)
+        self.change(0, w.crop["top"].slider, 400)
+        self.change(0, w.crop["bottom"].slider, 400)
+        self.assertEqual((w.crop["top"].value, w.crop["bottom"].value, w._manual[0]["crop"]["bottom"]), (40, 30, 30))
+
+    def test_copy_to_all_leaves_the_crop_out(self):
+        self.scan(2)
+        w = self.window
+        self.change(1, w.crop["top"].slider, 20)
+        self.change(0, w.crop["bottom"].slider, 80)
+        self.change(0, w.angle, 30)
+        w.ask_copy = mock.Mock(return_value=True)
+        w.tools["straighten"].copy.click()
+        w._post_timer.stop()
+        self.assertEqual(w._manual[1], {"crop": {"left": 0, "right": 0, "top": 2.0, "bottom": 0},
+                                        "straighten": {"angle": 3.0}})
+
+    def test_a_crop_survives_process_again_reopening_and_run_on_this_photo(self):
+        self.scan(2)
+        self.change(0, self.window.crop["bottom"].slider, 80)           # before it is processed
+        self.process()
+        out, cut = self.size()
+        made, whole = out.read_bytes(), self.size(1)[1]
+        self.assertEqual(cut, (whole[0] - int(whole[0] * .08), whole[1]))
+        self.process()
+        self.assertEqual(out.read_bytes(), made)
+        w = self.reopen_same()
+        self.assertEqual(out.read_bytes(), made)
+        w.list.setCurrentItem(w.bracket_items[0])
+        self.assertEqual((w.crop["bottom"].value, w.reset_crop_button.isEnabled()), (8.0, True))
+        self.assertIn(("Cut off", "Bottom 8%"), tell("straighten", w.photo_facts(0)).facts)
+        for step in ("merge", "straighten", "colour"):
+            with self.subTest(step=step):
+                w.pick_step(step)
+                w.run_buttons[step].click()
+                self.settle()
+                self.wait()
+                self.assertEqual(self.size()[1], cut)
+        self.press_and_settle(w.reset_crop_button)
+        self.assertEqual(self.size()[1], whole)
+
+    def test_resume_crops_a_waiting_photo(self):
+        self.cancel_after_one()
+        self.change(2, self.window.crop["right"].slider, 100)
+        self.reopen_same("resume")
+        whole = self.size(1)[1]
+        self.assertEqual(self.size(2)[1], (whole[0], whole[1] - int(whole[1] * .1)))
+
+    def test_a_matched_photo_is_matched_again_after_a_crop(self):
+        self.scan(2)
+        self.process()
+        w, started = self.window, []
+        w.tone_sync.setChecked(True)
+        real = w.reprocess
+        with mock.patch.object(w, "reprocess", side_effect=lambda i, start=None: started.append((i, start)) or real(i, start)):
+            self.change(1, w.crop["bottom"].slider, 80)
+            while w._post_thread is not None or w._match_next is not None:
+                self.settle()
+            self.assertEqual(started, [(1, None), (1, "match")])
+            started.clear()                             # moved again while it was being made: both changes count
+            w._post_queue, w._match_next = [0, 1], 1
+            w._manual[1]["crop"]["bottom"] = 10.0
+            self.assertFalse(w.run_match_next())
+            self.assertEqual((w._post_queue, w._match_next), ([1, 0], 1))
+            w.run_post_queue()
+            while w._post_thread is not None or w._match_next is not None or w._post_queue:
+                self.settle()
+            self.assertEqual(started, [(1, None), (1, "match"), (0, None)])
+        self.assertEqual(w._applied[1][0]["crop"]["bottom"], 10.0)
+
+    def test_moving_a_crop_shows_a_quick_preview_and_writes_nothing(self):
+        self.scan(1)
+        self.process()
+        w, out = self.window, self.window.results[0][1]
+        w.list.setCurrentItem(w.bracket_items[0])
+        w.pick_step("straighten")
+        before, height = out.read_bytes(), w.step_previews.get(0, "merge").height()
+        self.assertTrue(w.after_column.isHidden())                      # nothing changed yet: one picture
+        w.crop["bottom"].slider.setSliderDown(True)
+        w.crop["bottom"].slider.setValue(100)
+        self.assertEqual(w._quick, (0, "straighten"))
+        self.assertFalse(w.after_column.isHidden())
+        self.assertEqual(w.before_caption.text(), "Before")
+        self.assertEqual((w.before_pane._image.height(), w.after_pane._image.height()), (height, height - int(height * .1)))
+        self.assertEqual(out.read_bytes(), before)
+        w.crop["bottom"].slider.setSliderDown(False)
+        w._post_timer.stop()
+        w.reprocess_selected()
+        self.settle()
+        self.assertIsNone(w._quick)
 
     def test_new_colour_sliders_change_the_file_and_do_not_teach_echolearn(self):
         self.scan(1)

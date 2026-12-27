@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QAbstractButton, QButtonGroup, QGridLayout, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QVBoxLayout, QWidget,
 )
 
+from core.truevertical import CROPPED
 from ui.style import T, sized
 from ui.widgets import AiTag, ElidedLabel, IconView, draw_ai_tag, draw_icon
 from ui.work_page import Histogram, Panel, Section
@@ -73,6 +74,7 @@ class Photo:
     adjusted: list = field(default_factory=list)    # [(name, value)]: brightness, warmth, shadows, if not 0
     angle: float = 0.0                              # how far Straighten turned it, with its direction
     angle_known: bool = False                       # False: an earlier session did not save it
+    cut: str = ""                                   # what a crop by hand cut off: "left 2.5%, bottom 8%"
     scene: str = ""                                 # "Kitchen 97%"
     outdoors: object = None                         # the answer the sky step used: True, False, None
     sizes: tuple = ()                               # real sizes of the first and the finished photo: "2268 × 4032"
@@ -102,7 +104,7 @@ def changed(step_id, report):
     if status != "done":
         return False
     if step_id == "straighten":
-        return note.startswith("straightened")
+        return note.startswith("straightened") or CROPPED in note
     if step_id == "sky":
         return not note.startswith("kept")
     if step_id == "match":
@@ -169,6 +171,13 @@ def _words(step_id, note, photo):
     return first_upper(note)
 
 
+def _with_crop(words, facts, cut):
+    """The straighten step's words and facts, with what a crop by hand cut off."""
+    if not cut:
+        return words, facts
+    return f"{words}, cropped" if words.startswith("Turned") else "Cropped", [*facts, ("Cut off", first_upper(cut))]
+
+
 def tell(step_id, photo):
     """The state, short result and facts of one step for one photo."""
     if photo is None:
@@ -212,9 +221,10 @@ def tell(step_id, photo):
             return Told("none", NOT_RUN)
         if step_id == "scene" and photo.scene:
             return Told("earlier", photo.scene, _scene(photo.scene))
-        if step_id == "straighten" and photo.angle_known:
+        if step_id == "straighten" and (photo.angle_known or photo.cut):
             words = f"Turned {photo.angle:.1f}°" if photo.angle else "Not turned"
-            return Told("earlier", words, [("Turned", f"{photo.angle:.1f}°" if photo.angle else "No")])
+            facts = [("Turned", f"{photo.angle:.1f}°" if photo.angle else "No")] if photo.angle_known else []
+            return Told("earlier", *_with_crop(words, facts, photo.cut))
         if step_id == "colour" and photo.sliders:
             return Told("earlier", _words("colour", "", photo), [("File", photo.output, photo.output)])
         facts = []
@@ -236,6 +246,9 @@ def tell(step_id, photo):
         facts = [("Matching", words), ("Needs", "3 similar photos")] if step_id == "match" else [("Result", words)]
         return Told("idle", words, facts)
 
+    cut = ""
+    if step_id == "straighten":
+        note, _, cut = note.partition(CROPPED)
     words = _words(step_id, note, photo)
     if step_id == "merge":
         align = photo.steps["align"]
@@ -257,6 +270,7 @@ def tell(step_id, photo):
             facts = [("Sky", "Replaced")]
         if step_id == "sky" and changed("sky", reports[0]) and not note.startswith("sky replaced"):
             facts, words = [("Sky", "Replaced"), ("Look at", note)], "Sky replaced, check the light"
+    words, facts = _with_crop(words, facts, cut)
     facts += _seconds(photo, step)
     works = step_id == "scene" or changed(step_id, reports[-1])
     return Told("done" if works else "idle", words, facts)

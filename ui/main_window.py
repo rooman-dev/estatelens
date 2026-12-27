@@ -67,7 +67,7 @@ from core.image_io import existing_extra, WriteError, imread_any, writing
 from core.memory_guard import TILED_NOTE, NotEnoughMemory, choose_tile_size
 from core.staged import StagedOutput
 from core.preflight import bracket_bytes, check_output
-from core.truevertical import Turn, hand_note
+from core.truevertical import CROPPED, MIN_KEPT, Turn, crop_photo, cut_words, hand_note
 from core.prototype import (
     BRACKET_SIZE, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, TIFF_EXTS, brightness, describe_exposure,
     bracket_warnings, enhance, enhance_and_save, exposure_order, find_frames, has_timestamps, fuse_to_image, group_brackets, is_jpeg_only,
@@ -314,7 +314,7 @@ class ThumbnailTask(QRunnable):
             self.signals.ready.emit(self.generation, self.index, None, str(e))
 
 
-def describe_sizes(index, before_size, after_size, half_size, straightened=None):
+def describe_sizes(index, before_size, after_size, half_size, straightened=None, cropped=False):
     """Caption for a before/after pair, in real pixels rather than display pixels.
 
     Dimensions can differ for two unrelated reasons -- the half-size decode option
@@ -322,6 +322,7 @@ def describe_sizes(index, before_size, after_size, half_size, straightened=None)
     than half-size alone would explain. A couple of pixels of rounding slack keeps
     an odd-numbered sensor dimension from reading as a crop. Without straightening
     (`straightened` False, or None if unknown), lining up hand-held frames cut the edges.
+    `cropped`: the user cut something off.
     """
     (before_w, before_h), (after_w, after_h) = before_size, after_size
     if (before_w, before_h) == (after_w, after_h):
@@ -332,7 +333,7 @@ def describe_sizes(index, before_size, after_size, half_size, straightened=None)
     if half_size:
         notes.append("half size")
     if after_w < expected_w - 2 or after_h < expected_h - 2:
-        notes.append("cropped by perspective correction" if straightened else
+        notes.append("cropped by hand" if cropped else "cropped by perspective correction" if straightened else
                      "cropped" if straightened is None else "cropped to the area every frame shows")
     suffix = f" ({', '.join(notes)})" if notes else ""
     return f"Photo {index + 1}: {before_w}×{before_h} → {after_w}×{after_h}{suffix}"
@@ -951,6 +952,7 @@ class FuseWorker(QObject):
                     self.report(index, step, status, note)
 
                 merged, info, angle = [], {}, values["straighten"]["angle"]
+                crop = values["crop"]
 
                 def preview(step, picture, index=i):
                     if step in ("merge", "read"):       # what an angle set by hand starts from
@@ -962,16 +964,16 @@ class FuseWorker(QObject):
 
                 if len(bracket) == 1:
                     image, perspective_note = prepare_single(middle_path, half_size, self.settings.straighten,
-                                                             progress, preview, angle=angle, info=info)
+                                                             progress, preview, angle=angle, info=info, crop=crop)
                 elif tile_size:
                     image, perspective_note, _, _ = scheduler.fuse_tiled_to_image(
                         bracket, half_size, self.settings.align, tile_size,
                         do_perspective=self.settings.straighten, warnings=warnings, progress=progress,
-                        preview=preview, angle=angle, info=info)
+                        preview=preview, angle=angle, info=info, crop=crop)
                 else:
                     image, perspective_note = fuse_to_image(
                         bracket, half_size, self.settings.align, self.settings.straighten, warnings,
-                        progress=progress, preview=preview, angle=angle, info=info)
+                        progress=progress, preview=preview, angle=angle, info=info, crop=crop)
                 turn = info.get("turn") or Turn()
                 self.fused_size_mode.emit(i, half_size)
                 try:
@@ -1182,7 +1184,7 @@ class PostWorker(QObject):
         return note, final
 
     def straighten(self):
-        """(straightened image, note) with the photo's own angle, or as the automatic step had it."""
+        """(straightened image, note) with the photo's own angle, or as the automatic step had it, and its crop."""
         angle, turn = self.values["straighten"]["angle"], self.kept.turn
         self.report("straighten", "running")
         merged = self.kept.merged.read()
@@ -1190,8 +1192,9 @@ class PostWorker(QObject):
             image, note = turn.automatic(merged), turn.note
         else:
             image, note = turn.by_hand(merged, angle), hand_note(angle)
+        image, note = crop_photo(image, note, self.values["crop"])
         self.report("straighten", "done", note)
-        if note.startswith("perspective"):
+        if note.startswith("perspective") or CROPPED in note:
             self.keep("straighten", image)
         return image, straighten_note(note, turn.angle if angle is None else angle)
 
@@ -1318,6 +1321,9 @@ def straighten_note(note, angle=0.0):
     The note has no direction; `angle` gives it the sign the Wall tilt slider shows."""
     if not note:
         return "not straightened"
+    if CROPPED in note:                 # what was cut off stays behind it as it is
+        note, _, cut = note.partition(CROPPED)
+        return f"{straighten_note(note, angle)}{CROPPED}{cut}"
     if note.startswith("perspective"):
         return f"straightened {'-' if angle < 0 else ''}{note.split()[1].lstrip('-')}°" + (" by hand" if note.endswith("by hand") else "")
     for key, text in STRAIGHTEN_REASONS:
@@ -1626,6 +1632,9 @@ class MainWindow(QMainWindow):
         self.controls = [
             Control("straighten", "angle", "Wall tilt", -10, 10, 0.1, lambda v: f"{v:.1f}°", 10,
                     "Turns this photo by the angle you choose. 0 leaves it as it was taken."),
+            *(Control("crop", side, side.title(), 0, 40, 0.5, lambda v: f"{v:.1f}%", 10,
+                      f"Cuts this much off the {side} of this photo. At least {MIN_KEPT}% of the width and height stays.")
+              for side in ("left", "right", "top", "bottom")),
             Control("colour", "brightness", "Brightness", -LIMIT, LIMIT, 1, signed, ramp=("#050507", "#8A8F9C", "#FFFFFF"),
                     tip="Lighter or darker middle tones. White and black stay as they are."),
             Control("colour", "clahe_clip", "Contrast", *CONTRAST_RANGE, lambda v: f"{v:.1f}", SLIDER_SCALE,
@@ -1648,7 +1657,7 @@ class MainWindow(QMainWindow):
         self.switches = {"merge": ((self.align, True), (self.half_size, False)), "straighten": ((self.straighten, True),),
                          "colour": ((self.brighten_rooms, False),), "sky": ((self.replace_skies, True),), "match": ((self.tone_sync, False),),
                          "export": ((self.web_export, True),)}
-        self.tools = {step: StepTools(step, BY_ID[step].name) for step in manual.ORDER}
+        self.tools = {step: StepTools(step, BY_ID[step].name) for step in manual.ORDER if step in BY_ID}
         self.resets = {step: tools.reset for step, tools in self.tools.items()}
         for step in ("merge", "sky", "match"):
             button = self.resets[step] = AnimatedButton("Reset")
@@ -1675,6 +1684,17 @@ class MainWindow(QMainWindow):
             by_name[name] for name in ("web_size", "web_quality", "keep_gps"))
         self.angle, self.contrast, self.saturation, self.brightness, self.warmth, self.shadows = (
             by_name[name].slider for name in ("angle", "clahe_clip", "saturation", "brightness", "warmth", "shadows"))
+        self.crop = {control.name: control for control in self.sliders if control.step == "crop"}
+        for side, control in self.crop.items():
+            control.slider.setAccessibleName(f"Crop {side}")
+            control.slider.setMinimumWidth(90)          # two of them share a row
+        self.reset_crop_button = AnimatedButton("Reset crop")
+        self.reset_crop_button.setProperty("role", "tool")
+        self.reset_crop_button.setFixedHeight(36)
+        self.reset_crop_button.setCursor(Qt.PointingHandCursor)
+        self.reset_crop_button.setFocusPolicy(Qt.TabFocus)
+        self.reset_crop_button.setToolTip("Show the whole photo again. The wall tilt stays as it is.")
+        self.reset_crop_button.clicked.connect(self.reset_crop)
         # Which photos the sliders change, and the way back to the batch values.
         self.slider_scope = help_text("")
         self.edit_all_button = AnimatedButton("Edit all", variant="ghost")
@@ -1852,6 +1872,19 @@ class MainWindow(QMainWindow):
                 if control.step == step and control is not self.keep_gps:
                     control.add_to(page[step])
         page["straighten"].addWidget(self.straighten)
+        page["straighten"].addWidget(divider())
+        head = QHBoxLayout()
+        head.addWidget(field_label("Crop"), 1)
+        head.addWidget(self.reset_crop_button)
+        page["straighten"].addLayout(head)
+        for pair in (("left", "right"), ("top", "bottom")):
+            row = QHBoxLayout()
+            row.setSpacing(16)
+            for side in pair:
+                column = QVBoxLayout()
+                self.crop[side].add_to(column)
+                row.addLayout(column, 1)
+            page["straighten"].addLayout(row)
         page["colour"].addWidget(self.brighten_rooms)
         page["export"].addWidget(self.web_export)
         self.keep_gps.add_to(page["export"])
@@ -2721,6 +2754,12 @@ class MainWindow(QMainWindow):
                 self.values_replaced(index)
         self.update_tools()
 
+    def reset_crop(self):
+        """The selected photo in full again; its wall tilt, set by hand or automatic, stays."""
+        index = self._slider_target
+        if index is not None and self._manual.get(index, {}).pop("crop", None):
+            self.values_replaced(index)
+
     def values_replaced(self, *indices):
         """Whole steps got other values, not one control: show them and use them."""
         for index in indices:
@@ -2775,6 +2814,7 @@ class MainWindow(QMainWindow):
             button.setEnabled(not self._busy and self._sky_thread is None and self.can_reset(step))
         for step, button in self.run_buttons.items():
             button.setEnabled(self.can_run(step))
+        self.reset_crop_button.setEnabled(free and bool(cut_words(self.values(index)["crop"])))
 
     def save_values(self, index, **more):
         """Keep the photo's manual values with its job, so Resume and Start over find them."""
@@ -2946,10 +2986,10 @@ class MainWindow(QMainWindow):
         self.list.setCurrentItem(None)    # on_list_selection then shows the batch values
 
     def lock_controls(self):
-        """The sliders are off while a run or a sky task works; an angle always belongs to one photo."""
+        """The sliders are off while a run or a sky task works; an angle and a crop always belong to one photo."""
         free = not self._busy and self._sky_thread is None
         for control in self.controls:
-            control.enable(free and (control.step != "straighten" or self._slider_target is not None)
+            control.enable(free and (control.step not in ("straighten", "crop") or self._slider_target is not None)
                            and (control.step != "export" or self.web_export.isChecked()))
         self.update_tools()
 
@@ -2957,6 +2997,9 @@ class MainWindow(QMainWindow):
         # A mouse drag lands on any integer; snap to the step. setValue re-enters this
         # method with the snapped value, which then does the real work.
         slider, snapped = control.slider, round(value / control.snap) * control.snap
+        if control.step == "crop":              # both sides together leave MIN_KEPT percent
+            other = self.crop[{"left": "right", "right": "left", "top": "bottom", "bottom": "top"}[control.name]]
+            snapped = min(snapped, round((100 - MIN_KEPT - other.value) * control.scale))
         if snapped != value:
             slider.setValue(snapped)
             return
@@ -2980,6 +3023,7 @@ class MainWindow(QMainWindow):
     def quick_preview(self, step):
         """Show the change at once on the small step pictures, until the full file is made."""
         index = self._slider_target
+        step = "straighten" if step == "crop" else step         # they share a page and a picture
         if index not in self.results or self._step != step or self.whole_button.isChecked():
             return
         source = self.quick_source(index, step)
@@ -2990,6 +3034,11 @@ class MainWindow(QMainWindow):
         except Exception:
             return                              # the full update will say what is wrong
         self._quick = index, step
+        if step == "straighten" and self.after_column.isHidden():       # unchanged until now: one picture was enough
+            self.after_column.setVisible(True)
+            self.before_caption.setText("Before")
+            self.after_caption.setText("After")
+            self.before_pane.set_image(source)
         self.after_pane.set_image(after)
         self.zoom.reset(((source.width(), source.height()), (after.width(), after.height())))
         self.preview_status.setText("Quick preview. The full photo follows when you let go.")
@@ -3011,8 +3060,11 @@ class MainWindow(QMainWindow):
             return cv2.imdecode(cv2.imencode(".jpg", image[:, :, ::-1], [cv2.IMWRITE_JPEG_QUALITY, quality])[1],
                                 cv2.IMREAD_COLOR)[:, :, ::-1].copy()
         cached = self._fused_cache.get(index)
-        turn = cached[1].turn if cached else Turn()
-        return turn.by_hand(image, self.values(index)["straighten"]["angle"])
+        turn, values = cached[1].turn if cached else Turn(), self.values(index)
+        angle = values["straighten"]["angle"]
+        if angle is None:                       # only the crop was moved: the angle the step chose
+            angle = self._turn.get(index, 0.0)
+        return crop_photo(turn.by_hand(image, angle), None, values["crop"])[0]
 
     # --- EchoLearn ------------------------------------------------------------------
 
@@ -3269,6 +3321,11 @@ class MainWindow(QMainWindow):
     def run_match_next(self):
         """Match the photo that just ran on its own, as the shoot was. True if that has started."""
         index, self._match_next = self._match_next, None
+        if index in self._post_queue:           # changed again meanwhile: that comes first, then the match
+            self._post_queue.remove(index)
+            self._post_queue.insert(0, index)
+            self._match_next = index
+            return False
         if index is None or index not in self.results or self._close_pending or self._post_thread is not None \
                 or not self.tone_sync.isChecked():
             return False
@@ -3294,8 +3351,12 @@ class MainWindow(QMainWindow):
             self.end_quick_preview()
             self._applied[index] = self._applied[index][0], manual.copy(self._manual.get(index))
             self.save_values(index)
-            self.run_post_queue()
+            if not self.run_match_next():
+                self.run_post_queue()
             return
+        if not asked and index in self._applied and self.values(index)["crop"] != self._applied[index][0]["crop"] \
+                and self.tone_sync.isChecked() and not (self._cancelled_run or self._paused):
+            self._match_next = index            # Match and Reset crop work on the photo as it is cut now
         item = self.bracket_items[index]
         record = self._pipeline.get(index)
         self._before_adjustment = (index, item.text(), item.foreground(), record)
@@ -3833,6 +3894,7 @@ class MainWindow(QMainWindow):
         angle = self.values(index)["straighten"]["angle"]
         photo.angle = self._turn.get(index, 0.0) if angle is None else angle
         photo.angle_known = angle is not None or index in self._turn
+        photo.cut = cut_words(self.values(index)["crop"])
         if index in self.results:
             output = Path(self.results[index][1])
             web = datashield.web_path(output)
@@ -3939,7 +4001,7 @@ class MainWindow(QMainWindow):
 
     def size_caption(self, index, sizes):
         return describe_sizes(index, *sizes, self._results_half_size.get(index, False),
-                              self._straightened.get(index))
+                              self._straightened.get(index), bool(cut_words(self.values(index)["crop"])))
 
     def show_preview(self, index):
         """Display bracket `index`, decoding it first if it is not cached yet."""

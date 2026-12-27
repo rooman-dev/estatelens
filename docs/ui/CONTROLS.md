@@ -43,6 +43,7 @@ The app decides first; you have the final say, photo by photo.
 | Step | Control | Range | Automatic value |
 |---|---|---|---|
 | Straighten | Wall tilt | -10° to +10°, 0.1 steps; 0 is not straightened | The angle the app chose |
+| Straighten | Crop: Left, Right, Top, Bottom | 0 to 40% each, 0.5% steps; at least 30% of the width and height stays | 0 (nothing cut off) |
 | Colour | Contrast, Colour strength | 1.0 to 3.0, 1.0 to 2.0 | 1.5, 1.10 |
 | Colour | Brightness, Shadows, Warmth | -50 to +50 | 0 (no change) |
 | Colour | Brighten dark rooms (whole shoot, next Process) | on or off | Off |
@@ -62,6 +63,10 @@ The app decides first; you have the final say, photo by photo.
   changed. If that fails, the old file stays.
 - Your values are saved with the shoot. With no photo selected, Colour and Export change the values
   for the whole shoot, used on the next Process.
+- **Crop** cuts off the edges right after Straighten, so every later step, the finished photo and the web copy use
+  the cropped photo. It belongs to one photo: **Copy to all** and **Reset** leave it alone, and **Reset crop** takes it
+  back. It does not change Auto or the wall tilt, and works with **Straighten photos** off. If **Match photos in
+  this shoot** is on, the photo is matched again.
 - Wall tilt fixes walls that lean in or out. It does not level a photo taken with the camera held sideways.
 
 Clicking a module shows the photo before and after it. The pictures are small copies (at most

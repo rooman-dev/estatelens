@@ -51,7 +51,7 @@ from core.prototype import (CLAHE_CLIP, JPEG_ONLY_WARNING, JPEG_QUALITY, SATURAT
                             read_bias, read_exif, read_shot)
 from core.image_io import existing_extra
 from core.memory_guard import GUIDE_FACTOR, OVERLAP, TILED_NOTE, choose_tile_size
-from core.truevertical import line_picture, straighten
+from core.truevertical import crop_photo, cut_words, line_picture, straighten
 
 DEFAULT_DB = Path("data/estatelens.db")
 MEMORY_SAMPLE_SECONDS = 0.02
@@ -326,9 +326,10 @@ def mertens(images, tile_size, overlap, guide_factor=GUIDE_FACTOR):
 
 
 def fuse_tiled_to_image(bracket, half_size, do_align, tile_size, overlap=OVERLAP, *,
-                        do_perspective=True, warnings=None, progress=None, preview=None, angle=None, info=None):
+                        do_perspective=True, warnings=None, progress=None, preview=None, angle=None, info=None,
+                        crop=None):
     """Shared desktop and IronCore path. Only Mertens runs in overlapping tiles.
-    `preview`, `angle` and `info` are as in prototype.fuse_to_image()."""
+    `preview`, `angle`, `info` and `crop` are as in prototype.fuse_to_image()."""
     info = {} if info is None else info
     do_perspective = do_perspective or angle is not None
     images = prepare_frames(bracket, half_size, do_align, warnings, progress, info)
@@ -352,14 +353,16 @@ def fuse_tiled_to_image(bracket, half_size, do_align, tile_size, overlap=OVERLAP
     if preview:
         preview("merge", out)
     note = None
-    if do_perspective:
+    if do_perspective or cut_words(crop):
         if progress:
             progress("straighten", "running", "")
-        out, note = straighten(out, info.get("focal_px"), lines_from, angle, info)
-        if preview and note.startswith("perspective"):
+        if do_perspective:
+            out, note = straighten(out, info.get("focal_px"), lines_from, angle, info)
+        out, note = crop_photo(out, note, crop)
+        if preview and (note.startswith("perspective") or cut_words(crop)):
             preview("straighten", out)
     if progress:
-        progress("straighten", "done" if do_perspective else "skipped", note or "off")
+        progress("straighten", "done" if note else "skipped", note or "off")
     return out, note, (width, height), tiles
 
 

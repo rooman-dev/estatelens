@@ -21,7 +21,7 @@ import numpy as np
 import rawpy
 
 from core.image_io import imread_any, write_image
-from core.truevertical import line_picture, straighten
+from core.truevertical import crop_photo, cut_words, line_picture, straighten
 from processing import lumamerge
 
 RAW_EXTS = {".cr2", ".nef", ".arw", ".dng", ".orf", ".srw"}
@@ -524,7 +524,7 @@ def merge_exposures(images, info, merge):
 
 
 def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=None, progress=None, preview=None,
-                  *, angle=None, info=None):
+                  *, angle=None, info=None, crop=None):
     """Decode, align, fuse and straighten one bracket, before any post-processing.
 
     Returns (RGB uint8 image, note about the perspective step or None). The image is
@@ -532,6 +532,7 @@ def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=No
     saturation without fusing again. `progress` is as in prepare_frames(). `preview`, if given, is called
     as preview(step, image) after the merge and after a straightening; it must not change the image.
     `angle` straightens by that many degrees instead of automatically; `info`, a dict, gets the "turn".
+    `crop`, {"left": percent, ...}, is cut off right after that, also when nothing is straightened.
     """
     info = {} if info is None else info
     do_perspective = do_perspective or angle is not None
@@ -544,14 +545,16 @@ def fuse_to_image(bracket, half_size, do_align, do_perspective=True, warnings=No
     if preview:
         preview("merge", out)
     note = None
-    if do_perspective:
+    if do_perspective or cut_words(crop):
         _report(progress, "straighten", "running")
         # truevertical only uses the image for grayscale edge detection and a
         # channel-agnostic warp, so it is happy with RGB. It declines images it
         # cannot correct and returns them unchanged; say so instead of going quiet.
-        out, note = straighten(out, info.get("focal_px"), lines_from, angle, info)
+        if do_perspective:
+            out, note = straighten(out, info.get("focal_px"), lines_from, angle, info)
+        out, note = crop_photo(out, note, crop)
         _report(progress, "straighten", "done", note)
-        if preview and note.startswith("perspective"):
+        if preview and (note.startswith("perspective") or cut_words(crop)):
             preview("straighten", out)
     else:
         _report(progress, "straighten", "skipped", "off")

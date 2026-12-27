@@ -552,6 +552,36 @@ def straighten(image, focal_px=None, lines_from=None, angle=None, info=None, cor
     return out, note
 
 
+# ------------------------------------------------------------ a crop set by hand
+
+SIDES = ("left", "right", "top", "bottom")
+MIN_KEPT = 30               # percent of the width and of the height that always stays
+CROPPED = ", cropped: "     # between the straighten step's report and what was cut off
+
+
+def cut_words(crop):
+    """{"left": percent, ...} in words, "left 2.5%, bottom 8%", or "" if nothing is cut off."""
+    return ", ".join(f"{side} {crop[side]:g}%" for side in SIDES if crop.get(side, 0) > 0) if crop else ""
+
+
+def crop_photo(image, note, crop):
+    """The straightened photo without the shares of it that `crop` cuts off, and the step's note with them.
+
+    Without a crop both come back as they are. `note` is None if the photo was not to be straightened.
+    """
+    words = cut_words(crop)
+    if not words:
+        return image, note
+
+    def span(size, first, last):
+        first = min(max(crop.get(first, 0), 0), 100 - MIN_KEPT)
+        last = min(max(crop.get(last, 0), 0), 100 - MIN_KEPT - first)
+        return slice(int(size * first / 100), size - int(size * last / 100))
+    height, width = image.shape[:2]
+    kept = image[span(height, "top", "bottom"), span(width, "left", "right")].copy()
+    return kept, f"{note or 'no perspective (off)'}{CROPPED}{words}"
+
+
 def correct_perspective(image, focal_px=None):
     """Make near-vertical architectural lines truly vertical, then crop the empty edges."""
     return correct_perspective_with_diagnostics(image, focal_px)[0]
