@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QAbstractButton, QApplication, QCheckBox, QPushBut
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap  # noqa: E402
+from PySide6.QtGui import QColor, QIcon, QImage, QPainter, QPixmap  # noqa: E402
 
 from PySide6.QtCore import QEvent, QSize  # noqa: E402
 from PySide6.QtGui import QWheelEvent, QFontDatabase, QKeyEvent, QMouseEvent  # noqa: E402
@@ -759,6 +759,15 @@ class IconTests(unittest.TestCase):
         for pixels in (16, 20, 24, 32, 40, 48, 64):             # small and large icon at 100, 125, 150 and 200%
             shown = icon.pixmap(QSize(pixels, pixels), 1.0).toImage()
             self.assertEqual(shown, app_logo(pixels).toImage().convertToFormat(shown.format()), pixels)
+
+    def test_the_logo_is_the_same_picture_as_the_icon_file(self):
+        assets = Path(__file__).resolve().parents[1] / "ui" / "assets"
+        for pixels in (16, 20, 24, 32, 40, 48, 64, 128, 256):
+            logo = app_logo(pixels).toImage().convertToFormat(QImage.Format_ARGB32)
+            self.assertEqual((logo.width(), logo.height()), (pixels, pixels))
+            self.assertGreater(logo.pixelColor(pixels // 2, pixels // 4).lightness(), 200, pixels)      # the white house
+            stored = QIcon(str(assets / "estatelens.ico")).pixmap(QSize(pixels, pixels), 1.0).toImage()
+            self.assertEqual(logo, stored.convertToFormat(QImage.Format_ARGB32), pixels)
 
     def test_a_photo_is_scaled_again_on_a_screen_with_another_scale(self):
         pane = ImagePane("x")

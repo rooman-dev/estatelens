@@ -120,16 +120,12 @@ class IconView(QWidget):
 
 
 def app_logo(pixels):
-    """The EstateLens mark, `pixels` square: a black house on a white square."""
+    """The EstateLens icon, `pixels` square, drawn from its SVG at that size, so it is never resized."""
     pixmap = QPixmap(pixels, pixels)
     pixmap.fill(Qt.transparent)
     p = QPainter(pixmap)
     p.setRenderHint(QPainter.Antialiasing)
-    p.setPen(Qt.NoPen)
-    p.setBrush(QColor(T.ACCENT))
-    p.drawRoundedRect(QRectF(0, 0, pixels, pixels), pixels * 0.2, pixels * 0.2)
-    house = round(pixels * 0.64 / 2) * 2 + pixels % 2       # the same space on both sides
-    draw_icon(p, (pixels - house) / 2, (pixels - house) / 2, "module_scene", T.ACCENT_INK, house)
+    QSvgRenderer(str(ICON_DIR.parent / "estatelens.svg")).render(p)
     p.end()
     return pixmap
 

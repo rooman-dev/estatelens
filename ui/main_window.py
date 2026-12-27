@@ -4588,6 +4588,13 @@ class MainWindow(QMainWindow):
 
 
 def run_app():
+    if sys.platform == "win32":
+        # Windows groups taskbar buttons by this ID. Without it the button is Python's, with Python's icon.
+        import ctypes
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RoomanAhmed.EstateLens")
+        except (AttributeError, OSError):
+            pass                                # only the taskbar icon depends on it
     app = QApplication(sys.argv)
     apply_theme(app)
     window = MainWindow()
