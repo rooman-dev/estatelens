@@ -82,6 +82,19 @@ class WebExportTests(unittest.TestCase):
 
 
 @unittest.skipUnless(EXIFTOOL, "ExifTool not installed: GPS removal NOT verified")
+class NoConsoleWindowTests(unittest.TestCase):
+    def test_every_helper_program_starts_without_a_window(self):
+        import ast
+        from processing import datashield
+        calls = [node for node in ast.walk(ast.parse(Path(datashield.__file__).read_text(encoding="utf-8")))
+                 if isinstance(node, ast.Call) and ast.unparse(node.func) in ("subprocess.run", "subprocess.Popen")]
+        self.assertEqual(len(calls), 4)                 # cjpeg, and ExifTool three times
+        for call in calls:
+            flags = [ast.unparse(k.value) for k in call.keywords if k.arg == "creationflags"]
+            self.assertEqual(flags, ["NO_WINDOW"], ast.unparse(call))
+        self.assertEqual(datashield.NO_WINDOW, getattr(subprocess, "CREATE_NO_WINDOW", 0))
+
+
 class GpsRemovalTests(unittest.TestCase):
     """Made-up coordinates are written into a source photo; the web copy must not carry them."""
 

@@ -11,7 +11,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 
 ## 1. Automated tests
 
-`python -m unittest discover -s tests`: **505 tests: 500 pass, 4 skipped, 1 expected failure** (27 December 2026, with ExifTool installed; each file on its own, four at a time, about 2.5 minutes). The 4 skipped tests need local photos that were not on the machine.
+`python -m unittest discover -s tests`: **511 tests: 506 pass, 4 skipped, 1 expected failure** (27 December 2026, with ExifTool installed; each file on its own, four at a time, about 2.5 minutes). The 4 skipped tests need local photos that were not on the machine.
 
 - The 2 GPS removal tests and 3 Urdu-path metadata tests need ExifTool; without it they are skipped.
 - 1 expected failure, deliberate: fusing in tiles is not byte-identical to fusing the whole image (tiling is off by default).
@@ -196,6 +196,21 @@ Check warns when a large, smooth, dark area with a soft outline touches the edge
 Made-up covers are blurred ovals in 2 widths, 3 depths and 2 colours, with a blur of 4 to 14 px at 1024 px. They are not real fingers, and photo 5 was also used for tuning, so the fair test is new photos with a real finger in them.
 
 **Finished photos unchanged:** the app made all 17 photos with and without the check, and all 38 files are byte-identical. For this both ran on one processor thread with the same free memory reported: in normal use the app's output differs very slightly from run to run (tile size follows the free memory, and threads add up in a different order), with or without this check.
+
+### Sky messages and rooms set to Exterior (27 Dec, demo-5)
+
+- **Uni photo 4, all eight skies previewed:** Scattered Cumulus, Golden Hour, Overcast, Morning Cirrus and Pastel Dawn
+  work; Clear Midday, Dramatic Sunset and Blue Hour are refused (pale edge around the trees). After a refusal the photo is
+  back on screen, never the sky tried before.
+- **Uni photo 1 (a room, 21% outside) set to Exterior:** no file changes, and none after setting it back. A sky that an
+  earlier version put on its ceiling goes when the scene is set back: the finished photo is then byte-identical to before
+  (the web copy is made again from the saved JPEG, so its bytes differ). **Try window sky** with all eight skies: all four
+  panes with sky change, 0 pixels change outside them.
+- **House 1 photo 11 (60% outside) set to Exterior:** its sky is still replaced.
+- **No black window:** three web copies made by a program without a console, as the desktop shortcut starts the app:
+  6 console windows appeared with demo-4, 0 now.
+- **Finished photos unchanged:** house 1 photo 10 and uni photo 5, one processor thread and the same free memory
+  reported: all 6 files byte-identical to demo-4.
 
 ## 3. Our own shoots
 

@@ -122,6 +122,10 @@ RUN_ORDER = ("photo", "straighten", "scene", "colour", "sky", "match", "export")
 RUNS = {"straighten": ("straighten", "scene", "enhance", "sky", "web"), "scene": ("scene", "enhance", "sky", "web"),
         "colour": ("enhance", "sky", "web"), "sky": ("sky", "web"), "match": ("tone", "web"), "export": ("web",)}
 ASK = aeroswap._ASK_SCENESENSE      # no verdict known: AeroSwap asks SceneSense itself
+LIKE_A_ROOM = 0.5           # set to Exterior by hand, but the network finds outdoors less likely than this
+ROOM_REASON = "looks like a room"
+SAVED_AS_IT_WAS = "The saved photo has not changed."
+ROOM_NOTICE = "This looks like a room. For sky seen through a window, set Scene back and use Try window sky."
 RUN_CLICK_GUARD_S = 0.6     # Process turns into Cancel: ignore the second click of a double-click
 SCENE_NAMES = {"kitchen": "Kitchen", "bathroom": "Bathroom", "bedroom-living": "Bedroom / living",
                "exterior": "Exterior", "other": "Other interior"}
@@ -154,6 +158,46 @@ class SkyPreview:
     def can_choose(self):
         """Whether another sky is worth trying. Around trees, the check depends on the sky."""
         return self.applied or self.night or "around trees" in (self.reason or "")
+
+
+def network_answer(output):
+    """What SceneSense itself last said about a finished photo: (label, P(outdoors)), or (None, None)."""
+    with closing(scheduler.connect(scheduler.DEFAULT_DB)) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='scene_classifications'").fetchone():
+            return None, None
+        row = conn.execute("SELECT label, scores FROM scene_classifications WHERE source=? AND call='classify_scene' "
+                           "ORDER BY id DESC LIMIT 1", (str(Path(output).resolve()),)).fetchone()
+    return (row[0], json.loads(row[1]).get("exterior")) if row else (None, None)
+
+
+def corrected_answer(correction, label, outdoors):
+    """is_exterior()'s answer for a photo whose scene the user set. The network's own (`label`, `outdoors`) counts
+    again when the scene is set back to it, and when a photo set to Exterior looks like a room: its sky is then
+    never replaced automatically."""
+    room = correction == "exterior" and outdoors is not None and outdoors < LIKE_A_ROOM
+    if room or (correction == label and outdoors is not None):
+        return scenesense.scene_decision(outdoors)[:2]
+    return correction == "exterior", 1.
+
+
+def sky_refusal(reason, sky_path):
+    """Why a sky was not used, in plain words for a pop-up."""
+    reason = reason or ""
+    if "unsure around trees" in reason:
+        return f"{sky_presets.name(sky_path) if sky_path else 'This sky'} would leave a pale edge around the trees. " \
+               "Try a brighter sky."
+    if "mask" in reason or "after edge refinement" in reason:
+        return "The app can't tell exactly where the sky ends in this photo, so it left it alone."
+    if "SceneSense" in reason:
+        return "This looks like a room, so its sky was left alone." if "interior" in reason else \
+            "The app is not sure this photo was taken outdoors, so it left the sky alone."
+    if aeroswap.is_night(reason):
+        return "This is a night or dusk photo, so it keeps its own sky. Only a blue-hour sky can be used here."
+    if "too little sky" in reason:
+        return "There is too little sky in this photo to replace."
+    if "top edge" in reason:
+        return "The sky does not reach the top of this photo, so it was left alone."
+    return f"The sky was not replaced: {reason[:1].lower() + reason[1:]}".rstrip(".") + "."
 
 
 @dataclass(frozen=True)
@@ -430,12 +474,13 @@ class SceneCorrectionWorker(QObject):
             exterior = self.label == "exterior"
             self.report("scene", "done", f"{self.label.replace('_', ' ')} · corrected")
             restored = web = False
+            answer = corrected_answer(self.label, *network_answer(self.output))
             with closing(scheduler.connect(scheduler.DEFAULT_DB)) as conn, conn:
                 scenesense.correct_scene(conn, self.output, self.label)
                 conn.execute("UPDATE jobs SET settings=json_set(settings, '$.scene', ?, '$.corrected', "
                              "json('true'), '$.group', ?) WHERE output_path=? AND "
                              "json_extract(settings, '$.desktop_run') IS NOT NULL",
-                             (self.label, tonesync.scene_group(exterior, 1.), str(self.output.resolve())))
+                             (self.label, tonesync.scene_group(*answer), str(self.output.resolve())))
                 original = existing_extra(aeroswap.nosky_path(self.output))
                 if not exterior and original.is_file():
                     # Restore the actual pre-sky bytes, including after a tone pass.
@@ -445,7 +490,11 @@ class SceneCorrectionWorker(QObject):
                     tonesync.remove_untoned(self.output)
                     original.replace(self.output)
                     restored = True
-            if exterior:
+            if exterior and not answer[0]:              # looks like a room: every file stays as it is
+                replaced = existing_extra(aeroswap.nosky_path(self.output)).is_file()
+                self.report("sky", *(("done", "sky replaced, original kept as *_nosky.jpg") if replaced else
+                                     ("done", f"kept: {ROOM_REASON}") if self.replace_sky else ("skipped", "off")))
+            elif exterior:
                 self.redone.emit(self.index, *self.apply_sky())
             else:
                 self.report("sky", *(("done", "kept: interior") if self.replace_sky else ("skipped", "off")))
@@ -742,8 +791,9 @@ def recognise(image, out_path):
         bgr = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)        # SceneSense expects BGR
         label, confidence = classify_scene(bgr, source=str(out_path.resolve()), db_path=scheduler.DEFAULT_DB)
         correction = scenesense.saved_correction(out_path, scheduler.DEFAULT_DB)
+        answer = (corrected_answer(correction, *network_answer(out_path)) if correction else
+                  is_exterior(bgr, db_path=None))
         label = correction or label
-        answer = (label == "exterior", 1.) if correction else is_exterior(bgr, db_path=None)
         return {"scene": label, "confidence": confidence, "corrected": bool(correction),
                 "group": tonesync.scene_group(*answer), "verdict": aeroswap.verdict_of(*answer)}
     except Exception:
@@ -1794,6 +1844,8 @@ class MainWindow(QMainWindow):
         self.sky_name = QLabel(sky_presets.name(self.sky_gallery.path()))
         self.sky_name.setObjectName("FactValue")
         self.sky_gallery.currentRowChanged.connect(self.on_sky_chosen)
+        self.version_sky = None                     # the sky of the version being saved
+        self._detail_told = None                    # the picture whose full resolution was said to be missing
         self._sky_next = None                       # (photo, sky) to preview once the running check has ended
         self.lighting = Slider()
         self.lighting.setRange(0, 100)
@@ -2604,6 +2656,8 @@ class MainWindow(QMainWindow):
                     self.on_scene_ready(i, settings["scene"], settings.get("confidence") or 0.,
                                         settings.get("corrected", False))
                 out = Path(row["output_path"])
+                if settings.get("corrected"):       # saved by a version that took every correction at its word
+                    self._verdicts[i] = self.verdict_after(settings["scene"], out)
                 self.results[i] = (Path(paths[len(paths)//2]), out)
                 self._auto[i] = manual.shoot_values(settings)
                 self._auto[i]["room"].update(settings.get("own_room") or {})
@@ -3094,6 +3148,14 @@ class MainWindow(QMainWindow):
             self.correct_scene(index, label)
         self.update_sky_buttons()
 
+    @staticmethod
+    def verdict_after(correction, output):
+        return aeroswap.verdict_of(*corrected_answer(correction, *network_answer(output)))
+
+    def looks_like_room(self, index):
+        """Set to Exterior by hand, but the network finds it more likely a room."""
+        return self._corrections.get(index) == "exterior" and self._verdicts.get(index) is not True
+
     def can_correct(self, index):
         return index in self.results and self.can_leave()
 
@@ -3135,7 +3197,7 @@ class MainWindow(QMainWindow):
             self.status.setText(f"Scene correction failed: {error}")
             return
         self.on_scene_ready(index, label, corrected=True)
-        self._verdicts[index] = label == "exterior"
+        self._verdicts[index] = self.verdict_after(label, self.results[index][1])
         if index in self._applied and self._applied[index][0]["room"] != self.values(index)["room"]:
             self.queue_post(index)                  # Brighten dark rooms: indoors and outdoors differ
         self._sky_cache.pop(index, None)
@@ -3148,6 +3210,8 @@ class MainWindow(QMainWindow):
             self.show_preview(index)
         self.save_previews(index)
         self.status.setText(f"Scene corrected to {SCENE_NAMES[label]}.")
+        if self.looks_like_room(index):
+            self.say_not_done(ROOM_NOTICE, hold_ms=9000)
 
     def on_slider_released(self, slider):
         index = self._slider_target
@@ -3475,7 +3539,7 @@ class MainWindow(QMainWindow):
                  and not self._busy and self._post_thread is None
                  and self._sky_thread is None and not self._post_timer.isActive())
         indoors = self._scene_types.get(index, "exterior") != "exterior"
-        self.window_sky_button.setVisible(indoors)
+        self.window_sky_button.setVisible(indoors or self.looks_like_room(index))
         self.window_sky_button.setEnabled(ready and index < len(self.brackets))
         window_shown = ready and self._sky_display_index == index and self._sky_display_mode == "window"
         ready = ready and self._corrections.get(index, "exterior") == "exterior"
@@ -3523,7 +3587,8 @@ class MainWindow(QMainWindow):
                 self.show_sky_result(index)
             return
         worker = SkyPreviewWorker(index, self.sky_source(index), self.sky_gallery.path(),
-                                  self.lighting.value()/100, self._verdicts.get(index, ASK))
+                                  self.lighting.value()/100,
+                                  True if self.looks_like_room(index) else self._verdicts.get(index, ASK))
         self.start_sky_task(worker, worker.ready, self.on_sky_ready,
                             f"Checking for sky in photo {index + 1}… original photo unchanged.")
 
@@ -3531,7 +3596,9 @@ class MainWindow(QMainWindow):
     def on_sky_ready(self, index, preview, error):
         if error:
             if index == self.selected_index():
-                self.preview_status.setText(f"Sky preview failed: {error}")
+                self.leave_sky_preview()
+                self.preview_status.setText(f"Preview: the check for sky failed. {error} {SAVED_AS_IT_WAS}")
+                self.say_not_done(f"The check for sky failed. {error}")
             return
         self._sky_cache[index] = preview
         if preview.applied:
@@ -3550,27 +3617,29 @@ class MainWindow(QMainWindow):
         if preview.applied:
             self.show_sky_composite(index)
             return
+        self.leave_sky_preview()
         if preview.overlay is not None:
             self.show_beside(preview.overlay)
             self.after_caption.setText("Detected sky")
             self._sky_display_index = index
             self._sky_display_mode = "mask"
         if preview.reason == aeroswap.TOO_DARK:
-            self.preview_status.setText(f"{aeroswap.TOO_DARK}. Original output unchanged.")
+            self.preview_status.setText(f"Preview: {aeroswap.TOO_DARK}. {SAVED_AS_IT_WAS}")
             self.say_not_done(f"{aeroswap.TOO_DARK}.")
             self.update_sky_buttons()
             return
         choice = " You can still choose a blue-hour sky and press Preview sky." if preview.night else ""
-        self.preview_status.setText(f"Sky not replaced: {preview.reason}. Original output unchanged.{choice}")
-        self.say_not_done(f"Sky not replaced: {preview.reason}." + (" Set Scene to Exterior to replace it."
-                                                                   if preview.verdict is None else ""))
+        self.preview_status.setText(f"Preview: no new sky here, {preview.reason}. {SAVED_AS_IT_WAS}{choice}")
+        self.say_not_done(sky_refusal(preview.reason, preview.sky_path)
+                          + (" Set Scene to Exterior to replace it." if preview.verdict is None else ""))
         self.update_sky_buttons()
 
     @Slot()
     def try_window_sky(self):
         """Preview the chosen sky in the windows of an indoor photo. Only this button starts it."""
         index = self.selected_index()
-        if not self.window_sky_button.isEnabled() or self._scene_types.get(index, "exterior") == "exterior":
+        if not self.window_sky_button.isEnabled() or (
+                self._scene_types.get(index, "exterior") == "exterior" and not self.looks_like_room(index)):
             return
         worker = WindowSkyWorker(index, self.sky_source(index), self.brackets[index], self.sky_gallery.path())
         self.start_sky_task(worker, worker.ready, self.on_window_sky_ready,
@@ -3581,9 +3650,8 @@ class MainWindow(QMainWindow):
         if index != self.selected_index():
             return
         if image is None:
-            if self._sky_display_mode == "window":          # an older try with another sky
-                self.show_photo_selected()
-            self.preview_status.setText(f"Window sky not changed: {problem}. Original output unchanged.")
+            self.leave_sky_preview()                         # an older try with another sky
+            self.preview_status.setText(f"Preview: window sky not changed, {problem}. {SAVED_AS_IT_WAS}")
             self.say_not_done(f"Window sky not changed: {problem}.")
             return
         self.show_sky_step()
@@ -3592,14 +3660,20 @@ class MainWindow(QMainWindow):
         self._sky_display_index, self._sky_display_mode, self._window_sky = index, "window", sky_path
         self.status.setText("Window sky preview, not saved.")
         self.preview_status.setText(
-            f"Sky behind the window glass ({share:.0%} of the photo) replaced with {sky_presets.name(sky_path)}. "
+            f"Preview: sky behind the window glass ({share:.0%} of the photo) replaced with {sky_presets.name(sky_path)}. "
             "Check the window frames and trees. Save version writes a new file; the original remains unchanged.")
         self.update_sky_buttons()
 
-    def say_not_done(self, text):
+    def say_not_done(self, text, kind="warning", hold_ms=4200):
         """The answer to a pressed button, where it is seen: the panel's own note can be below its edge."""
         self.status.setText(text)
-        self.toast.show_message(text, "warning")
+        self.toast.show_message(text, kind, hold_ms=hold_ms)
+
+    def leave_sky_preview(self):
+        """Another sky's preview must not stay on screen under a message that says a sky was refused."""
+        index = self.selected_index()
+        if self._sky_display_index == index and self._sky_display_mode in ("composite", "window"):
+            self.show_photo_selected()
 
     def show_beside(self, image):
         """A sky preview next to the photo, also where Sky changed nothing and one picture was on screen."""
@@ -3633,7 +3707,9 @@ class MainWindow(QMainWindow):
         try:
             self.sky_gallery.add(Path(filename))
         except ValueError:
-            self.preview_status.setText(f"{Path(filename).name} can't be read. Choose another photo.")
+            text = f"{Path(filename).name} can't be read. Choose another photo."
+            self.preview_status.setText(text)
+            self.say_not_done(text)
 
     def lighting_changed(self, value):
         self.lighting_value.setText(f"{value}%")
@@ -3656,9 +3732,12 @@ class MainWindow(QMainWindow):
             self.preview_sky_selected()
             return
         if preview.night and sky_presets.type_of(path) != "blue-hour":
+            self.leave_sky_preview()
             self.preview_status.setText(
-                "This is a night or dusk photo, so only a blue-hour sky can be used. For your own sky photo, "
-                "put \"blue-hour\" in its file name.")
+                "Preview: this is a night or dusk photo, so only a blue-hour sky can be used. For your own sky photo, "
+                f"put \"blue-hour\" in its file name. {SAVED_AS_IT_WAS}")
+            self.say_not_done(f"{sky_presets.name(path) if path else 'This'} is a day sky and this is a night or dusk "
+                              "photo. Choose a blue-hour sky.")
             return
         worker = SkyCompositeWorker(index, self.sky_source(index), path,
                                     preview.verdict, preview.probability, self.lighting.value()/100)
@@ -3669,7 +3748,10 @@ class MainWindow(QMainWindow):
     def on_sky_composite_ready(self, index, preview, sky_path, warning, error):
         if error:
             if index == self.selected_index():
-                self.preview_status.setText(f"Sky version preview failed: {error}")
+                self.leave_sky_preview()
+                name = sky_presets.name(sky_path) if sky_path else "this sky"
+                self.preview_status.setText(f"Preview: {name} was not used. {error} {SAVED_AS_IT_WAS}")
+                self.say_not_done(sky_refusal(error, sky_path))
             return
         self._sky_composite_cache[index] = (preview, sky_path, self.lighting.value(), warning)
         if index == self.selected_index():
@@ -3689,7 +3771,7 @@ class MainWindow(QMainWindow):
         coverage = self._sky_cache[index].coverage
         sky_name = sky_presets.name(sky_path) if sky_path else "a clear blue sky"
         self.preview_status.setText(
-            (f"⚠ {warning}. " if warning else "") + f"AeroSwap found sky in {coverage:.0%} of the photo and replaced it with {sky_name}. "
+            (f"⚠ {warning}. " if warning else "") + f"Preview: AeroSwap found sky in {coverage:.0%} of the photo and replaced it with {sky_name}. "
             "Review the roofline and buildings carefully. Save version writes a new file; "
             "the original remains unchanged.")
         self.update_sky_buttons()
@@ -3714,6 +3796,7 @@ class MainWindow(QMainWindow):
         if not output_path.suffix:
             output_path = output_path.with_suffix(".jpg")
         sky_path = self._window_sky if window else self._sky_composite_cache[index][1]   # None: the clear blue sky
+        self.version_sky = sky_path
         source = self.sky_source(index)
         protected = {fused_path.resolve(), source.resolve()}
         if sky_path is not None:
@@ -3721,6 +3804,7 @@ class MainWindow(QMainWindow):
         if output_path.resolve() in protected:
             self.preview_status.setText("Choose a new filename; existing outputs and input photos "
                                         "cannot be overwritten.")
+            self.say_not_done("Choose a new filename: this one belongs to a photo that is already there.")
             return
         if window:
             worker = WindowSkyWorker(index, source, self.brackets[index], sky_path, output_path)
@@ -3736,10 +3820,13 @@ class MainWindow(QMainWindow):
     def on_sky_saved(self, index, output_path, error):
         if error:
             self.preview_status.setText(f"Sky version could not be saved: {error}")
+            why = sky_refusal(error, self.version_sky) if "sky not replaced" in error.lower() else error
+            self.say_not_done(f"The sky version could not be saved. {why}", "danger", hold_ms=9000)
             return
         self.preview_status.setText(
             f"Saved {Path(output_path).name}. The processed photo is unchanged.")
         self.status.setText(f"Sky version saved to {output_path}")
+        self.toast.show_message(f"Saved {Path(output_path).name}", "success")
 
     @Slot()
     def show_photo_selected(self):
@@ -3799,6 +3886,9 @@ class MainWindow(QMainWindow):
         zoom.loading = False
         if error:
             self.preview_status.setText(f"Full resolution unavailable: {error}")
+            if self._detail_told is not token:              # every zoom step asks again
+                self._detail_told = token
+                self.say_not_done(f"Full resolution unavailable. {error}")
             return
         zoom.full = images
         for view in zoom.views:
@@ -4052,6 +4142,7 @@ class MainWindow(QMainWindow):
                     self.before_pane.clear_image()
                     self.after_pane.clear_image()
                 self.preview_status.setText(f"Preview failed: {error}")
+                self.say_not_done(f"Preview failed. {error}")
             if self._compare is not None and self._compare.index == index:
                 self._compare.set_message(f"The photos could not be loaded: {error}")
             return
@@ -4144,10 +4235,20 @@ class MainWindow(QMainWindow):
         again = next((worker for worker in (self._post_worker, self._sky_worker) if worker is not None), None)
         live = live or index is not None and getattr(again, "index", None) == index
         self.strip.show_photo(photo, live, live)
-        self.panel.show_step(self._step, self.strip.cells[self._step].told)
+        self.panel.show_step(self._step, self.told_of_saved(index, self.strip.cells[self._step].told))
         self.panel.set_note(self.warnings_about(index))
         self.follow_button.setVisible(self._run_active and not self._refusing_one)
         self.follow_button.setChecked(self._follow_live)
+
+    def told_of_saved(self, index, told):
+        """The Sky facts are about the saved photo; the text under them can be about a preview. Say which is which."""
+        if self._step != "sky" or index not in self.results:
+            return told
+        room = self.looks_like_room(index)
+        facts = [("Saved photo", "Left alone, looks like a room" if room and value.startswith("Left alone") else
+                  "Sky replaced" if value == "Replaced" else value, *more) if name in ("Sky", "Result")
+                 else (name, value, *more) for name, value, *more in told.facts or [("Sky", told.result)]]
+        return replace(told, facts=facts)
 
     def warnings_about(self, index):
         """Everything the photo's row and quality check warn about, in full."""

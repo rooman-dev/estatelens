@@ -18,6 +18,7 @@ from core import scheduler
 from core.image_io import imwrite_any
 from processing import aeroswap, scenesense, sky_presets
 from processing import window_sky as W
+from ui import main_window
 
 H, WIDTH = 900, 1200
 WINDOW = np.s_[200:600, 400:1000]
@@ -111,6 +112,9 @@ class WindowSkyButtonTests(unittest.TestCase):
                        patch.object(scenesense, "DEFAULT_DB", self.root / "jobs.db")):
             target.start()
             self.addCleanup(target.stop)
+        stop = patch("ui.main_window.MainWindow.confirm_stop", return_value=True)      # no dialog to wait for
+        stop.start()
+        self.addCleanup(stop.stop)
 
     def wait(self, window):
         end = time.monotonic() + 20
@@ -143,7 +147,8 @@ class WindowSkyButtonTests(unittest.TestCase):
         return w
 
     def files(self):
-        return {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file() and "jobs.db" not in p.name}
+        return {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file() and "jobs.db" not in p.name
+                and "step_previews" not in p.parts}
 
     def test_indoors_it_previews_and_only_save_writes_a_file(self):
         w = self.open(outdoors=0.02)
@@ -189,6 +194,143 @@ class WindowSkyButtonTests(unittest.TestCase):
         self.assertFalse(w.window_sky_button.isVisible())
         w.try_window_sky()
         self.assertIsNone(w._sky_thread)
+
+    def facts(self, w):
+        w.refresh_pipeline_view()
+        grid = w.panel._grid
+        return {grid.itemAtPosition(r, 0).widget().text(): grid.itemAtPosition(r, 1).widget().text()
+                for r in range(grid.rowCount()) if grid.itemAtPosition(r, 0)}
+
+    def full_sky(self):
+        """Every photo has an easy sky, and a quick stand-in puts the new one in: only the window is tested here."""
+        def replace(rgb, exterior, **_options):
+            if exterior is not True:
+                return aeroswap.SkyResult(None, False, aeroswap.check_safe(None, exterior), None)
+            image = rgb.copy()
+            image[:len(image) // 2] = (70, 130, 200)
+            return aeroswap.SkyResult(image, True, None, 0.5)
+        sky = patch.object(aeroswap, "sky_probability", lambda rgb, model=None: np.ones(rgb.shape[:2], np.float32))
+        sky.start()
+        self.addCleanup(sky.stop)
+        return patch.object(aeroswap, "replace_sky", replace)
+
+    def test_a_room_set_to_exterior_keeps_its_photo_and_says_why(self):
+        for outdoors in (0.21, 0.02):
+            with self.subTest(outdoors=outdoors), self.full_sky():
+                self.setUp()
+                w = self.open(outdoors)
+                label, verdict, before = w._scene_types[0], w._verdicts[0], self.files()
+                w.correct_scene(0, "exterior")
+                self.wait(w)
+                self.assertEqual(self.files(), before)
+                self.assertEqual(w.toast._text, main_window.ROOM_NOTICE)
+                self.assertTrue(w.window_sky_button.isVisible() and w.window_sky_button.isEnabled())
+                self.assertEqual(self.facts(w)["Saved photo"], "Left alone, looks like a room")
+                w.preview_sky_selected()                     # by hand it may still be tried
+                self.wait(w)
+                self.assertEqual(w._sky_display_mode, "composite")
+                self.assertTrue(w.preview_status.text().startswith("Preview:") or "Preview:" in w.preview_status.text())
+                self.assertEqual(self.facts(w)["Saved photo"], "Left alone, looks like a room")
+                self.assertEqual(self.files(), before)
+                w.reprocess(0, "sky")                        # nor does a later run give it a new sky
+                self.wait(w)
+                self.assertFalse(aeroswap.nosky_path(w.results[0][1]).exists())
+                w.correct_scene(0, label)
+                self.wait(w)
+                self.assertEqual(self.files(), before)
+                self.assertEqual(w._verdicts[0], verdict)
+                self.assertFalse(w.looks_like_room(0))
+
+    def test_a_likely_exterior_set_by_hand_still_gets_its_sky(self):
+        with self.full_sky():
+            w = self.open(outdoors=0.6)
+            output = w.results[0][1]
+            before = output.read_bytes()
+            self.assertFalse(aeroswap.nosky_path(output).exists())
+            w.correct_scene(0, "exterior")
+            self.wait(w)
+            self.assertEqual(aeroswap.nosky_path(output).read_bytes(), before)
+            self.assertNotEqual(output.read_bytes(), before)
+            self.assertEqual(self.facts(w)["Saved photo"], "Sky replaced")
+            self.assertFalse(w.window_sky_button.isVisible())
+            w.correct_scene(0, "other")
+            self.wait(w)
+            self.assertEqual(output.read_bytes(), before)
+
+    def test_a_refused_sky_takes_the_last_one_off_the_screen(self):
+        with self.full_sky():
+            w = self.open(outdoors=0.98)
+            w.preview_sky_selected()
+            self.wait(w)
+            self.assertEqual(w._sky_display_mode, "composite")
+            other = sky_presets.PRESETS[3]
+            w.sky_gallery.select_path(other)
+            refused = aeroswap.SkyResult(None, False, "mask is unsure around trees (34% of the sky area)", 0.3)
+            with patch.object(aeroswap, "replace_sky", return_value=refused):
+                w.preview_sky_selected()
+                self.wait(w)
+            self.assertIsNone(w._sky_display_mode)
+            self.assertFalse(w.save_sky_button.isEnabled())
+            self.assertEqual(w.toast._text, "Dramatic Sunset would leave a pale edge around the trees. Try a brighter sky.")
+            self.assertIn("34%", w.preview_status.text())            # the details stay in the panel
+            self.assertEqual(self.facts(w)["Saved photo"], "Sky replaced")
+            self.assertTrue(w.preview_status.text().startswith("Preview:"))
+
+    def test_problems_and_a_saved_version_are_said_in_a_pop_up(self):
+        with self.full_sky():
+            w = self.open(outdoors=0.98)
+            with patch.object(aeroswap, "replace_sky", side_effect=OSError("no")):
+                w.preview_sky_selected()
+                self.wait(w)
+            self.assertTrue(w.toast._text.startswith("The check for sky failed."))
+            w.preview_sky_selected()
+            self.wait(w)
+            with patch("ui.main_window.QFileDialog.getSaveFileName", return_value=(str(w.results[0][1]), "")):
+                w.save_sky_selected()
+            self.assertTrue(w.toast._text.startswith("Choose a new filename"))
+            new = self.root / "version.jpg"
+            refused = aeroswap.SkyResult(None, False, "mask is unsure (30% of the sky area)", 0.3)
+            with patch("ui.main_window.QFileDialog.getSaveFileName", return_value=(str(new), "")), \
+                 patch.object(aeroswap, "replace_sky", return_value=refused), \
+                 patch.object(w.toast, "show_message") as said:
+                w.save_sky_selected()
+                self.wait(w)
+            said.assert_called_once()
+            self.assertEqual((said.call_args.args[1], said.call_args.kwargs), ("danger", {"hold_ms": 9000}))
+            self.assertIn("can't tell exactly where the sky ends", said.call_args.args[0])
+            self.assertFalse(new.exists())
+            with patch("ui.main_window.QFileDialog.getSaveFileName", return_value=(str(new), "")):
+                w.save_sky_selected()
+                self.wait(w)
+            self.assertEqual((w.toast._text, w.toast._kind), ("Saved version.jpg", "success"))
+            broken = self.root / "broken.jpg"
+            broken.write_bytes(b"no photo")
+            with patch("ui.main_window.QFileDialog.getOpenFileName", return_value=(str(broken), "")):
+                w.choose_sky_selected()
+            self.assertIn("broken.jpg can't be read", w.toast._text)
+            with patch.object(w.toast, "show_message") as said:
+                for _zoom_step in range(3):
+                    w.on_detail_ready(w.zoom.token, None, "The file is gone.")
+            said.assert_called_once()
+            w.on_preview_ready(0, None, None, None, "The file is gone.")
+            self.assertTrue(w.toast._text.startswith("Preview failed."))
+
+
+class PlainWordTests(unittest.TestCase):
+    def test_no_pop_up_says_mask(self):
+        sky = sky_presets.PRESETS[1]
+        for reason in ("mask is unsure around trees (51% of the sky area)", "mask is unsure (40% of the sky area)",
+                       "almost all sky (95.0%); the mask or framing looks wrong", "No visible sky after edge refinement",
+                       "SceneSense is confident this is an interior", "SceneSense is not sure this is outdoors",
+                       "too little sky (1.0%)", "sky does not reach the top edge (3% of the top strip)",
+                       "sky too dark for a daytime sky (20/100); night or dusk photo", None):
+            for text in (main_window.sky_refusal(reason, sky), main_window.sky_refusal(reason, None)):
+                self.assertNotIn("mask", text.lower())
+                self.assertTrue(text.endswith("."), text)
+        self.assertEqual(main_window.sky_refusal("mask is unsure around trees (51%)", sky),
+                         "Scattered Cumulus would leave a pale edge around the trees. Try a brighter sky.")
+        self.assertEqual(main_window.sky_refusal("mask is unsure (40%)", sky),
+                         "The app can't tell exactly where the sky ends in this photo, so it left it alone.")
 
 
 if __name__ == "__main__":

@@ -43,6 +43,8 @@ from core.image_io import writing
 
 log = logging.getLogger(__name__)
 
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)      # Windows: no black console window for each helper program
+
 DEFAULT_MAX_LONG_EDGE = 2048
 DEFAULT_QUALITY = 85
 MIN_QUALITY = 40
@@ -148,7 +150,7 @@ def _encode_cjpeg(cjpeg, rgb8, quality):
     h, w = rgb8.shape[:2]
     ppm = f"P6\n{w} {h}\n255\n".encode() + np.ascontiguousarray(rgb8).tobytes()
     run = subprocess.run([cjpeg, "-quality", str(quality), "-optimize", "-progressive",
-                          "-sample", "2x2"], input=ppm, capture_output=True)
+                          "-sample", "2x2"], input=ppm, capture_output=True, creationflags=NO_WINDOW)
     if run.returncode != 0 or not run.stdout:
         raise RuntimeError(f"cjpeg failed: {run.stderr.decode(errors='replace').strip()}")
     return run.stdout
@@ -278,7 +280,7 @@ def _copy_metadata(source_path, jpeg_path, width, height, keep_gps):
            "-Orientation#=1", "-ColorSpace#=1",
            f"-ExifImageWidth={width}", f"-ExifImageHeight={height}",
            str(jpeg_path)]
-    run = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+    run = subprocess.run(cmd, capture_output=True, text=True, errors="replace", creationflags=NO_WINDOW)
     if run.returncode != 0:
         log.warning("ExifTool failed (%s); exporting without metadata", run.stderr.strip())
         _strip_all(exiftool, jpeg_path)
@@ -295,7 +297,7 @@ def _copy_metadata(source_path, jpeg_path, width, height, keep_gps):
 def _gps_tags(exiftool, path):
     run = subprocess.run([exiftool, "-q", "-q", "-a", "-s", "-G1", "-GPS:all", "-XMP:all",
                           "-IPTC:all", "-Photoshop:all", str(path)],
-                         capture_output=True, text=True, errors="replace")
+                         capture_output=True, text=True, errors="replace", creationflags=NO_WINDOW)
     return run.stdout.strip().splitlines()
 
 
@@ -350,7 +352,7 @@ def _exif_has_gps(tiff):
 
 def _strip_all(exiftool, path):
     subprocess.run([exiftool, "-q", "-q", "-m", "-overwrite_original", "-all=", str(path)],
-                   capture_output=True)
+                   capture_output=True, creationflags=NO_WINDOW)
 
 
 # -------------------------------------------------------------------- export

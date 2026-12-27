@@ -28,6 +28,8 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Edit all | Right end of the **Settings** heading in Colour and Export, beside whose values are shown |
 | Sky for the next run and the preview's sky gallery | Sky: one grid. Clicking a sky chooses it for the next run; **Preview sky** tries it on this photo |
 | Replace skies, Match lighting (now **Match the light**), Preview sky, Back to photo, Save version (was Save sky version) | Sky |
+| Try window sky | Sky: for indoor photos, and for a photo set to Exterior that looks like a room (the network is less than 50% sure it is outside). Such a photo never gets a new sky by itself; **Preview sky** still works |
+| **Result** in Sky | "Saved photo" is about the file on disk; text that starts with "Preview:" is about the picture you are trying |
 | Use my own… | Sky: adds your photo to the grid and chooses it. It is found again when the shoot is reopened |
 | Match tone | Match: **Match photos in this shoot** |
 | Web export | Export: **Save a web copy** |
