@@ -31,6 +31,7 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Try window sky | Sky: for indoor photos, and for a photo set to Exterior that looks like a room (the network is less than 50% sure it is outside). Such a photo never gets a new sky by itself; **Preview sky** still works |
 | Night look, Darkness | Sky: shown only for an evening or night sky (Blue Hour, Evening Glow, Starry Night, Dark Night). Darkens a daytime photo before the new sky goes in. On by itself for Starry Night and Dark Night. A photo that is already a night or dusk photo is not darkened |
 | Evening Glow, Starry Night, Dark Night | Only for **Preview sky** and **Save version**. **Process all**, **Process again** and **Run on this photo** use Morning Cirrus instead, without Night look, and say so |
+| **Kind of photo** in Scene | The main type, and a more specific one if the app is at least 60% sure: "Bedroom / living · Bedroom 92%". The specific type is only shown; it changes nothing. It is hidden if it does not fit the main type, also after you correct the scene, or if it would say the same (kitchen, bathroom) |
 | **Result** in Sky | "Saved photo" is about the file on disk; text that starts with "Preview:" is about the picture you are trying |
 | Use my own… | Sky: adds your photo to the grid and chooses it. It is found again when the shoot is reopened |
 | Match tone | Match: **Match photos in this shoot** |

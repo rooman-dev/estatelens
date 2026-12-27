@@ -113,6 +113,17 @@ reviewed carefully. The current dataset of 15 real property brackets contains
 interiors only; an exterior property example is still needed to evaluate the
 feature for its intended use.
 
+# SceneSense detail v1 (the specific scene type, only shown)
+
+`scenesense_detail_v1.pt` (36 kB, SHA-256 `9cc28f358c54ae004ea20f970523d5d153c921f517bd8451e76806072a008aea`): one layer on
+the 512 numbers of the frozen ResNet18 inside `scenesense_v4.pt`, which is only read. It works with v4 only.
+
+- **Taught on** 5,200 Places365 validation photos: 3,700 of the 13 types and 1,500 of other places ("something else",
+  never shown). The local copy has 100 photos per Places365 category, so the types have 100 to 800 photos, not 1,500.
+- **Credit and licence:** Places365, B. Zhou, A. Lapedriza, A. Khosla, A. Oliva and A. Torralba (TPAMI 2017). The photos
+  are for research use only, so this file is too.
+- **Teach it again:** `python -m models.train_scene_detail data/datasets/places365 --save --out FILE`. Scores: docs/TESTING.md.
+
 # SceneSense v4 (current default)
 
 `scenesense_v4.pt` (22.4 MB, SHA-256 `d7a91964b0be85c29c0a1830387bb034eb77259b99be515320be9557af2fd52d`): default since 25 December 2026. If it can't be

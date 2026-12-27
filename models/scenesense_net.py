@@ -6,6 +6,11 @@ Only the two layers on top (interior/exterior, and room type) were trained, by
 models/train_scenesense.py. The frozen part is stored in the same file at half
 precision, so nothing is downloaded when the app runs. If the v4 file can't be used, v3
 (a frozen ImageNet MobileNetV3-Small) answers instead.
+
+    scene_detail(bgr_uint8) -> {type: P} or {}
+
+A third layer, in its own file (models/train_scene_detail.py), names the scene more exactly: "bedroom", "stairs".
+Its answer is only shown on screen, and only through detail_shown(), which keeps it in line with the main type.
 """
 
 import logging
@@ -24,6 +29,13 @@ V3_CHECKPOINT = Path(__file__).resolve().parent / "checkpoints" / "scenesense_v3
 V4_CHECKPOINT = Path(__file__).resolve().parent / "checkpoints" / "scenesense_v4.pt"
 CHECKPOINT = V4_CHECKPOINT
 FALLBACK = V3_CHECKPOINT
+DETAIL_CHECKPOINT = Path(__file__).resolve().parent / "checkpoints" / "scenesense_detail_v1.pt"
+DETAIL_MIN_PROB = 0.60
+ELSE = "something else"         # taught as well, never shown
+# Which more specific types each main type can have. A kitchen can never be shown as a bedroom.
+DETAIL_FITS = {"kitchen": ("kitchen",), "bathroom": ("bathroom",), "bedroom-living": ("bedroom", "living room"),
+               "other": ("dining room", "office", "corridor", "stairs", "classroom"),
+               "exterior": ("house front", "garden", "balcony", "pool")}
 INPUT_SIZE = 224
 ROOMS = ("kitchen", "bathroom", "bedroom-living", "other")
 MEAN = np.float32([0.485, 0.456, 0.406])
@@ -96,3 +108,36 @@ def scene_probabilities(bgr, checkpoint=None):
     if not np.isfinite(exterior) or not np.isfinite(rooms).all():
         return None
     return exterior, {name: float(p) for name, p in zip(ROOMS, rooms)}
+
+
+def scene_detail(bgr):
+    """{type: probability} from the detail layer, or {} if there is none for the weights in use. Never raises."""
+    main = _loaded.get(CHECKPOINT)
+    if main is None:                # the main network gave no answer, so there is nothing to refine
+        return {}
+    if DETAIL_CHECKPOINT not in _loaded:
+        try:
+            import torch
+            state = torch.load(DETAIL_CHECKPOINT, map_location="cpu", weights_only=True)
+            _loaded[DETAIL_CHECKPOINT] = {**{k: state[k].numpy() for k in ("mean", "std", "w", "b")},
+                                          "types": state["types"], "hidden": set(state["hidden"]) | {ELSE},
+                                          "backbone": state["backbone"]}
+        except Exception as e:
+            log.warning("SceneSense detail weights not usable (%s)", e)
+            _loaded[DETAIL_CHECKPOINT] = None
+    layer = _loaded[DETAIL_CHECKPOINT]
+    if layer is None or layer["backbone"] != CHECKPOINT.name:
+        return {}                   # it was taught on the numbers of one network only
+    features = (embed(main[0], to_input(bgr)[None])[0] - layer["mean"]) / layer["std"]
+    values = _softmax(features @ layer["w"] + layer["b"])
+    if not np.isfinite(values).all():
+        return {}
+    return {name: float(v) for name, v in zip(layer["types"], values) if name not in layer["hidden"]}
+
+
+def detail_shown(main_type, detail):
+    """(type, probability) to show beside `main_type`, or None: not sure enough, or it does not fit."""
+    if not detail:
+        return None
+    best = max(detail, key=detail.get)
+    return (best, detail[best]) if detail[best] >= DETAIL_MIN_PROB and best in DETAIL_FITS.get(main_type, ()) else None

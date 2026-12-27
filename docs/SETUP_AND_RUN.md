@@ -110,6 +110,9 @@ python -m models.train_scenesense data\ade_subset data\datasets\places365\prepar
 python -m models.train_scenesense data\ade_subset data\datasets\places365\prepared --places-net data\datasets\places_cnn\resnet18_places365.pth.tar --save --out data\scenesense_v4\step1.pt
 python -m models.train_scenesense data\ade_subset data\datasets\places365\prepared data\datasets\indoor67\prepared --places-net data\datasets\places_cnn\resnet18_places365.pth.tar --base data\scenesense_v4\step1.pt --save --out data\scenesense_v4\scenesense_v4.pt
 
+# the specific scene type, only shown (one layer on v4's numbers): score it, then --save --out FILE to keep it
+python -m models.train_scene_detail data\datasets\places365 --other data\ade_subset data\datasets\indoor67\prepared
+
 # score any versions on photos none of them trained on (leaked duplicates are left out)
 python -m eval.scenesense_eval models\checkpoints\scenesense_v3.pt models\checkpoints\scenesense_v4.pt
 ```

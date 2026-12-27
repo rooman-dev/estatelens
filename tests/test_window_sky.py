@@ -123,7 +123,7 @@ class WindowSkyButtonTests(unittest.TestCase):
             QTest.qWait(5)
             self.assertLess(time.monotonic(), end)
 
-    def open(self, outdoors):
+    def open(self, outdoors, seen=None):
         from ui.main_window import MainWindow
         shoot = self.root / "shoot"
         shoot.mkdir()
@@ -136,7 +136,7 @@ class WindowSkyButtonTests(unittest.TestCase):
         self.wait(w)
         w.straighten.setChecked(False)
         w.web_export.setChecked(False)
-        with patch.object(scenesense, "_probabilities", return_value=(outdoors, {"kitchen": 0.0})), \
+        with patch.object(scenesense, "_probabilities", return_value=(outdoors, {seen or "kitchen": 0.97 if seen else 0.0})), \
              patch("ui.main_window.check_bracket", return_value={"verdict": "ok", "reasons": [], "metrics": {}}), \
              patch.object(W, "replace_window_sky", side_effect=AssertionError("must never run by itself")):
             w.process_or_cancel()
@@ -314,6 +314,28 @@ class WindowSkyButtonTests(unittest.TestCase):
             said.assert_called_once()
             w.on_preview_ready(0, None, None, None, "The file is gone.")
             self.assertTrue(w.toast._text.startswith("Preview failed."))
+
+    def test_the_specific_scene_type_is_only_shown(self):
+        def kind(w):
+            w.pick_step("scene")
+            return self.facts(w)["Kind of photo"]
+        from models import scenesense_net
+        with patch.object(scenesense_net, "scene_detail", return_value={"bedroom": 0.92, "living room": 0.05}):
+            w = self.open(outdoors=0.02, seen="bedroom-living")
+        self.assertEqual(kind(w), "Bedroom / living · Bedroom 92%")
+        self.assertEqual(w._scene_types[0], "bedroom-living")
+        before = self.files()
+        for label, shown in (("kitchen", "Kitchen · corrected"), ("other", "Other interior · corrected"),
+                             ("bedroom-living", "Bedroom / living · corrected · Bedroom 92%")):
+            w.correct_scene(0, label)
+            self.wait(w)
+            self.assertEqual(kind(w), shown)
+        self.assertEqual(self.files(), before)
+        for detail, shown in (({"bedroom": 0.59}, "Bedroom / living · corrected"), ({}, "Bedroom / living · corrected")):
+            w._scene_details[0] = detail
+            self.assertEqual(kind(w), shown)
+        w._scene_types[0], w._scene_details[0] = "kitchen", {"kitchen": 0.99}
+        self.assertEqual(w.scene_detail(0), "")              # it would say the same twice
 
     def test_night_look_is_only_for_preview_and_save(self):
         skies = {p.name[:2]: p for p in sky_presets.PRESETS}

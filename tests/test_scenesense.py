@@ -131,6 +131,50 @@ class NetworkTests(unittest.TestCase):
         self.assertLess(len(wrong) / total, 0.03, wrong)
 
 
+class DetailTests(unittest.TestCase):
+    """The more specific type, which is only shown."""
+
+    def test_it_has_to_fit_the_main_type_and_be_sure(self):
+        self.assertEqual(N.detail_shown("bedroom-living", {"bedroom": .92, "living room": .05}), ("bedroom", .92))
+        self.assertIsNone(N.detail_shown("bedroom-living", {"bedroom": .59, "living room": .3}))
+        self.assertIsNone(N.detail_shown("kitchen", {"bedroom": .99}))
+        self.assertIsNone(N.detail_shown("exterior", {"corridor": .99}))
+        self.assertIsNone(N.detail_shown("bedroom-living", {"stairs": .7, "bedroom": .3}))    # not its second choice
+        self.assertIsNone(N.detail_shown("other", {}))
+        fitting = [t for types in N.DETAIL_FITS.values() for t in types]
+        self.assertEqual(len(fitting), len(set(fitting)))                 # each type belongs to one main type
+        self.assertEqual(set(N.DETAIL_FITS), {"kitchen", "bathroom", "bedroom-living", "other", "exterior"})
+
+    def test_the_layer_answers_with_the_types_it_was_taught(self):
+        N.scene_probabilities(NOISE)
+        detail = N.scene_detail(NOISE)
+        self.assertEqual(set(detail), {t for types in N.DETAIL_FITS.values() for t in types})
+        self.assertTrue(0 <= sum(detail.values()) <= 1.0001)              # the rest is "something else"
+        self.assertEqual(detail, N.scene_detail(NOISE))
+
+    def test_no_answer_without_its_file_or_with_another_network(self):
+        N.scene_probabilities(NOISE)
+        with patch.object(N, "DETAIL_CHECKPOINT", Path("nowhere_detail.pt")), self.assertLogs(N.log):
+            self.assertEqual(N.scene_detail(NOISE), {})
+        N._loaded.pop(Path("nowhere_detail.pt"))
+        N.scene_probabilities(NOISE, checkpoint=N.V3_CHECKPOINT)
+        with patch.object(N, "CHECKPOINT", N.V3_CHECKPOINT):
+            self.assertEqual(N.scene_detail(NOISE), {})
+
+    def test_the_main_answer_is_the_same_with_and_without_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "scenes.db"
+            alone = S.classify_scene(NOISE, db_path=None)
+            self.assertEqual(S.classify_scene(NOISE, source=Path(d) / "a.jpg", db_path=db), alone)
+            self.assertEqual(S.saved_detail(Path(d) / "a.jpg", db), {})       # another name than the logged one
+            for problem in ({"return_value": {"bedroom": 1.0}}, {"side_effect": RuntimeError("no memory")}):
+                with patch.object(N, "scene_detail", **problem):
+                    self.assertEqual(S.classify_scene(NOISE, source=(Path(d) / "a.jpg").resolve(), db_path=db), alone)
+                self.assertEqual(S.saved_detail(Path(d) / "a.jpg", db), problem.get("return_value", {}))
+            self.assertEqual(S.saved_detail(Path(d) / "b.jpg", db), {})
+            self.assertEqual(S.saved_detail("a.jpg", Path(d) / "none.db"), {})
+
+
 class LoggingTests(unittest.TestCase):
     def test_each_call_logs_one_row_with_its_label(self):
         with tempfile.TemporaryDirectory() as d:

@@ -404,6 +404,18 @@ def saved_correction(source, db_path):
         return row[0] if row else None
 
 
+def saved_detail(source, db_path):
+    """{specific type: probability} of the last look at this photo, or {}."""
+    if not Path(db_path).is_file():
+        return {}
+    with closing(sqlite3.connect(db_path)) as conn:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE name='scene_classifications'").fetchone():
+            return {}
+        row = conn.execute("SELECT scores FROM scene_classifications WHERE source=? AND call='classify_scene' "
+                           "ORDER BY id DESC LIMIT 1", (str(Path(source).resolve()),)).fetchone()
+        return json.loads(row[0]).get("detail") or {} if row else {}
+
+
 def correct_scene(conn, source, label):
     """Keep the model prediction and confidence intact for later evaluation."""
     if label not in ("kitchen", "bathroom", "bedroom-living", "exterior", "other"):
@@ -415,11 +427,27 @@ def correct_scene(conn, source, label):
         raise ValueError("No saved scene prediction for this photo")
 
 
+def _detail(image):
+    """The more specific types, for the screen only. {} when there is no answer; it never stops a photo."""
+    try:
+        from models.scenesense_net import scene_detail
+        return scene_detail(_prepare(image))
+    except Exception as exc:
+        log.warning("no specific scene type: %s", exc)
+        return {}
+
+
 def classify_scene(image, source=None, db_path=DEFAULT_DB):
-    """-> (label, confidence), label in kitchen / bathroom / bedroom-living / exterior / other."""
+    """-> (label, confidence), label in kitchen / bathroom / bedroom-living / exterior / other.
+
+    The more specific type ("bedroom", "stairs") is only logged, for the Scene page: it is no part of the answer.
+    """
     p_exterior, rooms = _probabilities(image)
     label, conf = room_decision(p_exterior, rooms)
-    _log_row(db_path, "classify_scene", label, conf, image, {"exterior": p_exterior, "rooms": rooms}, source)
+    scores = {"exterior": p_exterior, "rooms": rooms}
+    if db_path is not None and p_exterior is not None:
+        scores["detail"] = _detail(image)
+    _log_row(db_path, "classify_scene", label, conf, image, scores, source)
     return label, conf
 
 

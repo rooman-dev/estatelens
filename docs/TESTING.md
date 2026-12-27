@@ -11,7 +11,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 
 ## 1. Automated tests
 
-`python -m unittest discover -s tests`: **517 tests: 512 pass, 4 skipped, 1 expected failure** (27 December 2026, with ExifTool installed; each file on its own, four at a time, about 2.5 minutes). The 4 skipped tests need local photos that were not on the machine.
+`python -m unittest discover -s tests`: **522 tests: 517 pass, 4 skipped, 1 expected failure** (27 December 2026, with ExifTool installed; each file on its own, four at a time, about 2.5 minutes). The 4 skipped tests need local photos that were not on the machine.
 
 - The 2 GPS removal tests and 3 Urdu-path metadata tests need ExifTool; without it they are skipped.
 - 1 expected failure, deliberate: fusing in tiles is not byte-identical to fusing the whole image (tiling is off by default).
@@ -228,6 +228,72 @@ Each sky previewed in the app at full strength and saved full size. Night look i
   clearly brighter than both sides (over 35 grey levels): 4.4% before, 0.3% after.
 - **Compared with the reference picture** (house 1): same darkness and colour by eye, and the sky levels are close.
 - **Old eight skies unchanged:** 4 photos x 8 skies at full size give the same picture, byte for byte, or the same refusal as demo-5.
+
+### The specific scene type (27 Dec, demo-7)
+
+One small layer on SceneSense v4's frozen network, only shown on screen. Taught on 5,200 Places365 validation photos
+(research use only; credit in [README.md](README.md)). The limit was 1,500 photos per type, but this computer has only 100
+per Places365 category, so the types have 100 to 800. Tested as the app shows it: at least 60% sure and fitting the main type.
+
+- **Places365:** five rounds; each photo is judged by a layer taught without it and without its near-copies.
+- **Other collections:** 7,566 ADE20K and Indoor-67 photos, never used for this layer. 15 near-copies of its training photos
+  (cosine 0.95 or more, as for v4) are left out.
+- The photos in `eval/scenesense_left_out.txt` are not scored in either.
+
+| Type | Photos | Right | Wrong | No answer | Right, of the answered |
+|---|---|---|---|---|---|
+| Bedroom | 2,075 | 1,494 | 51 | 530 | 97% |
+| Living room | 1,072 | 439 | 63 | 570 | 87% |
+| Dining room | 514 | 276 | 19 | 219 | 94% |
+| Kitchen | 995 | 641 | 31 | 323 | 95% |
+| Bathroom | 577 | 448 | 5 | 124 | 99% |
+| Office | 511 | 339 | 17 | 155 | 95% |
+| Corridor | 556 | 424 | 7 | 125 | 98% |
+| Stairs | 323 | 253 | 7 | 63 | 97% |
+| Classroom | 349 | 247 | 6 | 96 | 98% |
+| House front | 711 | 481 | 38 | 192 | 93% |
+| Garden | 871 | 692 | 33 | 146 | 95% |
+| Balcony | 197 | 91 | 14 | 92 | 87% |
+| Pool | 119 | 102 | 0 | 17 | 100% |
+
+**No type is below 70%, so none was removed.** On Places365 alone the lowest is living room, 84.5%.
+
+- **Most common mix-ups:** living room called bedroom 52, garden called house front 32, bedroom called living room 28,
+  kitchen called dining room 18, house front called garden 17.
+- **Places that are none of the types** (a street, a pantry, a lobby; 3,830 photos): 462 (12%) still got a type, most often
+  garden 92, house front 84, living room 72. So a name on the screen is less sure than the table says: of the photos *called*
+  balcony 66% really are one, classroom 78%, living room 79%, house front 80%, the others 84% or more. That share depends on
+  how many such places are in the test.
+- **Limits of the test:** v4's own main type, which filters these answers, did learn from part of these photos. Only
+  the photos of the earlier v4 test were compared with the 1.8 million photos the ResNet18 learned from. Both can make the numbers a little
+  too good.
+
+**Our 17 photos**, as the app answers (best guess in brackets when it stays silent; 60% needed):
+
+| Photo | Main type | Specific type shown | |
+|---|---|---|---|
+| House 1, photo 1 | bedroom-living 99% | Living room 88% | right |
+| House 1, photo 2 | bedroom-living 90% | none (living room 47%) | |
+| House 1, photo 3 | bedroom-living 74% | none (balcony 44%) | |
+| House 1, photo 4 | bedroom-living 99% | Bedroom 97% | right |
+| House 1, photo 5 | bedroom-living 96% | none (bedroom 53%) | |
+| House 1, photo 6 | bedroom-living 69% | none (living room 40%) | |
+| House 1, photo 7 | other 85% | none (living room 32%) | |
+| House 1, photo 8 | not sure | none (living room 48%) | |
+| House 1, photo 9 | kitchen 95% | Kitchen 85%, not repeated on screen | right |
+| House 1, photo 10 | exterior 99% | none (garden 49%) | |
+| House 1, photo 11 | not sure | none (house front 13%) | |
+| House 1, photo 12 | exterior 82% | none (house front 28%) | |
+| Uni, photo 1 | not sure | none: "balcony" 70% does not fit an indoor photo | |
+| Uni, photo 2 | other 99% | Corridor 94% | right |
+| Uni, photo 3 | other 78% | none (classroom 32%) | |
+| Uni, photo 4 | exterior 100% | none (garden 33%) | |
+| Uni, photo 5 | exterior 97% | none (balcony 38%) | |
+
+4 right, 0 wrong, 13 without an answer: on our own photos it is right but mostly silent.
+
+**Finished photos unchanged:** the app made all 17 photos with demo-6 and with this version, on one processor thread and with the
+same free memory reported: all 38 files are byte-identical.
 
 ## 3. Our own shoots
 

@@ -19,6 +19,8 @@ them with all our training photos and with the 1.8 million its network learned f
 | Room type: right | 457 public photos | 321 (70%) | **405 (89%)** |
 | Room type: wrong | same | 9 | 2 (could be luck) |
 | Room or outside: right | our 17 | 11 | **14** (1 wrong, 2 no answer) |
+| Specific scene type (bedroom, stairs, garden...): right, of the photos it answers | 8,870 public photos of 13 types | no such answer | **95%** (87% to 100% by type; no answer for 30%) |
+| Specific scene type: right | our 17 | no such answer | 4 (0 wrong, 13 no answer) |
 | New sky where there must be none | 239 public photos | 41 | **1** |
 | Real sky found and replaced | 80 public outdoor photos | not measured | 66 (83%) |
 | Match: colour difference between photos | 9 rooms of our house | 3.80 | **1.16** |
@@ -29,13 +31,15 @@ them with all our training photos and with the 1.8 million its network learned f
 "Before" is the version before each improvement; for scene recognition, version 3 against version 4.
 No indoor photo of ours is called outdoors. Scene recognition takes about 0.02 seconds per photo.
 
-**Automated tests:** 517, all run on 27 December 2026: 512 pass, 4 are skipped because their local photos are not on
+**Automated tests:** 522, all run on 27 December 2026: 517 pass, 4 are skipped because their local photos are not on
 this computer, and 1 fails on purpose (a known, documented difference).
 
 ## Known limits
 
 - **Few places of our own.** 17 photos from two places, and we used them while building. Public photos are not
   merged house photos. The fair test is new houses, with no setting changed afterwards.
+- **Specific scene types** are only shown, never used. On our own photos most get none. 12% of public photos of other places
+  (a street, a pantry) are given one by mistake. Taught on Places365 photos, for research use only ([credit](README.md)).
 - **Rooms:** about 1 in 9 public room photos gets "other" instead of a name.
 - **Skies** behind trees, in haze or in small gaps are often left as they were. On 13 public house photos, 5 of 7
   real skies were replaced; the hardest photos were left out of that test.

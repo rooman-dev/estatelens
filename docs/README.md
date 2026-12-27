@@ -22,7 +22,8 @@ location data removed.
 - **Places365:** SceneSense uses the ResNet18 taught on Places365 by B. Zhou, A. Lapedriza, A. Khosla,
   A. Oliva and A. Torralba (*Places: A 10 million Image Database for Scene Recognition*, TPAMI 2017), shared under
   **CC BY** at [github.com/CSAILVision/places365](https://github.com/CSAILVision/places365). Changed by us: its
-  answer layer is replaced by our two small layers, and it is stored at half precision.
+  answer layer is replaced by our two small layers, and it is stored at half precision. A third small layer
+  (`scenesense_detail_v1.pt`, the specific scene type) was taught by us on Places365 photos.
 - **Our training photos are for research use only** (ADE20K, Places365, MIT Indoor-67). That is fine for this
   final year project; a commercial product would need other training photos.
 

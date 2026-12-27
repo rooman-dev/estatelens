@@ -73,6 +73,7 @@ from core.prototype import (
     bracket_warnings, enhance, enhance_and_save, exposure_order, find_frames, has_timestamps, fuse_to_image, group_brackets, is_jpeg_only,
     is_own_output, pair_stem, unsupported_warning,
 )
+from models.scenesense_net import detail_shown
 from processing import aeroswap, datashield, tonesync, scenesense, sky_presets, window_sky
 from processing.adjust import LIMIT, adjust
 from processing.lumamerge import lift_dark_room
@@ -1574,6 +1575,7 @@ class MainWindow(QMainWindow):
         self._results_half_size = {}     # bracket index -> half-size option its output was fused with
         self._corrections = {}
         self._scene_types = {}           # bracket index -> SceneSense label
+        self._scene_details = {}         # bracket index -> {specific type: probability}, only shown
         self._straightened = {}          # bracket index -> was its perspective corrected
         self._verdicts = {}              # bracket index -> outdoors? True, False or None (unsure)
         self._applied = {}               # photo index -> (values its file was made with, those set by hand)
@@ -3160,6 +3162,7 @@ class MainWindow(QMainWindow):
     @Slot(int, str, float, bool)
     def on_scene_ready(self, index, label, confidence=0., corrected=False):
         self._scene_types[index] = label
+        self._scene_details.pop(index, None)
         if corrected:
             self._corrections[index] = label
         name = SCENE_NAMES.get(label, label) if corrected or label != "other" else "Other"
@@ -3169,6 +3172,17 @@ class MainWindow(QMainWindow):
         self.list.itemDelegate().sizeHintChanged.emit(self.list.indexFromItem(item))
         if self.selected_index() == index:
             self.update_suggestion()
+
+    def scene_detail(self, index):
+        """The more specific type beside the main one: "Bedroom 92%", or "" if it is unsure, does not fit the main
+        type, or says the same. For the screen only: nothing else asks for it."""
+        main = self._scene_types.get(index)
+        if main is None or index not in self.results:
+            return ""
+        if index not in self._scene_details:
+            self._scene_details[index] = scenesense.saved_detail(self.results[index][1], scheduler.DEFAULT_DB)
+        found = detail_shown(main, self._scene_details[index])
+        return f"{found[0].capitalize()} {found[1]:.0%}" if found and found[0] != main else ""
 
     def on_scene_picked(self, row):
         """The user says what the photo shows."""
@@ -4046,6 +4060,7 @@ class MainWindow(QMainWindow):
                               if colour[name]]
         if index < len(self.bracket_items):
             photo.scene = self.bracket_items[index].data(SCENE_ROLE) or ""
+            photo.detail = self.scene_detail(index)
         photo.outdoors = self._verdicts.get(index)
         angle = self.values(index)["straighten"]["angle"]
         photo.angle = self._turn.get(index, 0.0) if angle is None else angle
@@ -4496,6 +4511,7 @@ class MainWindow(QMainWindow):
         self._results_half_size = {}
         self._corrections = {}
         self._scene_types = {}
+        self._scene_details = {}
         self._verdicts = {}
         self._straightened = {}
         self._applied = {}

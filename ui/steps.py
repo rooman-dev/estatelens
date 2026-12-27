@@ -76,6 +76,7 @@ class Photo:
     angle_known: bool = False                       # False: an earlier session did not save it
     cut: str = ""                                   # what a crop by hand cut off: "left 2.5%, bottom 8%"
     scene: str = ""                                 # "Kitchen 97%"
+    detail: str = ""                                # the more specific type, only shown: "Bedroom 92%"
     outdoors: object = None                         # the answer the sky step used: True, False, None
     sizes: tuple = ()                               # real sizes of the first and the finished photo: "2268 × 4032"
     output: str = ""
@@ -136,10 +137,12 @@ def _seconds(photo, step):
     return [] if seconds is None else [("Time", time_words(seconds))]
 
 
-def _scene(text):
-    """"Other 64%" as two facts; a scene corrected by the user has no percentage."""
+def _scene(text, detail=""):
+    """"Other 64%" as two facts; a scene corrected by the user has no percentage. `detail`: "Dining room 92%"."""
     kind, _, share = text.rpartition(" ")
-    return [("Kind of photo", kind), ("Confidence", share)] if share.endswith("%") else [("Kind of photo", text)]
+    more = f" · {detail}" if detail else ""
+    return ([("Kind of photo", kind + more), ("Confidence", share)] if share.endswith("%") else
+            [("Kind of photo", text + more)])
 
 
 def _files(photo):
@@ -220,7 +223,7 @@ def tell(step_id, photo):
         if not photo.earlier:
             return Told("none", NOT_RUN)
         if step_id == "scene" and photo.scene:
-            return Told("earlier", photo.scene, _scene(photo.scene))
+            return Told("earlier", photo.scene, _scene(photo.scene, photo.detail))
         if step_id == "straighten" and (photo.angle_known or photo.cut):
             words = f"Turned {photo.angle:.1f}°" if photo.angle else "Not turned"
             facts = [("Turned", f"{photo.angle:.1f}°" if photo.angle else "No")] if photo.angle_known else []
@@ -257,7 +260,7 @@ def tell(step_id, photo):
     elif step_id == "colour" and photo.sliders:
         facts = [("File", note, note)]
     elif step_id == "scene":
-        facts = [*_scene(photo.scene or words),
+        facts = [*_scene(photo.scene or words, photo.detail),
                  ("For the sky", {True: "Outdoors", False: "Indoors", None: "Unsure, so left alone"}[photo.outdoors])]
     elif step_id == "export":
         facts = _files(photo)
