@@ -376,9 +376,11 @@ class WindowTests(TempFolder):
         w.list.setCurrentItem(w.bracket_items[0])
         self.assertTrue(w._frame_pool.waitForDone(5000))
         app.processEvents()
+        self.assertEqual(len(w.before_pane.frames + w.after_pane.frames), 3)
+        self.assertNotIn("too blurred", w.panel.note.text())    # the Exposures page: it is not about blur
+        w.pick_step("check")
         self.assertIn("too blurred", w.panel.note.text())
         self.assertFalse(w.panel.note.isHidden())
-        self.assertEqual(len(w.before_pane.frames + w.after_pane.frames), 3)
         for i in range(1, 22):
             w.on_frames_ready(w._thumb_generation, i, [])
         self.assertEqual(list(w._frame_cache), list(range(2, 22)))

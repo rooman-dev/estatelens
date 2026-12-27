@@ -51,6 +51,19 @@ STEPS = (
          "Saves the finished photos and can remove the location.", ("web",)),
 )
 BY_ID = {step.id: step for step in STEPS}
+# Which pages show a warning about a photo, by words in it; the first that fits counts. A photo that failed says so on every page.
+SKY_KEPT, EVERY_PAGE = ("scene", "sky", "export"), tuple(BY_ID)
+WARNING_PAGES = (("adjustment not applied", EVERY_PAGE), ("left out: taken with another lens", ("exposures",)),
+                 ("sky kept", SKY_KEPT), ("This sky may not match", ("sky",)), ("sky replacement failed", ("sky",)),
+                 ("web copy failed", ("export",)), ("an older copy", ("export",)), ("tone matching", ("match",)),
+                 ("not straightened", ("straighten",)), ("failed: ", EVERY_PAGE))
+
+
+def warning_pages(warning):
+    """The pages a warning from a photo's row belongs to. The merge's own warnings are all others."""
+    return next((pages for words, pages in WARNING_PAGES if words in warning), ("merge",))
+
+
 NOT_RUN = "Not run"
 NO_PREVIEW = "No preview saved"
 NOT_KEPT = "Not kept from last time.\nPress Run on this photo to see it."

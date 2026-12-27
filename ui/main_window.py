@@ -88,16 +88,16 @@ from ui.sky_gallery import SkyGallery
 from ui.messages import is_low_memory, plain_error, plain_warning, run_summary
 from ui.manual_controls import Choice, Control, Removal, StepTools
 from ui.motion import Toast, fade_window_in
-from ui.backdrop import PHOTO, SKY
+from ui.backdrop import PHOTO, SKY, sky_picture
 from ui.start_page import TILES, RecentSignals, RecentTask, ScanPage, StartPage, shoot_name
 from ui.step_previews import PREVIEW_LONG_EDGE, StepPreviews, downscale, keep_preview, to_array, to_qimage
 from ui.style import T, apply_theme, dark_title_bar
 from ui.viewer import ImagePane, Viewer
-from ui.work_page import BAR_HEIGHT, MARGIN, STAT_HEIGHT, PhotoCard, ToolButton, ToolColumn, WorkPage
-from ui.steps import NO_PREVIEW, NOT_KEPT, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell
+from ui.work_page import PhotoCard, ToolButton, ToolColumn, WorkPage
+from ui.steps import NO_PREVIEW, NOT_KEPT, NOT_RUN, PICTURES, BY_ID, STEPS, Photo, StepPanel, StepStrip, changed, tell, warning_pages
 from ui.widgets import (
     KEPT, MODULES, SCENE_ROLE, QUALITY_ROLE, STEPS_ROLE, THUMB_ROLE, UPDATING, WORK_WORDS, AnimatedButton, BracketList,
-    ElidedLabel, FolderCard, PickBox, ProgressBar, Slider, ToggleSwitch, count_photos, modules_done, new_pipeline_record,
+    ElidedLabel, FolderCard, PickBox, ProgressBar, Slider, ToggleSwitch, app_logo, count_photos, modules_done, new_pipeline_record,
     pipeline_summary, row_warnings, update_pipeline_record, window_icon, describe_output, divider, field_label, help_text,
 )
 
@@ -127,6 +127,7 @@ ASK = aeroswap._ASK_SCENESENSE      # no verdict known: AeroSwap asks SceneSense
 LIKE_A_ROOM = 0.5           # set to Exterior by hand, but the network finds outdoors less likely than this
 ROOM_REASON = "looks like a room"
 SAVED_AS_IT_WAS = "The saved photo has not changed."
+LIGHT_NEEDS = "Room Light works on a finished photo."
 ROOM_NOTICE = "This looks like a room. For sky seen through a window, set Scene back and use Try window sky."
 RUN_CLICK_GUARD_S = 0.6     # Process turns into Cancel: ignore the second click of a double-click
 SCENE_NAMES = {"kitchen": "Kitchen", "bathroom": "Bathroom", "bedroom-living": "Bedroom / living",
@@ -1587,6 +1588,7 @@ class MainWindow(QMainWindow):
         self._sky_display_index = None   # overlay currently shown in the After pane
         self._sky_display_mode = None    # mask, composite, window, or None
         self._window_sky = None          # the sky in the window preview on screen
+        self._skies = {}                 # finished photo whose sky was replaced -> the new sky (display only)
 
         # Fused images before post-processing, most recently used last.
         self._fused_cache = OrderedDict()  # bracket index -> (FuseSettings, temporary file)
@@ -1834,6 +1836,9 @@ class MainWindow(QMainWindow):
         self.compare_button = ToolButton("Compare", "compare", "Open the selected photo's before and after in one "
                                          "frame, with a divider you move with the mouse")
         self.compare_button.setEnabled(False)
+        self.light_button = ToolButton("Light", "tool_light", f"{LIGHT_NEEDS} Select one first.", ai=True)
+        self.light_button.setEnabled(False)
+        self.light_button.clicked.connect(self.open_room_light)
         for button in (self.sky_button, self.choose_sky_button, self.save_sky_button, self.photo_button,
                        self.window_sky_button):
             button.setProperty("role", "tool")
@@ -1894,7 +1899,7 @@ class MainWindow(QMainWindow):
         self.photo_card = PhotoCard(self.list, self.follow_button, self.quality_summary, frames_row, self.subfolder_box)
         self.tool_column = ToolColumn(
             (self.move_button, self.zoom_in_button, self.zoom_out_button, self.fit_button),
-            (*self.view_buttons.values(), self.whole_button, self.compare_button))
+            (*self.view_buttons.values(), self.whole_button, self.compare_button, self.light_button))
         self.strip = StepStrip(self.process_button)
         self.strip.picked.connect(self.pick_step)
 
@@ -2029,9 +2034,9 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self.work)
         self.pages.addWidget(self.scan_page)
         self.setCentralWidget(self.pages)
-        # A short notice above the module bar when a run ends; it never blocks anything.
-        self.toast = Toast(self.pages, T, bottom=BAR_HEIGHT + STAT_HEIGHT + 2 * MARGIN,
-                           right=lambda: self.panel.width() + 3 * MARGIN)
+        # A short notice over the top of the photos when a run ends or something can't be done; it never blocks anything.
+        self.toast = Toast(self.pages, T, lambda: self.work.photo_area() if self.pages.currentWidget() is self.work
+                           else self.pages.rect(), self.viewer)
         self.build_folders_dialog()
         self.build_menus()
         self._run_started = None
@@ -2157,12 +2162,18 @@ class MainWindow(QMainWindow):
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def show_about(self):
-        QMessageBox.information(self, "About EstateLens", "EstateLens\n\nMerges exposures, straightens walls, sets "
+        box = QMessageBox(self)
+        box.setWindowTitle("About EstateLens")
+        logo = app_logo(round(64 * self.devicePixelRatioF()))
+        logo.setDevicePixelRatio(self.devicePixelRatioF())
+        box.setIconPixmap(logo)
+        box.setText("EstateLens\n\nMerges exposures, straightens walls, sets "
                                 "colour and replaces skies for whole folders of property photos. "
                                 "Everything runs on this computer.\n\n"
                                 "Scene recognition uses the Places365 ResNet18 by B. Zhou, A. Lapedriza, A. Khosla, "
                                 "A. Oliva and A. Torralba (CC BY), changed: its answer layer is replaced by ours.\n\n"
                                 "The photos our models were trained on are for research use only.")
+        box.exec()
 
     def can_leave(self):
         """True if nothing is writing or reading files of this shoot."""
@@ -2214,17 +2225,38 @@ class MainWindow(QMainWindow):
             self.zoom.zoom_to(view, self.zoom.factor * change)
 
     def update_backdrop(self):
-        """Sky stands on the chosen sky, Scene on the photo it is about, every other page on the plain ground."""
+        """Sky stands on the new sky in the photo on screen, Scene on the photo it is about, all else on the plain ground."""
         key, picture, look = None, None, SKY
         if self._step == "sky":
-            tile = self.sky_gallery.currentItem()
-            if tile is not None:
-                key, picture = str(tile.data(Qt.UserRole)), lambda: tile.data(Qt.DecorationRole).toImage()
+            sky = self.sky_on_screen()
+            if sky is not None:
+                key, picture = str(sky), lambda: sky_picture(sky)
         elif self._step == "scene":
             image = self.before_pane.picture() or self._thumbs.get(self._preview_wanted)
             if image is not None:
                 key, picture, look = image.cacheKey(), lambda: image, PHOTO
         self.work.set_backdrop(key, picture, look)
+
+    def sky_on_screen(self):
+        """The new sky in the photo that is on screen, or None if it has its own sky."""
+        index = self._preview_wanted
+        if index is None or self.after_pane.picture() is None:
+            return None
+        if self._sky_display_index != index:
+            return self._skies.get(index)               # the finished photo
+        if self._sky_display_mode == "window":
+            return self._window_sky
+        made = self._sky_composite_cache.get(index)
+        return made[1] if self._sky_display_mode == "composite" and made else None
+
+    def note_sky(self, index, path):
+        """Photo `index` was just made with sky `path`: remember it if that sky went in. Returns what to save of it."""
+        record = self._pipeline.get(index)
+        if record is None or path is None or not changed("sky", record["steps"]["sky"]):
+            self._skies.pop(index, None)
+            return {}
+        self._skies[index] = path
+        return {"sky_used": path.name if path in sky_presets.PRESETS else str(path)}
 
     def refresh_readouts(self):
         """The histogram, zoom and size of what is on screen now."""
@@ -2372,8 +2404,7 @@ class MainWindow(QMainWindow):
         """Use a chosen or dropped output folder, unless it is the input folder."""
         if self.input_dir is not None and same_folder(folder, self.input_dir):
             text = "The output folder can't be the input folder. Choose another one."
-            self.status.setText(text)
-            self.toast.show_message(text, "warning")
+            self.say_not_done(text)
             return
         self.output_dir = Path(folder)
         self.output_label.setText(folder)
@@ -2574,6 +2605,7 @@ class MainWindow(QMainWindow):
             self.status.setText("An unfinished photo failed the quality check. Check the source photos.")
             return
         self.show_saved_settings(saved)
+        self.status.setText("")
         self.toast.show_message("Resuming with the settings saved with the last run.", "success")
         self.start_batch(saved)
 
@@ -2703,6 +2735,10 @@ class MainWindow(QMainWindow):
                     steps, record = self.step_previews.load(i, out), new_pipeline_record(time.perf_counter())
                     if steps is not None and steps.keys() == record["steps"].keys():
                         self._pipeline[i] = {**record, "t1": record["t0"], "ok": True, "steps": steps}
+                sky = settings.get("sky_used") or settings.get("sky_file") or settings.get("sky_preset")
+                if sky and (existing_extra(aeroswap.nosky_path(out)).is_file()          # kept beside a replaced sky
+                            or i in self._pipeline and changed("sky", self._pipeline[i]["steps"]["sky"])):
+                    self._skies[i] = sky_presets.FOLDER / sky                           # a whole path stays what it is
                 kept = f" · {settings['kept']}" if settings.get("kept") and not settings.get("corrected") else ""
                 item = self.bracket_items[i]
                 item.setText(f"{item.text().split('  —')[0]}  — ✓ {warnings}{out.name}{kept}")
@@ -2979,7 +3015,7 @@ class MainWindow(QMainWindow):
             item.setForeground(colour if stopped else FAIL_COLOR)
             self.set_pipeline_row(i)
             self.refresh_pipeline_view()
-            self.status.setText(f"Photo {i + 1}: {reason}.")
+            self.status.setText("")
             self.toast.show_message(f"Photo {i + 1}: {reason}", "warning")
             return
         if one:
@@ -3003,8 +3039,8 @@ class MainWindow(QMainWindow):
         if i in self._applied and i not in self._post_queue:
             self._manual[i] = manual.copy(self._applied[i][1])
         self.sync_sliders()
-        self.status.setText(f"Photo {i + 1}: {note}. The saved photo is unchanged.")
-        self.toast.show_message(f"Photo {i + 1}: {note}", "warning")
+        self.status.setText("")
+        self.toast.show_message(f"Photo {i + 1}: {note.rstrip('.')}. The saved photo is unchanged.", "warning")
 
     @Slot(int, bool, str, object, object)
     def on_bracket_done(self, i, ok, message, before_path, after_path):
@@ -3033,11 +3069,12 @@ class MainWindow(QMainWindow):
                 self._auto[i] = manual.copy(self._shoot)
             self._quick = None
             self._applied[i] = self.values(i), manual.copy(self._manual.get(i))    # what it was just made with
+            sky = self.note_sky(i, self._worker.sky_path if self._worker is not None else None)
             if self._refusing_one and self.runs_new():
-                self.save_new(i, message)
+                self.save_new(i, message, **sky)
             elif self._refusing_one:
                 self.save_values(i, auto_angle=self._turn.get(i), actual_half=self._results_half_size.get(i, False),
-                                 **self.own_room(i), **self.take_recognised())
+                                 **self.own_room(i), **self.take_recognised(), **sky)
             record = self._pipeline.get(i)
             if record is not None:
                 self._straightened[i] = record["steps"]["straighten"]["note"].startswith("straightened")
@@ -3253,13 +3290,16 @@ class MainWindow(QMainWindow):
         self._preview_cache.pop(index, None)
         if self._preview_worker is not None and self._preview_worker.index == index:
             self._preview_stale = True
+        sky = self.note_sky(index, self._skies.get(index) or self._sky_worker.sky_path)   # one that is there is kept
+        if sky:
+            self.save_values(index, **sky)
         if index == self.selected_index():
             self._sky_display_index = self._sky_display_mode = None
             self.show_preview(index)
         self.save_previews(index)
-        self.status.setText(f"Scene corrected to {SCENE_NAMES[label]}.")
         if self.looks_like_room(index):
             self.say_not_done(ROOM_NOTICE, hold_ms=9000)
+        self.status.setText(f"Scene corrected to {SCENE_NAMES[label]}.")
 
     def on_slider_released(self, slider):
         index = self._slider_target
@@ -3404,7 +3444,7 @@ class MainWindow(QMainWindow):
         """The room values the photo was made with, if it ran on its own: the shoot's saved ones may differ."""
         return {"own_room": self._auto[index]["room"]} if self._run_one is not None else {}
 
-    def save_new(self, index, message):
+    def save_new(self, index, message, **more):
         """A photo without a saved job was processed on its own: save it, so that it is there after a restart."""
         name, found = self.results[index][1].name, self.take_recognised()
         head, _, notes = message.partition(name)
@@ -3417,7 +3457,7 @@ class MainWindow(QMainWindow):
                      confidence=found.get("confidence"), corrected=found.get("corrected", False),
                      auto_angle=self._turn.get(index),
                      kept=" · ".join(part for part in notes.split(" · ") if part.startswith(KEPT))),
-                **self.own_room(index))
+                **self.own_room(index), **more)
             if self._cancelled_run or self._paused:         # was this the last photo of a stopped run?
                 saved = desktop_jobs.match(desktop_jobs.lookup(self.input_dir), self.brackets)
                 if saved and saved.finished:
@@ -3539,6 +3579,8 @@ class MainWindow(QMainWindow):
             self.keep_adjusted_row(error)
             return
         made, found = self._post_worker.values, self.take_recognised()
+        if "sky" in RUNS[self._post_worker.start]:
+            found = {**found, **self.note_sky(index, self._post_worker.sky_path)}
         record, earlier = self._pipeline.get(index), (self._before_adjustment or (None,) * 4)[3]
         if record is not None and earlier is not None:
             for name, report in record["steps"].items():
@@ -3549,6 +3591,8 @@ class MainWindow(QMainWindow):
             self.save_values(index, **self.own_room(index), **found)
         else:                                       # moved again meanwhile: still in the queue
             self._applied[index] = made, manual.difference(self._auto[index], made)
+            if "sky_used" in found:
+                self.save_values(index, sky_used=found["sky_used"])
         self.end_quick_preview()
         if self._post_worker.start == "straighten":     # cropped differently: read it again
             self._preview_cache.pop(index, None)
@@ -3628,6 +3672,12 @@ class MainWindow(QMainWindow):
         self.photo_button.setEnabled(index is not None and self._sky_display_index == index)
         self.compare_button.setEnabled(self._shown in self.results)    # look only: the compare popup
         self.whole_button.setEnabled(self._shown in self.results)
+        self.light_button.setEnabled(index in self.results)
+        tip = ("Room Light (AI): drag light bulbs around the selected finished photo" if index in self.results else
+               f"{LIGHT_NEEDS} {'Process this photo' if index is not None else 'Select one'} first.")
+        if tip != self.light_button.toolTip():
+            self.light_button.setToolTip(tip)
+            self.light_button.setAccessibleName(tip)
         focus = self._pipeline_focus
         self.scene_box.setCurrentIndex(self.scene_box.findData(self._scene_types.get(focus)))
         self.scene_box.setEnabled(self.can_correct(focus))
@@ -3696,7 +3746,7 @@ class MainWindow(QMainWindow):
         self.leave_sky_preview()
         if preview.overlay is not None:
             self.show_beside(preview.overlay)
-            self.after_caption.setText("Detected sky")
+            self.after_caption.setText("Pink = sky the app found")
             self._sky_display_index = index
             self._sky_display_mode = "mask"
         if preview.reason == aeroswap.TOO_DARK:
@@ -3742,8 +3792,13 @@ class MainWindow(QMainWindow):
 
     def say_not_done(self, text, kind="warning", hold_ms=4200):
         """The answer to a pressed button, where it is seen: the panel's own note can be below its edge."""
-        self.status.setText(text)
+        self.clear_status()
         self.toast.show_message(text, kind, hold_ms=hold_ms)
+
+    def clear_status(self):
+        """Take an old message off the line under the photos. What the app is doing now stays there."""
+        if not (self._busy or self._post_thread is not None or self._checks_left or self._close_pending):
+            self.status.setText("")
 
     def leave_sky_preview(self):
         """Another sky's preview must not stay on screen under a message that says a sky was refused."""
@@ -3771,7 +3826,6 @@ class MainWindow(QMainWindow):
         self.sky_name.setText(sky_presets.name(path) if path else "")
         self.night_box.setVisible(path is not None and sky_presets.type_of(path) == "blue-hour")
         self.night_look.setChecked(sky_presets.night_look(path))
-        self.update_backdrop()
         self.update_tools()
 
     @Slot()
@@ -3908,7 +3962,7 @@ class MainWindow(QMainWindow):
             return
         self.preview_status.setText(
             f"Saved {Path(output_path).name}. The processed photo is unchanged.")
-        self.status.setText(f"Sky version saved to {output_path}")
+        self.clear_status()
         self.toast.show_message(f"Saved {Path(output_path).name}", "success")
 
     @Slot()
@@ -3939,6 +3993,7 @@ class MainWindow(QMainWindow):
         if item is None:
             self.update_sky_buttons()
             return
+        self.clear_status()
         index = item.data(Qt.UserRole)
         if index is not None:
             self._sky_display_index = None
@@ -4082,6 +4137,8 @@ class MainWindow(QMainWindow):
 
     def pick_step(self, step_id, by_user=True):
         """Show this step in the middle and on the right."""
+        if by_user:
+            self.clear_status()
         self._step, self._quick = step_id, None
         self._step_picked = self._step_picked or by_user
         self.whole_button.setChecked(False)
@@ -4348,12 +4405,16 @@ class MainWindow(QMainWindow):
         return replace(told, facts=facts)
 
     def warnings_about(self, index):
-        """Everything the photo's row and quality check warn about, in full."""
+        """What the photo's row and quality check warn about on the page that is open, in full."""
         if index is None or index >= len(self.bracket_items):
             return []
         quality = self._quality.get(index)
-        reasons = plain_reasons(quality) if quality and quality["verdict"] != "ok" else []
-        return row_warnings(self.bracket_items[index].text(), reasons)
+        reasons = plain_reasons(quality) if self._step == "check" and quality and quality["verdict"] != "ok" else []
+        taken, dash, made = self.bracket_items[index].text().partition("  —")
+        found = row_warnings(taken) if self._step == "exposures" else []        # how it was shot
+        name = self.results[index][1].name if index in self.results else None   # "⚠ name.jpg" is not a warning
+        found += [w for w in row_warnings("()" + dash + made) if w != name and self._step in warning_pages(w)] if made else []
+        return list(dict.fromkeys([*reasons, *found]))
 
     def middle_frame(self, index):
         """The frame the worker uses as "before", or None if there is no file to show."""
@@ -4533,6 +4594,7 @@ class MainWindow(QMainWindow):
         self._applied = {}
         self._sky_cache = {}
         self._sky_composite_cache = {}
+        self._skies = {}
         self._sky_display_index = None
         self._sky_display_mode = None
         self.before_pane.clear_image()
@@ -4577,22 +4639,16 @@ class MainWindow(QMainWindow):
             self.update_count()
         if self._paused and not self._refusing_one:
             done = run_summary(fused, self.look_count(), failed)
-            self.status.setText(f"{PAUSED_FOR_MEMORY}. {done}, {left} still to do.")
+            self.status.setText(f"{done}, {left} still to do.")
             self._run_started = None
             self.toast.show_message(PAUSED_FOR_MEMORY, "warning")
             return
         if not fused and not cancelled:
             reason = reason or (self._fail_reasons[0] if self._fail_reasons else "No photo could be used.")
-            self.status.setText(f"Nothing was processed: {reason}")
-        else:
-            summary = run_summary(fused, self.look_count(), failed)
-            summary += f", {left} not processed" if left else ""
-            summary += f", {skipped} rejected and skipped" if skipped else ""
-            self.status.setText(f"Cancelled: {summary}. You can resume later." if cancelled else
-                                f"Stopped: {reason} {summary}." if reason else
-                                f"Photo {self._run_indices[0] + 1} is updated." if self._refusing_one else f"Done. {summary}")
-            if fused:
-                self.status.setToolTip(f"{self.status.text()}\nSaved in {self.output_dir}")
+        # The pop-up says how the run went. This line says only what the pop-up does not.
+        look = self.look_count() if not (failed or problems or reason or self._refusing_one) or cancelled else 0
+        self.status.setText((f"{look} need{'s' if look == 1 else ''} a look. " if look else "")
+                            + (f"Saved in {self.output_dir}" if fused and not self._refusing_one else ""))
         if left and (fused or failed):
             for i in self._run_indices:
                 item = self.bracket_items[i]

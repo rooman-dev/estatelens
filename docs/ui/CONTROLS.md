@@ -8,9 +8,10 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Input and output folder cards (click, drop, open in File Explorer) | **Settings > Folders…**; also **File > Choose output folder…** and **File > Show…** |
 | Close shoot | **File > Close shoot** (new; off while something is being processed) |
 | Process | White button at the right of the module bar: **Process all**, **Process again**, **Stop** (was Cancel) or, after a stop, **Resume**, which goes on without a new scan |
-| Number of finished photos, progress, messages | Under the photos: "Photo 4: merging" during a run, "5 finished, 1 needs a look" after it and when the shoot is opened again. The bar moves with every module that has ended. The output folder is in the tooltip of the last message |
+| Number of finished photos, progress, messages | Under the photos: "Photo 4: merging" during a run, "1 needs a look" and the output folder after it, "5 finished, 1 needs a look" when the shoot is opened again. The bar moves with every module that has ended. An old message goes away when you choose another photo or module |
+| Pop-up messages | At the top of the photo area, in the middle, for a few seconds. Their text is not repeated under the photos |
 | Photo list | Left. File names are in the Exposures module and in the tooltip |
-| Quality result and warnings | Two or three words in the list, the full text in the yellow box on the right |
+| Quality result and warnings | Two or three words in the list, the full text in the yellow box on the right, on the page it is about. "Sky kept" is on Scene, Sky and Export; a photo that failed says so on every page |
 | Current step of a photo | In the list while it is processed ("Merging, 3 of 9"), with a small progress line |
 | Progress of a scan, **Cancel** (new) | Scanning page: files read, and the frames of the first five photos, each photo as soon as all its frames are read. It closes by itself |
 | Frames per photo, folders found inside | Above the list, only when needed |
@@ -32,12 +33,12 @@ The window is built around nine modules. Nothing was removed; this is where ever
 | Night look, Darkness | Sky: shown only for an evening or night sky (Blue Hour, Evening Glow, Starry Night, Dark Night). Darkens a daytime photo before the new sky goes in. On by itself for Starry Night and Dark Night. A photo that is already a night or dusk photo is not darkened |
 | Evening Glow, Starry Night, Dark Night | Only for **Preview sky** and **Save version**. **Process all**, **Process again** and **Run on this photo** use Morning Cirrus instead, without Night look, and say so |
 | **Kind of photo** in Scene | The main type, and a more specific one if the app is at least 60% sure: "Bedroom / living · Bedroom 92%". The specific type is only shown; it changes nothing. It is hidden if it does not fit the main type, also after you correct the scene, or if it would say the same (kitchen, bathroom) |
-| **Result** in Sky | "Saved photo" is about the file on disk; text that starts with "Preview:" is about the picture you are trying |
+| **Result** in Sky | "Saved photo" is about the file on disk; text that starts with "Preview:" is about the picture you are trying. The page's blurred background is the new sky in the photo on screen; without a new sky it is plain. With the pink overlay on, the label reads "Pink = sky the app found" |
 | Use my own… | Sky: adds your photo to the grid and chooses it. It is found again when the shoot is reopened |
 | Match tone | Match: **Match photos in this shoot** |
 | Web export | Export: **Save a web copy** |
 | Copy to all | Beside Auto and Manual in Straighten, Colour and Export |
-| Room Light (new) | **Modules > Room Light (AI)**, for a finished photo. See [Room Light](#room-light) below |
+| Room Light (new) | **Light**, the last of the tools on the left, or **Modules > Room Light (AI)**. **Light** is grey until a finished photo is selected. See [Room Light](#room-light) below |
 | Run on this photo (new) | Bottom of the right panel in every module |
 | Process from the start (new) | **File** menu, after a run was stopped: every photo again, with the settings in the window |
 | Reset | Bottom of the right panel in Merge, Straighten, Colour, Sky, Match and Export |
@@ -78,13 +79,13 @@ The app decides first; you have the final say, photo by photo.
 
 ## Room Light
 
-A window of its own, opened with **Modules > Room Light (AI)** for the selected finished photo. It starts with one bulb.
+A window of its own, opened with **Light** in the tools or **Modules > Room Light (AI)**, for the selected finished photo. It starts with one bulb.
 
 | Control | What it does | Range | At the start |
 |---|---|---|---|
 | Round handles in the photo | Drag a bulb with the mouse, or move the chosen one with the arrow keys (Shift: larger steps) | anywhere in the photo | one bulb |
 | Add light, Remove | Up to three bulbs; Remove takes the chosen one away | 0 to 3 | 1 |
-| Strength | How bright the chosen bulb is | 0 to 100% | 38% |
+| Strength | How bright the chosen bulb is | 0 to 100% | 30% (a second or third bulb: 38%) |
 | Size | How far its light reaches | 5 to 60% of the photo's long side | 25% |
 | Near / Far | How deep in the room it hangs | 0 to 100% away | 60% |
 | Warm / Cool | The colour of its light | 2700 K to 6500 K | 3500 K |

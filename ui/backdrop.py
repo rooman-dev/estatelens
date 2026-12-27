@@ -1,12 +1,15 @@
-"""The blurred, dark picture behind the Sky and Scene pages: the chosen sky, or the photo itself."""
+"""The blurred, dark picture behind the Sky and Scene pages: the new sky in the photo, or the photo itself."""
 
 from collections import OrderedDict
+from functools import lru_cache
 
 import cv2
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QPixmap
 
+from processing import sky_presets
+from ui.sky_gallery import own_thumbnail, thumbnail
 from ui.step_previews import to_array, to_qimage
 
 SMALL = 96              # px: the picture is blurred at this size; making one backdrop takes about 14 ms, once
@@ -14,6 +17,15 @@ SMALL = 96              # px: the picture is blurred at this size; making one ba
 SKY, PHOTO = (SMALL / 14, 1.45, 0.36), (2.4, 2.4, 0.4)
 CEILING = 0.058         # relative luminance no part may pass, so grey text on it keeps 4.5 : 1
 KEEP = 24               # finished backdrops, a small picture each
+
+
+@lru_cache(maxsize=16)
+def sky_picture(path):
+    """A small picture of a sky, or None if its file can't be read any more: then the ground stays plain."""
+    try:
+        return thumbnail(path) if path in sky_presets.PRESETS else own_thumbnail(path)
+    except (ValueError, OSError):
+        return None
 
 
 def darkened(rgb, look=SKY):

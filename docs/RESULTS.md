@@ -31,7 +31,7 @@ them with all our training photos and with the 1.8 million its network learned f
 "Before" is the version before each improvement; for scene recognition, version 3 against version 4.
 No indoor photo of ours is called outdoors. Scene recognition takes about 0.02 seconds per photo.
 
-**Automated tests:** 549, all run on 28 December 2026: 544 pass, 4 are skipped because their local photos are not on
+**Automated tests:** 554, all run on 28 December 2026: 549 pass, 4 are skipped because their local photos are not on
 this computer, and 1 fails on purpose (a known, documented difference).
 
 ## Known limits

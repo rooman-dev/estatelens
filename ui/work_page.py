@@ -5,7 +5,7 @@ Measures follow docs/ui/design/estatelens_final.html. Nothing here knows about p
 """
 
 import numpy as np
-from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPointF, QRect, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QAbstractButton, QFrame, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget,
@@ -16,7 +16,7 @@ from ui.motion import Tween
 from ui.step_previews import to_array
 from ui.backdrop import SKY, Backdrops
 from ui.style import T, sized
-from ui.widgets import draw_icon, paint_shadow, section_title
+from ui.widgets import draw_ai_tag, draw_icon, paint_shadow, section_title
 
 MARGIN = 10                 # around and between the panels
 BAR_HEIGHT = 98
@@ -41,10 +41,11 @@ class Panel(QWidget):
 # --- tools ----------------------------------------------------------------------
 
 class ToolButton(QAbstractButton):
-    """An icon with its name under it. Grey; white while it is on. No box."""
+    """An icon with its name under it. Grey; white while it is on. No box. `ai`: with the small AI tag."""
 
-    def __init__(self, name, icon_name, tip, checkable=False):
+    def __init__(self, name, icon_name, tip, checkable=False, ai=False):
         super().__init__()
+        self.ai = ai
         self.setText(name)
         self.icon_name = icon_name
         self.setCheckable(checkable)
@@ -70,6 +71,9 @@ class ToolButton(QAbstractButton):
         p.setOpacity(1.0 if self.isEnabled() else 0.7)
         draw_icon(p, (self.width() - 21) / 2, top, self.icon_name, colour, 21)
         p.drawText(QRectF(0, top + 23, self.width(), 17), Qt.AlignCenter, self.text())
+        if self.ai:
+            draw_ai_tag(p, QRectF(self.width() / 2 + 11, top, 16, 13), self.font(),
+                        0.4 if not self.isEnabled() else 0.9 if self.underMouse() else 0.8, px=9)
         if self.hasFocus():
             p.setPen(QPen(QColor(T.ACCENT), 1))
             p.drawRoundedRect(QRectF(self.rect()).adjusted(1.5, 0.5, -1.5, -0.5), T.RADIUS, T.RADIUS)
@@ -93,9 +97,12 @@ class ToolColumn(Panel):
             for button in group:
                 column.addWidget(button)
 
-    def set_low(self, low):
+    def fit(self, room, low):
+        """Tools as high as they look best, or a little lower if `room` px do not hold them all."""
+        around = self.layout().sizeHint().height() - sum(button.height() for button in self.buttons)
+        height = min(42 if low else 50, (room - around) // len(self.buttons))
         for button in self.buttons:
-            button.setFixedHeight(42 if low else 50)
+            button.setFixedHeight(max(38, height))              # 38: the icon and its name
 
 
 # --- the photo list ---------------------------------------------------------------
@@ -344,12 +351,12 @@ class WorkPage(QWidget):
         narrow, low = width <= NARROW, window < LOW
         left = 176 if width <= NARROWER else 196 if narrow else 226
         right = 296 if narrow else 326
-        self.tools.set_low(low)
+        room = height - BAR_HEIGHT - 3 * MARGIN
+        self.tools.fit(room, low)
         self.panel.set_low(low)
         self.photos.list.set_low(low)
         self.tools.setGeometry(MARGIN, MARGIN, 66, self.tools.layout().sizeHint().height())
         x = MARGIN + 66 + MARGIN
-        room = height - BAR_HEIGHT - 3 * MARGIN
         self.photos.setGeometry(x, MARGIN, left, min(room, self.photos.wanted_height()))
         end = width - right - 2 * MARGIN
         self.panel.setGeometry(end + MARGIN, MARGIN, right, height - 2 * MARGIN)
@@ -359,6 +366,11 @@ class WorkPage(QWidget):
         self.stat.setGeometry(x, stat, end - x, STAT_HEIGHT)
         self.viewer.setGeometry(x - 6, 2, end - x + 6, stat)
         self.update()
+
+    def photo_area(self):
+        """Between the photo list and the right panel, above the line under the photos."""
+        left = self.photos.geometry().right() + 1
+        return QRect(left, 0, self.panel.x() - left, self.stat.y())
 
     def paintEvent(self, _event):
         p = QPainter(self)

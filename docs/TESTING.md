@@ -11,7 +11,7 @@ the code being tested (hand calculations, separate measuring code, human labels)
 
 ## 1. Automated tests
 
-`python -m unittest discover -s tests`: **549 tests: 544 pass, 4 skipped, 1 expected failure** (28 December 2026, with ExifTool installed and `PYTHONUTF8=1`; each test class on its own, three at a time, about 7 minutes with another job running). The 4 skipped tests need local photos that were not on the machine.
+`python -m unittest discover -s tests`: **554 tests: 549 pass, 4 skipped, 1 expected failure** (28 December 2026, with ExifTool installed and `PYTHONUTF8=1`; each test class on its own, three at a time, about 7 and a half minutes). The 4 skipped tests need local photos that were not on the machine.
 
 - The 2 GPS removal tests and 3 Urdu-path metadata tests need ExifTool; without it they are skipped.
 - 1 expected failure, deliberate: fusing in tiles is not byte-identical to fusing the whole image (tiling is off by default).
@@ -319,6 +319,21 @@ each with mouse events, then saved. Laptop with an RTX 5060.
 - **Internet blocked for the app:** opens, finds the depth and saves as before.
 - **Finished photos unchanged:** all 17 photos made with demo-7 and with this version, one processor thread and the same free memory
   reported: all 38 files are byte-identical.
+
+### Display fixes (28 Dec, demo-9)
+
+The real window at full screen (1707 x 1044) and at 1366 x 700, on copies of finished shoots.
+
+- **All nine module pages** for house 1 photos 1, 5, 11 and 12 and uni photos 1 and 5, at both sizes: 108 pictures looked at, and a
+  check of every control's position. Nothing overlaps; some long captions are shortened with "…" at 1366 x 700.
+- **Pop-ups:** a refused sky, a saved version, a photo that can't be read and a failed Room Light save. Each one was between the photo list and the
+  right panel, above the photo labels, and its text was not repeated under the photos. The refused sky (uni photo 4, Clear Midday) was
+  run without a visible screen.
+- **Sky background:** follows a sky preview, a window sky preview (uni photo 1) and the finished photo's own sky, not the sky chosen in
+  the grid; plain otherwise.
+- **Room Light** opens from the **Light** tool and from the menu, with the first bulb at 30%.
+- **Finished photos unchanged:** house 1 photo 11 and uni photo 5 made with demo-8 and with this version, one processor thread and the
+  same free memory reported: all 5 files are byte-identical.
 
 ## 3. Our own shoots
 

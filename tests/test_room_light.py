@@ -244,6 +244,7 @@ class WindowTests(unittest.TestCase):
     def test_opens_with_one_bulb_and_a_drag_moves_it(self):
         dialog = self.open()
         self.assertEqual(len(dialog.bulbs), 1)
+        self.assertEqual((dialog.controls[0].value, dialog.controls[0].label.text()), (30, "30%"))
         canvas, before = dialog.canvas, dialog._version
         start = canvas.place(dialog.bulb)
         frame = canvas.frame()
@@ -269,6 +270,8 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(len({(bulb.x, bulb.y) for bulb in dialog.bulbs}), 3)
         self.assertAlmostEqual(dialog.bulbs[0].strength, 6.4)
         self.assertAlmostEqual(dialog.bulbs[2].strength, Bulb().strength, delta=0.05)
+        dialog.reset_button.click()
+        self.assertEqual(dialog.controls[0].label.text(), "30%")
         for _ in range(3):
             dialog.remove_button.click()
         self.assertEqual(dialog.bulbs, [])
@@ -307,6 +310,11 @@ class WindowTests(unittest.TestCase):
             dialog.save_button.click()
             self.wait(lambda: not dialog.saving)
         self.assertIn("could not be saved", dialog.toast._text)
+        QTest.qWait(400)
+        place, area = dialog.toast.geometry(), dialog.canvas.geometry()
+        self.assertTrue(area.contains(place))
+        self.assertLessEqual(abs(place.center().x() - area.center().x()), 1)
+        self.assertEqual(place.y(), area.y() + 16)
         self.assertTrue(dialog.isVisible())
         self.close(dialog)
 
@@ -338,6 +346,25 @@ class WindowTests(unittest.TestCase):
             window.results[0] = (self.photo, self.photo)
             with mock.patch.object(window, "selected_index", return_value=0):
                 action.trigger()
+            dialog.assert_called_once_with(window, self.photo, "Photo 1")
+
+    def test_the_light_tool_opens_the_same_window_and_is_off_without_a_finished_photo(self):
+        from ui.main_window import MainWindow
+        window = MainWindow()
+        self.addCleanup(window.close)
+        tool = window.light_button
+        self.assertIs(window.tool_column.buttons[-1], tool)
+        self.assertTrue(tool.ai)
+        self.assertFalse(tool.isEnabled())
+        self.assertEqual(tool.toolTip(), "Room Light works on a finished photo. Select one first.")
+        with mock.patch("ui.main_window.RoomLightDialog") as dialog, mock.patch.object(window, "selected_index", return_value=0):
+            window.update_sky_buttons()
+            self.assertIn("Process this photo first", tool.toolTip())
+            window.results[0] = (self.photo, self.photo)
+            window.update_sky_buttons()
+            self.assertTrue(tool.isEnabled())
+            self.assertNotIn("works on", tool.toolTip())
+            tool.click()
             dialog.assert_called_once_with(window, self.photo, "Photo 1")
 
 

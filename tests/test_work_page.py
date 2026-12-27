@@ -55,8 +55,11 @@ class WorkPageTests(unittest.TestCase):
     def test_nothing_overlaps_or_is_cut_off(self):
         """1440x900 and 1366x700, less the title bar and the window's edges."""
         w, page = self.w, self.w.work
-        for width, height in ((1440, 868), (1360, 664)):
+        for width, height in ((1440, 868), (1366, 700), (1360, 664), (1140, 640)):
             self.size(width, height)
+            for button in page.tools.buttons:
+                self.assertTrue(page.tools.rect().contains(button.geometry()), (height, button.text()))
+                self.assertGreaterEqual(button.height(), 38)                # its icon and name
             for part in (page.tools, page.photos, page.bar, page.panel, page.stat):
                 self.assertTrue(page.rect().contains(part.geometry()), (width, part))
             self.assertLess(page.tools.geometry().bottom(), page.bar.y())
@@ -339,9 +342,29 @@ class WorkPageTests(unittest.TestCase):
         w.pick_step("colour")
         self.assertIsNone(page._behind)
         w.pick_step("sky")
-        first = page._behind[0]
+        self.assertIsNone(page._behind)                             # no photo with a new sky: the plain ground
+        w._preview_wanted = 0
+        w.after_pane.set_image(picture(90, 60))
         w.sky_gallery.setCurrentRow(3)
-        self.assertNotEqual(page._behind[0], first)                 # another sky, another background
+        w.update_backdrop()
+        self.assertIsNone(page._behind)                             # chosen, but not in the photo
+        skies = sky_presets.PRESETS
+        w._skies[0] = skies[1]
+        w.update_backdrop()
+        self.assertEqual(page._behind[0], str(skies[1]))            # the sky in the finished photo
+        w._sky_composite_cache[0] = None, skies[2], 40, "", 0.0
+        w._window_sky = skies[4]
+        for mode, sky in (("composite", skies[2]), ("window", skies[4]), ("mask", None)):
+            w._sky_display_index, w._sky_display_mode = 0, mode
+            w.update_backdrop()
+            self.assertEqual(page._behind and page._behind[0], sky and str(sky), mode)
+        w._sky_display_index = w._sky_display_mode = None
+        w.update_backdrop()
+        self.assertEqual(page._behind[0], str(skies[1]))            # back to the photo
+        page.grab()
+        w._skies[0] = Path("gone.jpg")
+        w.update_backdrop()
+        page.grab()                                                 # its file is gone: plain, no error
         w._preview_wanted = None
         w._thumbs[0], w._preview_wanted = picture(90, 60), 0
         w._step = "scene"
@@ -352,6 +375,50 @@ class WorkPageTests(unittest.TestCase):
         with patch("ui.backdrop.Backdrops._make", side_effect=AssertionError("made twice")):
             page.grab()
         self.assertEqual(len(page._backdrops._made), made)
+
+    def one_photo(self, text):
+        w = self.w
+        w.brackets = [[{"path": Path("a.jpg")}]] * 2
+        w.bracket_items = [w.add_item(text, index=0), w.add_item("Photo 2  (1/50)", index=1)]
+        w._pipeline_focus = 0
+
+    def test_a_warning_is_only_on_the_page_it_is_about(self):
+        w = self.w
+        self.one_photo("Photo 1  (1/50, 1/10)  ⚠ repeated exposure in this bracket  — ⚠ Too much moved in 1 of 3 photos · ⚠ 1 exposure left out: taken with another lens · "
+                       "a_fused.jpg · not straightened: couldn't verify · sky kept: mask unsure · web copy failed: Disk (D:) is full.")
+        w._quality[0] = {"verdict": "warn", "reasons": ["the middle exposure looks blurred"], "metrics": {}}
+        shown = {}
+        for step in STEPS:
+            w.pick_step(step.id)
+            shown[step.id] = w.panel.note.text()
+            self.assertEqual(w.panel.note.isHidden(), not shown[step.id])
+        self.assertEqual({name for name, text in shown.items() if "Sky kept" in text}, {"scene", "sky", "export"})
+        for words, page in (("Repeated exposure", "exposures"), ("left out", "exposures"), ("blur", "check"), ("Too much moved", "merge"),
+                            ("couldn't verify", "straighten"), ("Web copy failed", "export")):
+            self.assertEqual({name for name, text in shown.items() if words in text}, {page}, words)
+        self.assertEqual((shown["colour"], shown["match"]), ("", ""))
+        w.bracket_items[0].setText("Photo 1  (1/50)  — ✗ failed: One of the photos can't be read.")
+        for step in STEPS:
+            w.pick_step(step.id)
+            self.assertIn("can't be read", w.panel.note.text(), step.id)
+
+    def test_old_messages_leave_the_status_line_but_not_what_is_going_on(self):
+        w = self.w
+        self.one_photo("Photo 1  (1/50)")
+        w.status.setText("Photo 2 updated in 3.0 s.")
+        w.say_not_done("Something can't be done.")
+        self.assertEqual((w.toast._text, w.status.text()), ("Something can't be done.", ""))
+        for act in (lambda: w.list.setCurrentItem(w.bracket_items[1]), lambda: w.strip.picked.emit("colour")):
+            w.status.setText("Photo 2 updated in 3.0 s.")
+            act()
+            self.assertEqual(w.status.text(), "")
+        w._busy = True
+        w.status.setText("Photo 1: merging")
+        w.strip.picked.emit("sky")
+        w.list.setCurrentItem(w.bracket_items[0])
+        w.say_not_done("Not now.")
+        self.assertEqual(w.status.text(), "Photo 1: merging")
+        w._busy = False
 
     def test_text_on_every_sky_background_is_easy_to_read(self):
         def light(rgb):

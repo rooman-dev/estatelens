@@ -122,7 +122,8 @@ class WindowTests(unittest.TestCase):
             with self.subTest(same=same):
                 w.use_output_folder(same)
                 self.assertEqual(w.output_dir, self.dir / "fused")
-                self.assertIn("can't be the input folder", w.status.text())
+                self.assertIn("can't be the input folder", w.toast._text)
+                self.assertEqual(w.status.text(), "")
         w.use_output_folder(str(self.dir / "other"))
         self.assertEqual(w.output_dir, self.dir / "other")
 

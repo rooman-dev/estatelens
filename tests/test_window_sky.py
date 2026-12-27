@@ -249,6 +249,7 @@ class WindowSkyButtonTests(unittest.TestCase):
             self.assertFalse(aeroswap.nosky_path(output).exists())
             w.correct_scene(0, "exterior")
             self.wait(w)
+            self.assertEqual(w.work._behind[0], str(sky_presets.DEFAULT))       # the new sky is behind the photo
             self.assertEqual(aeroswap.nosky_path(output).read_bytes(), before)
             self.assertNotEqual(output.read_bytes(), before)
             self.assertEqual(self.facts(w)["Saved photo"], "Sky replaced")
@@ -256,6 +257,7 @@ class WindowSkyButtonTests(unittest.TestCase):
             w.correct_scene(0, "other")
             self.wait(w)
             self.assertEqual(output.read_bytes(), before)
+            self.assertEqual(w._skies, {})
 
     def test_a_refused_sky_takes_the_last_one_off_the_screen(self):
         with self.full_sky():
@@ -264,12 +266,16 @@ class WindowSkyButtonTests(unittest.TestCase):
             self.wait(w)
             self.assertEqual(w._sky_display_mode, "composite")
             other = sky_presets.PRESETS[3]
+            w._skies[0] = sky_presets.PRESETS[1]
             w.sky_gallery.select_path(other)
             refused = aeroswap.SkyResult(None, False, "mask is unsure around trees (34% of the sky area)", 0.3)
             with patch.object(aeroswap, "replace_sky", return_value=refused):
                 w.preview_sky_selected()
                 self.wait(w)
             self.assertIsNone(w._sky_display_mode)
+            QTest.qWait(20)
+            self.assertEqual(w.work._behind[0], str(sky_presets.PRESETS[1]))    # what is in the finished photo
+            self.assertEqual(w.status.text(), "")
             self.assertFalse(w.save_sky_button.isEnabled())
             self.assertEqual(w.toast._text, "Dramatic Sunset would leave a pale edge around the trees. Try a brighter sky.")
             self.assertIn("34%", w.preview_status.text())            # the details stay in the panel

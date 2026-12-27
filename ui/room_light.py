@@ -33,6 +33,7 @@ PREVIEW_EDGE = 900                  # px: long side of the copy that is lit whil
 SHARP_EDGE = 2000                   # ... and of the one shown when it rests
 SETTLE_MS = 150                     # a bulb or slider has rested when it has not moved for this long
 STRONGEST = 8.0                     # Strength at 100%
+FIRST = 0.3 * STRONGEST             # ... of the first bulb: 30%
 PLACES = ((0.5, 0.35), (0.3, 0.5), (0.7, 0.5))      # where new bulbs appear
 NOTE = "The light is added by software. It has no real shadows or reflections."
 NO_DEPTH = "Room Light can't be used: its depth model is missing or damaged. Your photo has not changed."
@@ -242,7 +243,7 @@ class RoomLightDialog(QDialog):
         self._draw_timer.timeout.connect(self.draw)
         self._settle_timer = QTimer(self, singleShot=True, interval=SETTLE_MS)
         self._settle_timer.timeout.connect(self.sharpen)
-        self.toast = Toast(self, T, bottom=24, right=lambda: self.panel.width() + 28)
+        self.toast = Toast(self, T, self.canvas.geometry, self.canvas)
         self.start_over()
 
         self.pool = QThreadPool.globalInstance()
@@ -343,7 +344,7 @@ class RoomLightDialog(QDialog):
         return self.dark.value / 100
 
     def start_over(self):
-        self.canvas.bulbs, self.canvas.selected = [Bulb(*PLACES[0])], 0
+        self.canvas.bulbs, self.canvas.selected = [Bulb(*PLACES[0], strength=FIRST)], 0
         self.dark.display(0)
         self.show_values()
 
@@ -380,7 +381,7 @@ class RoomLightDialog(QDialog):
         if len(self.bulbs) >= MAX_BULBS:
             return
         free = max(PLACES, key=lambda place: min((abs(place[0] - b.x) + abs(place[1] - b.y) for b in self.bulbs), default=0))
-        self.bulbs.append(Bulb(*(free if self.bulbs else PLACES[0])))
+        self.bulbs.append(Bulb(*free) if self.bulbs else Bulb(*PLACES[0], strength=FIRST))
         self.canvas.selected = len(self.bulbs) - 1
         self.refresh()
 

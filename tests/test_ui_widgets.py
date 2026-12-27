@@ -13,7 +13,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from PySide6.QtCore import QMimeData, QPoint, QPointF, QRectF, Qt, QThreadPool, QUrl  # noqa: E402
 from PySide6.QtGui import QDropEvent, QStandardItem, QStandardItemModel  # noqa: E402
 from PySide6.QtTest import QTest  # noqa: E402
-from PySide6.QtWidgets import QAbstractButton, QApplication, QCheckBox, QPushButton, QStyleOptionViewItem  # noqa: E402
+from PySide6.QtWidgets import QAbstractButton, QApplication, QCheckBox, QMessageBox, QPushButton, QStyleOptionViewItem  # noqa: E402
 
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
@@ -438,6 +438,33 @@ class MotionWidgetTests(unittest.TestCase):
             if button.isVisible() and not button.visibleRegion().isEmpty():
                 place = button.rect().translated(button.mapTo(window.pages, QPoint(0, 0)))
                 self.assertFalse(place.intersects(toast.geometry()), button.text())
+
+    def test_a_notice_stands_over_the_middle_of_the_photos(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        window.show()
+        window.pages.setCurrentWidget(window.work)
+        toast = window.toast
+        toast.show_message("The output folder can't be the input folder. Choose another one.", "warning")
+        QTest.qWait(400)
+        for width, height in ((1440, 868), (1366, 700), (1140, 640)):       # it moves along with the window
+            window.resize(width, height)
+            app.processEvents()
+            page, place = window.work, toast.geometry()
+            left, right = place.left() - page.photos.geometry().right() - 1, page.panel.x() - place.right() - 1
+            self.assertEqual(place.y(), 16)
+            self.assertLessEqual(abs(left - right), 1)
+            self.assertGreaterEqual(left, 12)
+
+    def test_about_shows_our_icon(self):
+        window = MainWindow()
+        self.addCleanup(window.close)
+        with patch("ui.main_window.QMessageBox.exec"):
+            window.show_about()
+        box = window.findChild(QMessageBox)
+        self.assertEqual(box.icon(), QMessageBox.NoIcon)
+        self.assertEqual(box.iconPixmap().deviceIndependentSize().toSize(), QSize(64, 64))
+        self.assertIn("EstateLens", box.text())
 
     def test_run_toast_says_how_the_run_went(self):
         window = MainWindow()

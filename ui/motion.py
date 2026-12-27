@@ -13,7 +13,7 @@ import os
 import sys
 
 from PySide6.QtCore import (
-    QEasingCurve, QObject, QPoint, QPointF, QPropertyAnimation, Qt, QTimer, QVariantAnimation,
+    QEasingCurve, QEvent, QObject, QPoint, QPointF, QPropertyAnimation, Qt, QTimer, QVariantAnimation,
 )
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QLabel, QWidget
@@ -135,17 +135,21 @@ def fade_window_in(window, ms=220):
 
 
 class Toast(QWidget):
-    """A short notice that slides up in the corner of its parent, then leaves on its own.
+    """A short notice that slides down at the top centre of the photo area, then leaves on its own.
 
     show_message("5 brackets processed in 66 s", "success"). It never takes focus or blocks clicks
     for long: it is gone after `hold_ms`, and clicking it dismisses it at once.
     """
 
-    def __init__(self, parent, tokens, bottom=20, right=lambda: 24):
+    TOP, SIDE, WIDEST = 16, 12, 540           # px: below the area's top, beside it, and its largest width
+
+    def __init__(self, parent, tokens, area, follow):
+        """`area`: a function that returns the QRect of `parent` to stay in. `follow`: when this widget changes
+        its size, so does the area."""
         super().__init__(parent)
         self.T = tokens
-        self._right = right                   # function: gap to its right edge
-        self._bottom = bottom                 # gap to the parent's bottom edge (keep a status bar clear)
+        self._area = area
+        follow.installEventFilter(self)
         self.setAttribute(Qt.WA_StyledBackground, False)
         self.setAttribute(Qt.WA_ShowWithoutActivating, True)
         self.setCursor(Qt.PointingHandCursor)
@@ -171,14 +175,24 @@ class Toast(QWidget):
         font.setPointSizeF(pt(14.5))
         font.setWeight(QFont.DemiBold)
         self.setFont(font)
-        width = self.fontMetrics().horizontalAdvance(text) + 64
-        width = min(width, 540, max(200, self.parent().width() - self._right() - 24))   # not over the list and tools
-        text_height = self.fontMetrics().boundingRect(0, 0, width - 53, 1000, Qt.TextWordWrap, text).height()
-        self.resize(width, max(44, text_height + 22))       # a long one wraps, and the box grows upwards
+        self._fit()
         self.show()
         self.raise_()
         self._animate(1.0, 260)
         self._hide_timer.start(hold_ms)
+
+    def _fit(self):
+        """As wide as its text, up to the area's width; a longer text wraps and the box grows downwards."""
+        width = min(self.fontMetrics().horizontalAdvance(self._text) + 64, self.WIDEST,
+                    max(200, self._area().width() - 2 * self.SIDE))
+        text_height = self.fontMetrics().boundingRect(0, 0, width - 53, 1000, Qt.TextWordWrap, self._text).height()
+        self.resize(width, max(44, text_height + 22))
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QEvent.Resize, QEvent.Move) and self.isVisible():
+            self._fit()
+            self._place(self._t)
+        return super().eventFilter(watched, event)
 
     def dismiss(self):
         self._hide_timer.stop()
@@ -202,10 +216,9 @@ class Toast(QWidget):
 
     def _place(self, t):
         self._t = float(t)
-        parent = self.parent()
-        x = parent.width() - self.width() - self._right()
-        y = parent.height() - self.height() - self._bottom + round((1 - self._t) * 16)
-        self.move(QPoint(x, y))
+        area = self._area()
+        x = area.x() + (area.width() - self.width()) // 2
+        self.move(QPoint(x, area.y() + self.TOP - round((1 - self._t) * 16)))
         self._opacity.setOpacity(self._t)
         if self._t <= 0.001:
             self.hide()

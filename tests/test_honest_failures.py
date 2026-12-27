@@ -112,7 +112,7 @@ class RunTests(TempFolder):
         self.sky.side_effect = stop
         self.assertEqual(self.process(), ["done", "ready", "ready"])
         self.sky.side_effect = None
-        self.assertIn("You can resume later", self.window.status.text())
+        self.assertIn("You can resume later", self.window.toast._text)
         rows = self.jobs()
         self.assertEqual([r["status"] for r in rows], ["complete", "pending", "pending"])
         return rows
@@ -245,14 +245,14 @@ class RunTests(TempFolder):
         guard = self.low_memory([True, False, False, False, True, True])       # the third retry fits
         self.assertEqual(self.process(), ["done"] * 3)
         self.assertEqual(guard.call_count, 6)
-        self.assertIn("Done. 3 finished", self.window.status.text())
+        self.assertTrue(self.window.toast._text.startswith("3 photos processed"))
 
     def test_lasting_low_memory_pauses_the_run_and_resume_finishes_it(self):
         self.scan(3)
         guard = self.low_memory([True] + [False] * 4 + [True, True])
         self.assertEqual(self.process(), ["done", "ready", "ready"])
         self.assertEqual(guard.call_count, 5)                       # one try and three retries, no more
-        self.assertIn("Not enough free memory: close other apps, then press Resume", self.window.status.text())
+        self.assertIn("Not enough free memory: close other apps, then press Resume", self.window.toast._text)
         self.assertIn("2 still to do", self.window.status.text())
         self.assertEqual(self.window.process_button.text(), "Resume")
         self.assertTrue(self.window.process_button.isEnabled())
@@ -279,7 +279,7 @@ class RunTests(TempFolder):
         self.wait()
         self.assertEqual([self.state(i) for i in range(2)], ["ready", "ready"])
         self.assertEqual([r["status"] for r in self.jobs()], ["pending", "pending"])
-        self.assertIn("You can resume later", self.window.status.text())
+        self.assertIn("You can resume later", self.window.toast._text)
 
     def test_failed_slider_change_keeps_the_finished_photo_and_row(self):
         self.scan(1)
@@ -296,7 +296,7 @@ class RunTests(TempFolder):
             self.assertEqual(self.state(0), "done")
             self.assertEqual(out.read_bytes(), before)
             self.assertEqual(w.bracket_items[0].text(), f"{row} · adjustment not applied: low memory")
-            self.assertIn("adjustment not applied: low memory", w.status.text())
+            self.assertIn("adjustment not applied: low memory", w.toast._text)
             self.assertIn(0, w.results)
             self.assertIs(w._pipeline[0], steps)
             self.assertEqual(w.post_settings(0), (1.5, 1.1))            # the slider shows what the photo has
@@ -459,20 +459,20 @@ class RunTests(TempFolder):
         ok = self.web.return_value
         self.web.side_effect = [ok, ok, RuntimeError("cjpeg failed")]
         self.assertEqual(self.process(), ["done", "problem", "problem"])
-        self.assertIn("Done. 3 finished, 2 need a look", self.window.status.text())
+        self.assertEqual(self.window.status.text(), f"Saved in {self.window.output_dir}")     # not what the pop-up says
         self.assertTrue(self.window.toast._text.startswith("3 finished, 2 need a look"))
         self.assertIn("sky replacement failed", self.window.bracket_items[1].text())
         self.assertNotIn("CUDA", self.window.bracket_items[1].text())
         self.sky.side_effect = self.web.side_effect = None
         self.assertEqual(self.process(), ["done"] * 3)          # the next run starts with a clean count
-        self.assertIn("Done. 3 finished", self.window.status.text())
+        self.assertTrue(self.window.toast._text.startswith("3 photos processed"))
 
     def test_failed_tone_step_is_a_problem_on_every_bracket(self):
         self.scan(2)
         self.window.tone_sync.setChecked(True)
         self.tone.side_effect = RuntimeError("x")
         self.assertEqual(self.process(), ["problem", "problem"])
-        self.assertIn("2 finished, 2 need a look", self.window.status.text())
+        self.assertIn("2 finished, 2 need a look", self.window.toast._text)
 
     def test_low_memory_desktop_matches_whole_within_tiled_tolerance(self):
         from processing import lumamerge
@@ -516,7 +516,7 @@ class RunTests(TempFolder):
                    side_effect=lambda bracket, *a, **k: fuse_to_image(bracket, *a, **k)
                    if bracket[0]["path"].stem != "f03" else (_ for _ in ()).throw(damaged))
         self.assertEqual(self.process(), ["done", "failed", "done"])
-        self.assertIn("Done. 2 finished, 1 failed", self.window.status.text())
+        self.assertIn("2 finished, 1 failed", self.window.toast._text)
         self.assertIn(messages.plain_error(damaged), self.window.bracket_items[1].text())
         self.assertEqual(self.jobs()[1]["error"], messages.plain_error(damaged))
 
@@ -533,8 +533,8 @@ class RunTests(TempFolder):
         writer = self.patch("core.prototype.write_image", side_effect=write)
         self.assertEqual(self.process(), ["done", "failed", "ready"])
         self.assertEqual(writer.call_count, 2)                  # the third bracket was never tried
-        self.assertIn("Stopped: The output disk is full.", self.window.status.text())
-        self.assertIn("1 finished, 1 failed, 1 not processed", self.window.status.text())
+        self.assertIn("Stopped: The output disk is full.", self.window.toast._text)
+        self.assertIn("1 finished, 1 failed, 1 not processed", self.window.toast._text)
         self.assertIn("not processed", self.window.bracket_items[2].text())
         self.tone.assert_not_called()
 
@@ -548,8 +548,8 @@ class RunTests(TempFolder):
         self.scan(2)
         self.patch("core.prototype.write_image", side_effect=FULL)
         self.process()
-        self.assertEqual(self.window.status.text(), f"Nothing was processed: {messages.plain_error(FULL)}")
-        self.assertEqual(self.window.toast._text, self.window.status.text())
+        self.assertEqual(self.window.toast._text, f"Nothing was processed: {messages.plain_error(FULL)}")
+        self.assertEqual(self.window.status.text(), "")
 
     def test_unusable_output_folder_stops_before_any_bracket(self):
         self.scan(2)
@@ -560,7 +560,7 @@ class RunTests(TempFolder):
         self.assertEqual(self.process(), ["done", "done"])      # the earlier results stay on screen
         usage.assert_called()
         self.assertEqual(len(self.window.results), 2)
-        self.assertIn("Nothing was processed: Not enough free space", self.window.status.text())
+        self.assertIn("Nothing was processed: Not enough free space", self.window.toast._text)
         self.assertEqual((self.dir / "fused" / "f00_fused.jpg").stat().st_mtime_ns, before)
 
     def test_unsupported_files_get_one_row(self):
