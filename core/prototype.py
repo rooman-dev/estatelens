@@ -44,8 +44,11 @@ CLAHE_TILES = (8, 8)
 SATURATION = 1.1
 
 
-def read_exif(path):
-    """Return (timestamp, exposure_time, f_number, iso); missing values are None."""
+def read_exif(path, group="EXIF", time_tag="DateTimeOriginal"):
+    """Return (timestamp, exposure_time, f_number, iso); missing values are None.
+
+    `group` is the part of the file to read the tags from, as exifread names it.
+    """
     with open(path, "rb") as f:
         tags = exifread.process_file(f, details=False)
 
@@ -53,12 +56,13 @@ def read_exif(path):
         tag = tags.get(key)
         return float(tag.values[0]) if tag else None
 
-    stamp = tags.get("EXIF DateTimeOriginal")
+    stamp = tags.get(f"{group} {time_tag}")
     try:
         timestamp = datetime.strptime(str(stamp), "%Y:%m:%d %H:%M:%S") if stamp else None
     except ValueError:
         timestamp = None
-    return timestamp, number("EXIF ExposureTime"), number("EXIF FNumber"), number("EXIF ISOSpeedRatings")
+    return (timestamp, number(f"{group} ExposureTime"), number(f"{group} FNumber"),
+            number(f"{group} ISOSpeedRatings"))
 
 
 FULL_FRAME_DIAGONAL_MM = 43.267   # 36 x 24 mm film: what "35 mm equivalent" focal lengths refer to
@@ -231,6 +235,7 @@ def find_frames(folder, progress=None, found=None):
     `progress(read, total)` is called before the first photo file and after each one. It only
     watches: the result is the same without it. An exception it raises ends the search.
     A RAW without a time of its own, but with a JPEG of the same name that has one, gets "jpeg": that frame.
+    A RAW with no time and no such JPEG takes them from its "Image" tags, where some phones write them.
     `found`, an empty list, is filled as the files are read, so that `progress` can look at it.
     """
     frames = [] if found is None else found
@@ -264,6 +269,10 @@ def find_frames(folder, progress=None, found=None):
             jpeg = _sound_frame(twin, read_shot(twin)[1])
             if jpeg["timestamp"] is not None:
                 frame = {**jpeg, "path": path, "jpeg": jpeg}
+        elif twin is None and frame["timestamp"] is None and file_type(path) in RAW_EXTS:
+            # Only for a RAW: in a JPEG or TIFF, Image DateTime can be the date of an edit.
+            values = zip(("timestamp", "exposure", "f_number", "iso"), read_exif(path, "Image", "DateTime"))
+            frame.update({key: value for key, value in values if frame[key] is None})
         frames.append(frame)
     if progress:
         progress(len(photos), len(photos))

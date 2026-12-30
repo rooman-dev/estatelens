@@ -81,6 +81,51 @@ class FileTests(unittest.TestCase):
         self.assertEqual(brightness(raw), brightness(jpeg))
         self.assertNotIn("jpeg", plain)         # nothing to take from it: as before
 
+    def dng(self, name, seconds, exposure):
+        """A file with the time and exposure in its "Image" tags only, as some Pixel 7 DNGs have."""
+        time = (START + timedelta(seconds=seconds)).strftime("%Y:%m:%d %H:%M:%S")
+        tags = {306: time, 33434: IFDRational(*exposure), 33437: IFDRational(37, 20), 34855: 47}
+        self.picture.save(self.folder / name, format="TIFF", tiffinfo=tags)
+
+    def find(self):
+        """find_frames(), with the made-up DNGs taken as sound."""
+        real = prototype.damage
+        with mock.patch.object(prototype, "damage", lambda p: None if p.suffix == ".dng" else real(p)):
+            return find_frames(self.folder)
+
+    def test_dngs_with_only_image_tags_become_one_bracket(self):
+        self.dng("a.dng", 0, (1, 100))          # 0, -4 and +4 EV
+        self.dng("b.dng", 2, (1, 1600))
+        self.dng("c.dng", 4, (16, 100))
+        frames = self.find()
+        self.assertEqual([f["timestamp"] for f in frames], [START + timedelta(seconds=s) for s in (0, 2, 4)])
+        self.assertEqual([(f["f_number"], f["iso"]) for f in frames], [(1.85, 47)] * 3)
+        brackets, warnings = group_brackets(frames)
+        self.assertEqual((names(brackets), warnings), ([["a.dng", "b.dng", "c.dng"]], []))
+        self.assertEqual(names([sorted(brackets[0], key=exposure_order)]), [["b.dng", "a.dng", "c.dng"]])
+
+    def test_a_dng_with_image_tags_and_a_jpeg_still_takes_the_jpegs(self):
+        self.dng("a.dng", 600, (1, 10))
+        self.jpeg("a.jpg")
+        (frame,) = self.find()
+        self.assertEqual(frame["timestamp"], datetime(2026, 12, 28, 15, 40, 29))
+        self.assertAlmostEqual(frame["exposure"], 1 / 145)
+        ((raw, jpeg),), warnings = group_brackets([frame])
+        self.assertEqual((raw["path"].name, jpeg["path"].name, warnings), ("a.dng", "a.jpg", []))
+        self.jpeg("a.jpg", dated=False)
+        (plain,) = self.find()
+        self.assertIsNone(plain["timestamp"])   # its partner has no time either: as before
+
+    def test_image_datetime_is_not_used_for_a_jpeg_or_tiff(self):
+        exif = Image.Exif()
+        exif[306] = "2026:12:28 15:40:29"
+        self.picture.save(self.folder / "a.jpg", exif=exif)
+        self.picture.save(self.folder / "b.dng", format="JPEG", exif=exif)     # a JPEG named like a RAW
+        self.dng("c.tif", 0, (1, 100))
+        frames = self.find()
+        self.assertEqual([(f["path"].name, f["timestamp"]) for f in frames],
+                         [("a.jpg", None), ("b.dng", None), ("c.tif", None)])
+
     def test_a_jpeg_with_two_endings_is_still_the_partner(self):
         self.jpeg("IMG_1.jpg.jpeg")
         (self.folder / "IMG_1.dng").write_bytes(b"MM\0*" + b"\0" * 40)
