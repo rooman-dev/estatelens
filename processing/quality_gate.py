@@ -22,7 +22,8 @@ import cv2
 import numpy as np
 
 # replace with processing/chromaraw when it exists
-from core.prototype import brightness, jpeg_is_truncated, load_image, read_exif
+from core.image_io import file_type
+from core.prototype import brightness, is_pair, jpeg_is_truncated, load_image, read_exif
 
 # ---- Thresholds (starting values; calibrate on real brackets) ----------------
 
@@ -267,7 +268,7 @@ def _inspect(path):
     except Exception as exc:
         return [("reject", None, f"corrupt: file could not be decoded ({exc})")], metrics
 
-    if path.suffix.lower() in JPEG_EXTS and jpeg_is_truncated(path.read_bytes()):
+    if file_type(path) in JPEG_EXTS and jpeg_is_truncated(path.read_bytes()):
         findings.append(("reject", None, "corrupt: file is truncated (no JPEG end marker)"))
         metrics["truncated"] = True
 
@@ -352,6 +353,13 @@ def check_bracket(paths):
         return {"verdict": result["verdict"], "metrics": metrics,
                 "reasons": [f"{path.name}: {reason}" for reason in result["reasons"]]}
 
+    if is_pair(paths):                      # one shot: the JPEG shows how good it is, the RAW is far darker
+        path = next(p for p in paths if file_type(p) in JPEG_EXTS)
+        result = check_image(path)
+        metrics.update(pair=True, frames={path.name: result["metrics"]})
+        return {"verdict": result["verdict"], "metrics": metrics,
+                "reasons": [f"{path.name}: {reason}" for reason in result["reasons"]]}
+
     if len(paths) < MIN_BRACKET_FRAMES:
         verdict = "warn"
         reasons.append(f"incomplete bracket: {len(paths)} photo{'' if len(paths) == 1 else 's'}, "
@@ -395,7 +403,7 @@ def check_bracket(paths):
 def flag_missing_exposure(result, frame_count, shoot_counts):
     """A check_bracket() result, with a warning added if the bracket has fewer frames than
     most of its shoot (4 where the others have 5). `shoot_counts`: frames in every bracket."""
-    if frame_count == 1:
+    if frame_count == 1 or result["metrics"].get("pair"):
         return result
     usual = max(Counter(n for n in shoot_counts if n > 1).items(), key=lambda item: (item[1], item[0]))[0]
     if frame_count >= usual:

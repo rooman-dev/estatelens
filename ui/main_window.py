@@ -56,21 +56,21 @@ import cv2
 import numpy as np
 import rawpy
 from PySide6.QtCore import QObject, QRunnable, Qt, QThread, QThreadPool, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QImage, QImageReader, QPixmap
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QImage, QImageIOHandler, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel, QListWidgetItem, QMainWindow, QMenu,
     QMessageBox, QSpinBox, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from core import desktop_jobs, echolearn, manual, scheduler
-from core.image_io import existing_extra, WriteError, imread_any, writing
+from core.image_io import existing_extra, WriteError, file_type, imread_any, writing
 from core.memory_guard import TILED_NOTE, NotEnoughMemory, choose_tile_size
 from core.staged import StagedOutput
 from core.preflight import bracket_bytes, check_output
 from core.truevertical import CROPPED, MIN_KEPT, Turn, crop_photo, cut_words, hand_note
 from core.prototype import (
     BRACKET_SIZE, DAMAGED_FILE, JPEG_EXTS, RAW_EXTS, JPEG_ONLY_WARNING, NO_EXIF_WARNING, TIFF_EXTS, brightness, describe_exposure,
-    bracket_warnings, enhance, enhance_and_save, exposure_order, find_frames, has_timestamps, fuse_to_image, group_brackets, is_jpeg_only,
+    bracket_warnings, enhance, enhance_and_save, exposure_order, find_frames, has_timestamps, fuse_to_image, group_brackets, is_jpeg_only, is_pair,
     is_own_output, pair_stem, unsupported_warning,
 )
 from models.scenesense_net import detail_shown
@@ -229,8 +229,8 @@ def load_before_image(path, half_size=True):
     """
     # TIFF and JPEG are already developed, so they need no rendering decisions:
     # what is in the file is what the camera (or the previous tool) produced.
-    if path.suffix.lower() in TIFF_EXTS | JPEG_EXTS:
-        img = imread_any(path, cv2.IMREAD_UNCHANGED)
+    if file_type(path) in TIFF_EXTS | JPEG_EXTS:
+        img = imread_any(path, cv2.IMREAD_COLOR if file_type(path) in JPEG_EXTS else cv2.IMREAD_UNCHANGED)
         if img is None:
             raise ValueError(f"could not read {path.name}")
         if img.dtype != np.uint8:  # same rescale as the prototype; these are already sRGB
@@ -257,7 +257,7 @@ def load_thumbnail(path, long_edge=THUMB_LONG_EDGE):
     milliseconds to read instead of a full decode, so it does not slow the run down.
     Only when a RAW has no usable preview is it decoded at half size. Returns a QImage.
     """
-    suffix = path.suffix.lower()
+    suffix = file_type(path)
     if suffix in TIFF_EXTS | JPEG_EXTS:
         # IMREAD_COLOR gives 8-bit and applies the EXIF rotation; JPEGs decode at 1/4 size directly.
         img = imread_any(path, cv2.IMREAD_REDUCED_COLOR_4 if suffix in JPEG_EXTS else cv2.IMREAD_COLOR)
@@ -304,8 +304,11 @@ def load_frames(bracket):
 def raw_size(path):
     """(width, height) of a camera file as it is seen, without decoding it. None if it can't be read."""
     try:
-        if path.suffix.lower() in JPEG_EXTS | TIFF_EXTS:
-            size = QImageReader(str(path)).size()
+        if file_type(path) in JPEG_EXTS | TIFF_EXTS:
+            reader = QImageReader(str(path))
+            size = reader.size()
+            if reader.transformation() & QImageIOHandler.TransformationRotate90:
+                size.transpose()
             return (size.width(), size.height()) if size.isValid() else None
         with rawpy.imread(str(path)) as raw:
             return upright_size(raw.sizes)
@@ -317,6 +320,9 @@ def frame_labels(bracket, images, result):
     """Rank by exposure when known, otherwise use the gate's measured brightness."""
     metrics = (result or {}).get("metrics", {}).get("frames", {})
     pairs = list(zip(bracket, images))
+    if is_pair(bracket):
+        return [(image, f"{'RAW' if file_type(f['path']) in RAW_EXTS else 'JPEG'} · {describe_exposure(f, bracket)}")
+                for f, image in pairs]
     if all(brightness(f) for f in bracket):
         pairs.sort(key=lambda pair: exposure_order(pair[0]))
     else:
@@ -388,15 +394,17 @@ def describe_sizes(index, before_size, after_size, half_size, straightened=None,
 
 def fit_preview(path):
     """Ask Qt's JPEG decoder for preview pixels directly, keeping the native dimensions."""
-    if path.suffix.lower() in JPEG_EXTS:
+    if file_type(path) in JPEG_EXTS:
         reader = QImageReader(str(path))
-        size = reader.size()
+        reader.setAutoTransform(True)
+        size = reader.size()                                    # as stored, before turning
+        turned = bool(reader.transformation() & QImageIOHandler.TransformationRotate90)
         if max(size.width(), size.height()) > PREVIEW_LONG_EDGE:
             reader.setScaledSize(size.scaled(PREVIEW_LONG_EDGE, PREVIEW_LONG_EDGE, Qt.KeepAspectRatio))
         image = reader.read()
         if image.isNull():
             raise ValueError(f"could not read {path.name}")
-        return image, (size.width(), size.height())
+        return image, (size.height(), size.width()) if turned else (size.width(), size.height())
     image, size = load_before_image(path)
     return to_qimage(downscale(image)), size
 
@@ -684,7 +692,8 @@ class ScanWorker(QObject):
             raise ScanCancelled
         self.read.emit(read, total)
         good = [frame for frame in self._frames if not frame["damage"]]
-        if self._grouped < TILES and good and has_timestamps(good):
+        if self._grouped < TILES and good and has_timestamps(good) and not any(
+                frame.get("jpeg") for frame in good):
             # The last photo may still get another frame; the ones before it have theirs.
             brackets, _warnings = group_brackets(good, self.frames_per_bracket)
             for i in range(self._grouped, min(TILES, len(brackets) - 1)):

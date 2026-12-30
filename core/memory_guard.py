@@ -11,7 +11,7 @@ from pathlib import Path
 import cv2
 import psutil
 
-from core.image_io import imread_any
+from core.image_io import file_type, imread_any
 from core.prototype import JPEG_EXTS, RAW_EXTS, TIFF_EXTS
 
 MB_PER_FRAME_MEGAPIXEL = 62.0   # measured range 58.5-66.8 (see module docstring)
@@ -43,11 +43,12 @@ def _header_size(path):
 def frame_megapixels(path, half_size):
     """Decoded size of one frame in megapixels, without decoding a RAW (header only)."""
     path = Path(path)
-    if path.suffix.lower() in RAW_EXTS:
+    kind = file_type(path)
+    if kind in RAW_EXTS:
         import rawpy
         with rawpy.imread(str(path)) as raw:
             pixels = raw.sizes.width * raw.sizes.height
-    elif path.suffix.lower() in JPEG_EXTS | TIFF_EXTS:
+    elif kind in JPEG_EXTS | TIFF_EXTS:
         size = _header_size(path)
         if size is None:
             image = imread_any(path, cv2.IMREAD_UNCHANGED)

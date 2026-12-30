@@ -1,6 +1,7 @@
 """Read and write images at any path.
 
     imread_any(path, flags)          -> image, or None if it can't be read
+    file_type(path)                  -> ".dng", ".jpg"...; what the file holds, if its name says RAW
     imwrite_any(path, image, params) -> True, or False if it can't be written
     write_image(path, image, params) -> the same, but raises WriteError saying why
     with writing(path): ...          -> any OSError inside becomes a WriteError
@@ -37,6 +38,26 @@ def writing(path):
         error = WriteError(e.errno, e.strerror or str(e), str(path))
         error.winerror = getattr(e, "winerror", None)
         raise error from e
+
+
+RAW_EXTS = {".cr2", ".nef", ".arw", ".dng", ".orf", ".srw"}
+
+
+def file_type(path):
+    """The ending of the file name in small letters, or ".jpg" for a JPEG that is named like a RAW.
+
+    Phones and sharing apps sometimes save an ordinary JPEG as IMG_1.DNG. LibRaw can't open it, so the
+    first bytes decide, not the name.
+    """
+    suffix = Path(path).suffix.lower()
+    if suffix in RAW_EXTS:
+        try:
+            with open(path, "rb") as f:
+                if f.read(3) == b"\xff\xd8\xff":
+                    return ".jpg"
+        except OSError:                 # missing or locked: whoever opens it says so
+            pass
+    return suffix
 
 
 def imread_any(path, flags=cv2.IMREAD_COLOR):

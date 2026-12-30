@@ -20,11 +20,10 @@ import exifread
 import numpy as np
 import rawpy
 
-from core.image_io import imread_any, write_image
+from core.image_io import RAW_EXTS, file_type, imread_any, write_image
 from core.truevertical import crop_photo, cut_words, line_picture, straighten
 from processing import lumamerge
 
-RAW_EXTS = {".cr2", ".nef", ".arw", ".dng", ".orf", ".srw"}
 TIFF_EXTS = {".tif", ".tiff"}  # synthetic test brackets; rawpy cannot read these
 JPEG_EXTS = {".jpg", ".jpeg"}  # already-developed frames; read with OpenCV, not rawpy
 UNSUPPORTED_EXTS = {".cr3", ".raf", ".rw2", ".heic"}   # camera photos EstateLens can't use yet
@@ -38,6 +37,7 @@ GAP_SECONDS = 30.0
 # This separates back-to-back five-shot sequences without splitting a long
 # exposure that is still completing a three-shot bracket.
 BETWEEN_BRACKETS_GAP_SECONDS = 10.0
+SET_STEP_EV = 1.0      # between the shots of an HDR set, where only this tells it from separate photos
 JPEG_QUALITY = 95
 CLAHE_CLIP = 1.5
 CLAHE_TILES = (8, 8)
@@ -130,8 +130,18 @@ def read_shot(path):
 
 
 def pair_stem(path):
-    """Name shared by the files of one shot: 'PXL_1.RAW-01.jpg' and 'PXL_1.RAW-02.ORIGINAL.dng' -> 'pxl_1'."""
-    return re.sub(r"\.raw-\d+(\.[a-z]+)*$", "", path.stem.casefold())
+    """Name shared by the files of one shot: 'PXL_1.RAW-01.jpg' and 'PXL_1.RAW-02.ORIGINAL.dng' -> 'pxl_1'.
+
+    Sharing apps sometimes add a second ending, so 'IMG_1.jpg.jpeg' -> 'img_1' too.
+    """
+    return re.sub(r"(\.raw-\d+(\.[a-z]+)*|(\.jpe?g)+)$", "", path.stem.casefold())
+
+
+def is_pair(bracket):
+    """True for one shot saved twice: its RAW and the JPEG the phone made of it (frames or paths)."""
+    paths = [Path(f["path"] if isinstance(f, dict) else f) for f in bracket]
+    return (len(paths) == 2 and pair_stem(paths[0]) == pair_stem(paths[1])
+            and sorted((file_type(p) in RAW_EXTS) + 2 * (file_type(p) in JPEG_EXTS) for p in paths) == [1, 2])
 
 
 def describe_exposure(frame, bracket=None):
@@ -161,7 +171,7 @@ def brightness(frame):
 
 def exposure_order(frame):
     """Sort key: dark to bright, then filename when exposures are genuinely identical."""
-    return brightness(frame), frame["path"].name
+    return brightness(frame), frame["path"].name.casefold()      # of a pair, the .dng before the .jpg
 
 
 def is_own_output(path):
@@ -193,7 +203,7 @@ def damage(path):
     Cheap next to a full decode: a RAW is unpacked but not developed, and a JPEG is
     decoded at 1/8 size, which still reads all of its data.
     """
-    suffix = path.suffix.lower()
+    suffix = file_type(path)
     try:
         if suffix in RAW_EXTS:
             with rawpy.imread(str(path)) as raw:
@@ -209,11 +219,18 @@ def damage(path):
         return "can't be read"
 
 
+def _sound_frame(path, lens):
+    timestamp, exposure, f_number, iso = read_exif(path)
+    return {"path": path, "timestamp": timestamp, "exposure": exposure, "f_number": f_number, "iso": iso,
+            "bias": read_bias(path), "lens": lens, "damage": None}
+
+
 def find_frames(folder, progress=None, found=None):
     """The photos in `folder`. A damaged one has "damage" set and no EXIF; group_brackets() leaves it out.
 
     `progress(read, total)` is called before the first photo file and after each one. It only
     watches: the result is the same without it. An exception it raises ends the search.
+    A RAW without a time of its own, but with a JPEG of the same name that has one, gets "jpeg": that frame.
     `found`, an empty list, is filled as the files are read, so that `progress` can look at it.
     """
     frames = [] if found is None else found
@@ -223,6 +240,8 @@ def find_frames(folder, progress=None, found=None):
     photos = [path for path in paths if path.suffix.lower() in RAW_EXTS | TIFF_EXTS | JPEG_EXTS]
     if progress:
         progress(0, len(photos))
+    # Some phone apps write the time only into the JPEG. Its RAW then takes the time and exposure from there.
+    jpegs = {pair_stem(path): path for path in photos if path.suffix.lower() in JPEG_EXTS}
     raw_times = {read_shot(path)[0] for path in raws} - {None}
     for read, path in enumerate(photos):
         if progress and read:
@@ -239,10 +258,13 @@ def find_frames(folder, progress=None, found=None):
             frames.append({"path": path, "timestamp": None, "exposure": None, "f_number": None,
                            "iso": None, "bias": None, "lens": None, "damage": problem})
             continue
-        timestamp, exposure, f_number, iso = read_exif(path)
-        frames.append({"path": path, "timestamp": timestamp,
-                       "exposure": exposure, "f_number": f_number, "iso": iso,
-                       "bias": read_bias(path), "lens": lens, "damage": None})
+        frame = _sound_frame(path, lens)
+        twin = jpegs.get(pair_stem(path)) if path in raws and frame["timestamp"] is None else None
+        if twin is not None and file_type(path) in RAW_EXTS and not damage(twin):
+            jpeg = _sound_frame(twin, read_shot(twin)[1])
+            if jpeg["timestamp"] is not None:
+                frame = {**jpeg, "path": path, "jpeg": jpeg}
+        frames.append(frame)
     if progress:
         progress(len(photos), len(photos))
     return frames
@@ -292,7 +314,7 @@ JPEG_ONLY_WARNING = "⚠ JPEG only: less detail than RAW"
 
 def is_jpeg_only(bracket):
     """True if every frame is a JPEG: it still works, but windows and shadows have less to recover."""
-    return bool(bracket) and all(f["path"].suffix.lower() in JPEG_EXTS for f in bracket)
+    return bool(bracket) and all(file_type(f["path"]) in JPEG_EXTS for f in bracket)
 
 
 def _repeats_exposure(frame, cluster):
@@ -339,6 +361,8 @@ def one_lens(bracket):
 def bracket_warnings(bracket):
     """Problems with how a bracket was shot that are worth telling the user about."""
     warnings = []
+    if is_pair(bracket):
+        return warnings                     # one shot, so of course the exposure is the same
     kept, others = one_lens(bracket)
     if others:
         warnings.append(f"⚠ {len(others)} exposure{'' if len(others) == 1 else 's'} left out: taken with another lens")
@@ -355,7 +379,7 @@ def exposure_gap(bracket):
     Merging those leaves a flat grey patch wherever the bright frames are pure white and the dark
     one is nearly black (a lit wall, for example).
     """
-    if len(bracket) < 3 or any(f["path"].suffix.lower() not in RAW_EXTS or not brightness(f) for f in bracket):
+    if len(bracket) < 3 or any(file_type(f["path"]) not in RAW_EXTS or not brightness(f) for f in bracket):
         return None
     frames = sorted(bracket, key=brightness)
     levels = [float(np.log2(brightness(f))) for f in frames]
@@ -368,6 +392,23 @@ def exposure_gap(bracket):
 def has_timestamps(frames):
     """False if any frame lacks an EXIF timestamp, so bracket boundaries can't be found by time."""
     return all(f["timestamp"] is not None for f in frames)
+
+
+def _pairs_and_sets(frames):
+    """Brackets from RAWs whose time comes from their JPEG (see find_frames).
+
+    Shots taken one after another are one HDR set only if each is at least SET_STEP_EV brighter than the one
+    before; else they are separate photos, and each is merged from its own RAW and JPEG.
+    """
+    plain = [{key: value for key, value in f.items() if key != "jpeg"} for f in frames]
+    jpegs = {f["path"]: f["jpeg"] for f in frames}
+    brackets, used = [], set()
+    for bracket in group_brackets(plain)[0]:
+        levels = sorted(np.log2(b) for b in map(brightness, bracket) if b)
+        if len(bracket) >= BRACKET_SIZE and len(levels) == len(bracket) and min(np.diff(levels)) >= SET_STEP_EV:
+            brackets.append(bracket)
+            used |= {f["path"] for f in bracket}
+    return brackets + [[f, jpegs[f["path"]]] for f in plain if f["path"] not in used]
 
 
 def group_brackets(frames, frames_per_bracket=BRACKET_SIZE):
@@ -384,6 +425,12 @@ def group_brackets(frames, frames_per_bracket=BRACKET_SIZE):
     frames = [f for f in frames if not f.get("damage")]
     if not frames:
         return [], warnings
+    if any(f.get("jpeg") for f in frames):
+        others, more = group_brackets([f for f in frames if not f.get("jpeg")], frames_per_bracket)
+        brackets = _pairs_and_sets([f for f in frames if f.get("jpeg")]) + others
+        if has_timestamps(frames):
+            brackets.sort(key=lambda b: (b[0]["timestamp"], b[0]["path"].name))
+        return brackets, warnings + more
     if not has_timestamps(frames):
         if frames_per_bracket < 2:
             raise ValueError("frames_per_bracket must be at least 2")
@@ -416,8 +463,9 @@ def group_brackets(frames, frames_per_bracket=BRACKET_SIZE):
 
 def load_image(path, half_size):
     """Return an RGB float32 image scaled to 0-255, the range MergeMertens expects."""
-    if path.suffix.lower() in TIFF_EXTS | JPEG_EXTS:
-        img = imread_any(path, cv2.IMREAD_UNCHANGED)
+    if file_type(path) in TIFF_EXTS | JPEG_EXTS:
+        # IMREAD_COLOR turns a JPEG the way its EXIF says, as LibRaw does with a RAW.
+        img = imread_any(path, cv2.IMREAD_COLOR if file_type(path) in JPEG_EXTS else cv2.IMREAD_UNCHANGED)
         if img is None:
             raise ValueError("OpenCV could not read the file")
         img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -469,7 +517,7 @@ def prepare_frames(bracket, half_size, do_align, warnings=None, progress=None, i
     if info is not None:
         info["focal_px"] = focal_px(read_focal_35mm(kept[0]["path"]), width, height)
         if len(kept) == 2 and not gap:
-            raw = all(f["path"].suffix.lower() in RAW_EXTS and brightness(f) for f in kept)
+            raw = all(file_type(f["path"]) in RAW_EXTS and brightness(f) for f in kept)
             info["pair"] = brightness(kept[1]) / brightness(kept[0]) if raw else None
     _report(progress, "read", "done", f"{len(images)} frames, {width}×{height}")
     if do_align:
@@ -483,7 +531,7 @@ def prepare_frames(bracket, half_size, do_align, warnings=None, progress=None, i
         _report(progress, "align", "skipped", "off")
     if gap:
         images.insert(1, lumamerge.middle_exposure(images[0], gap[2]))
-    if lumamerge.DEGHOST and len(images) > 1:
+    if lumamerge.DEGHOST and len(images) > 1 and not is_pair(kept):    # nothing moves within one shot
         _report(progress, "merge", "running", "checking for movement")
         ghosts = lumamerge.remove_ghosts(images, made=gap is not None)
         images = ghosts.images

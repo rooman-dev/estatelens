@@ -10,13 +10,13 @@ that only the glass is lit in it, and ceilings, curtains and window bars are bla
 each lit window on its own, and only its sky inside the glass is changed. The room's light stays as it is.
 """
 
-from pathlib import Path
 
 import cv2
 import numpy as np
 import rawpy
 
-from core.prototype import RAW_EXTS, brightness, one_lens
+from core.image_io import file_type
+from core.prototype import RAW_EXTS, brightness, is_pair, one_lens
 from processing import aeroswap, sky_blend, sky_presets
 
 WORK_EDGE = 1800                 # the dark frame is lined up with the photo at this size
@@ -47,8 +47,8 @@ NO_SKY = "No sky visible through the window"
 
 def darkest_exposure(bracket):
     """The bracket's darkest RAW as linear light (RGB, 0-1), or None if it has no such file."""
-    frames = [f for f in one_lens(bracket)[0] if brightness(f) and Path(f["path"]).suffix.lower() in RAW_EXTS]
-    if len(frames) < 2:
+    frames = [f for f in one_lens(bracket)[0] if brightness(f) and file_type(f["path"]) in RAW_EXTS]
+    if len(frames) < 2 and not (frames and is_pair(bracket)):
         return None
     with rawpy.imread(str(min(frames, key=brightness)["path"])) as raw:
         image = raw.postprocess(no_auto_bright=True, use_camera_wb=True, output_bps=16, gamma=(1, 1))
